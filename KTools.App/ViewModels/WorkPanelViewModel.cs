@@ -192,10 +192,31 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
     private readonly object _detachedLock = new();
 
     /// <summary>
-    /// Источник отмены фоновых зондов восстановления (ишью #122).
-    /// Пересоздаётся при каждой инициализации панели.
+    /// Источник отмены фоновых зондов очереди (ишью #122).
+    /// Пересоздаётся только при смене контекста панели (другой скрипт или другая
+    /// коллекция файлов): возврат на экран с другой вкладки анализ не прерывает.
     /// </summary>
     private CancellationTokenSource _probeCts = new();
+
+    /// <summary>
+    /// Защита <see cref="_probeCts"/> и <see cref="_pendingProbes"/>.
+    /// </summary>
+    private readonly object _probeLock = new();
+
+    /// <summary>
+    /// Зонды, которые уже идут: элемент → источник отмены их контекста.
+    /// Повторная инициализация панели не должна запускать второй зонд на тот же
+    /// файл, но зонд отменённого контекста не мешает новому: иначе файл,
+    /// переживший смену скрипта, остался бы без структуры навсегда.
+    /// </summary>
+    private readonly Dictionary<FileQueueItem, CancellationTokenSource> _pendingProbes = new();
+
+    /// <summary>
+    /// Элементы, чей зонд завершился без структуры (файл недоступен, утилита не ответила).
+    /// Повторный вход на экран пробует анализ снова: разовый сбой не должен навсегда
+    /// оставлять файл без дорожек. Защищается <see cref="_probeLock"/>.
+    /// </summary>
+    private readonly HashSet<FileQueueItem> _failedProbes = new();
 
     private QueueExecutionSession? ActiveSession
     {
@@ -551,6 +572,10 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
             Files.CollectionChanged -= OnFilesCollectionChanged;
         }
 
+        // Тот же скрипт и та же очередь означают возврат на экран с другой вкладки:
+        // уже идущие зонды продолжают работать, иначе отмена теряет их результаты.
+        bool isSameContext = ReferenceEquals(ActiveScript, script) && ReferenceEquals(Files, files);
+
         ActiveScript = script;
         Files = files;
 
@@ -559,7 +584,10 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
             _detachedItems.RemoveWhere(item => files.Contains(item));
         }
 
-        ResetProbeCts();
+        if (!isSameContext)
+        {
+            ResetProbeCts();
+        }
 
         if (Files != null)
         {
@@ -630,11 +658,11 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         // Поскольку файлы в FilesQueue (ссылающемся на Files)
         // сохраняются на протяжении всей жизни скрипта,
         // нам не нужно очищать и наполнять коллекцию заново.
-        // Мы просто запускаем анализ для файлов, у которых он
-        // по какой-то причине отсутствует (например, не завершился).
+        // Запускаем анализ для файлов, у которых он не выполнялся,
+        // не завершился или завершился без структуры (разовый сбой).
         foreach (var item in Files)
         {
-            if (item.MediaInfo == null)
+            if (item.MediaInfo == null || IsProbeFailed(item))
             {
                 StartAsyncAnalysis(item);
             }
@@ -2252,12 +2280,47 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
     }
 
     /// <summary>
-    /// Пересоздаёт источник отмены фоновых зондов, гася предыдущие.
+    /// Проверяет, завершился ли зонд элемента без структуры (разовый сбой).
+    /// </summary>
+    private bool IsProbeFailed(FileQueueItem item)
+    {
+        lock (_probeLock)
+        {
+            return _failedProbes.Contains(item);
+        }
+    }
+
+    /// <summary>
+    /// Запоминает или снимает признак «зонд завершился без структуры».
+    /// </summary>
+    private void SetProbeFailed(FileQueueItem item, bool failed)
+    {
+        lock (_probeLock)
+        {
+            if (failed)
+            {
+                _failedProbes.Add(item);
+            }
+            else
+            {
+                _failedProbes.Remove(item);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Пересоздаёт источник отмены фоновых зондов, гася зонды прежнего контекста.
+    /// Вызывается только при смене скрипта или коллекции файлов.
     /// </summary>
     private void ResetProbeCts()
     {
-        CancellationTokenSource previous = _probeCts;
-        _probeCts = new CancellationTokenSource();
+        CancellationTokenSource previous;
+        lock (_probeLock)
+        {
+            previous = _probeCts;
+            _probeCts = new CancellationTokenSource();
+        }
+
         try
         {
             previous.Cancel();
@@ -2300,33 +2363,92 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
 
     /// <summary>
     /// Запускает фоновый асинхронный технический анализ медиафайла,
-    /// если он не был восстановлен из кэшированного состояния.
+    /// если он ещё не выполнен и не выполняется.
     /// Результат не записывается в отсоединённые элементы.
     /// </summary>
     private void StartAsyncAnalysis(FileQueueItem item)
     {
-        CancellationToken token = _probeCts.Token;
+        // Ссылки скачивания зондировать нечем: локального файла ещё нет.
+        if (item.FilePath.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            item.FilePath.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        CancellationTokenSource source;
+        CancellationToken token;
+        lock (_probeLock)
+        {
+            if (_pendingProbes.TryGetValue(item, out CancellationTokenSource? started) &&
+                ReferenceEquals(started, _probeCts))
+            {
+                return;
+            }
+
+            source = _probeCts;
+            token = source.Token;
+            _pendingProbes[item] = source;
+        }
+
         _ = Task.Run(async () =>
         {
+            MediaStructure? structure = null;
             try
             {
-                var structure = await _mediaProbeService
+                structure = await _mediaProbeService
                     .ProbeAsync(item.FilePath, token).ConfigureAwait(false);
-                if (structure != null && !IsItemDetached(item))
-                {
-                    RunOnUi(() =>
-                    {
-                        if (!IsItemDetached(item))
-                        {
-                            item.MediaInfo = structure;
-                        }
-                    });
-                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                // Отмена при смене скрипта или очереди: неполный результат не нужен.
             }
             catch (Exception ex)
             {
-                _logService.Write("media.probe.restore_failed", LogLevel.Warning, LogStatus.Failed, $"Фоновый анализ файла '{LogProps.FileName(item.FilePath)}' при восстановлении не выполнен", ex, SourceName, properties: LogProps.Create("FileName", LogProps.FileName(item.FilePath)).With("ErrorCode", "RESTORE_PROBE_FAILED"));
+                _logService.Write("media.probe.background_failed", LogLevel.Warning, LogStatus.Failed, $"Фоновый анализ файла '{LogProps.FileName(item.FilePath)}' не выполнен", ex, SourceName, properties: LogProps.Create("FileName", LogProps.FileName(item.FilePath)).With("ErrorCode", "BACKGROUND_PROBE_FAILED"));
             }
+            finally
+            {
+                lock (_probeLock)
+                {
+                    if (_pendingProbes.TryGetValue(item, out CancellationTokenSource? current) &&
+                        ReferenceEquals(current, source))
+                    {
+                        _pendingProbes.Remove(item);
+                    }
+                }
+            }
+
+            if (token.IsCancellationRequested)
+            {
+                // Зонд прерван сменой контекста: неполный результат в очередь не пишем.
+                return;
+            }
+
+            if (structure != null)
+            {
+                SetProbeFailed(item, false);
+                RunOnUi(() =>
+                {
+                    if (!IsItemDetached(item))
+                    {
+                        item.MediaInfo = structure;
+                    }
+                });
+                return;
+            }
+
+            // Пустой результат (файл недоступен, утилита не ответила) тоже завершает
+            // анализ, иначе панель «Дорожки» ждёт структуру бесконечно. Уже полученную
+            // чужим зондом структуру заглушка не затирает, а признак сбоя остаётся:
+            // следующий вход на экран пробует анализ снова, пока он не удастся.
+            SetProbeFailed(item, true);
+            RunOnUi(() =>
+            {
+                if (!IsItemDetached(item) && item.MediaInfo == null)
+                {
+                    item.MediaInfo = new MediaStructure { FilePath = item.FilePath };
+                }
+            });
         });
     }
 
@@ -2337,6 +2459,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
             foreach (FileQueueItem item in e.OldItems)
             {
                 DetachQueueItem(item);
+                SetProbeFailed(item, false);
             }
         }
         else if (e.Action == NotifyCollectionChangedAction.Replace)
@@ -2346,6 +2469,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
                 foreach (FileQueueItem item in e.OldItems)
                 {
                     DetachQueueItem(item);
+                    SetProbeFailed(item, false);
                 }
             }
 
@@ -2363,6 +2487,12 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         else if (e.Action == NotifyCollectionChangedAction.Reset)
         {
             CancelActiveBatchOnClear();
+
+            // Очередь очищена: признаки сбоев зондов её элементов больше не нужны.
+            lock (_probeLock)
+            {
+                _failedProbes.Clear();
+            }
         }
         else if (e.Action == NotifyCollectionChangedAction.Add && e.NewItems != null)
         {
@@ -2371,6 +2501,16 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
                 foreach (FileQueueItem item in e.NewItems)
                 {
                     _detachedItems.Remove(item);
+                }
+            }
+
+            // Добавленный файл сразу уходит в анализ: панель «Дорожки» ждёт MediaInfo,
+            // а список файлов может быть скрыт переключением вкладки в этот момент.
+            foreach (FileQueueItem item in e.NewItems)
+            {
+                if (item.MediaInfo == null)
+                {
+                    StartAsyncAnalysis(item);
                 }
             }
         }

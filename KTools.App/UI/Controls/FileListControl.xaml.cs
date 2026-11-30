@@ -439,7 +439,6 @@ public sealed partial class FileListControl : UserControl
 
     private readonly ILogService _logService;
     private readonly ISettingsManager _settingsManager;
-    private readonly IMediaProbeService _mediaProbeService;
     private readonly IPathManager _pathManager;
 
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcherQueue =
@@ -450,8 +449,9 @@ public sealed partial class FileListControl : UserControl
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _syncMuxingTimer;
 
     /// <summary>
-    /// Источник отмены фоновых задач контрола (ишью #122).
-    /// Пересоздаётся при каждой загрузке контрола.
+    /// Источник отмены фоновых запросов метаданных ссылок контрола (ишью #122).
+    /// Пересоздаётся при каждой загрузке контрола. Анализ дорожек сюда не входит:
+    /// им владеет модель представления, иначе смена вкладки отменяла бы зонды.
     /// </summary>
     private CancellationTokenSource _lifetimeCts = new();
 
@@ -468,7 +468,6 @@ public sealed partial class FileListControl : UserControl
     {
         _logService = App.Services.GetRequiredService<ILogService>();
         _settingsManager = App.Services.GetRequiredService<ISettingsManager>();
-        _mediaProbeService = App.Services.GetRequiredService<IMediaProbeService>();
         _pathManager = App.Services.GetRequiredService<IPathManager>();
 
         _syncMuxingTimer = _dispatcherQueue.CreateTimer();
@@ -790,9 +789,6 @@ public sealed partial class FileListControl : UserControl
             var item = new FileQueueItem(path);
             Files.Add(item);
             addedAny = true;
-
-            // Запускаем фоновый асинхронный анализ структуры
-            StartFileAnalysis(item);
         }
 
         if (addedAny)
@@ -800,38 +796,6 @@ public sealed partial class FileListControl : UserControl
             SyncMuxingRows();
             UpdateEmptyState();
         }
-    }
-
-    /// <summary>
-    /// Запустить фоновый асинхронный анализ технической структуры медиафайла.
-    /// Результат не записывается в элементы, удалённые из очереди.
-    /// Все логи и обработка ошибок на русском языке.
-    /// </summary>
-    private void StartFileAnalysis(FileQueueItem item)
-    {
-        CancellationToken token = _lifetimeCts.Token;
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                var structure = await _mediaProbeService.ProbeAsync(item.FilePath, token).ConfigureAwait(false);
-                if (structure != null)
-                {
-                    _dispatcherQueue.TryEnqueue(() =>
-                    {
-                        if (Files.Contains(item))
-                        {
-                            item.MediaInfo = structure;
-                        }
-                    });
-                    _logService.Write("media.probe.completed", LogLevel.Debug, LogStatus.Succeeded, $"Фоновый анализ завершён для '{LogProps.FileName(item.FilePath)}': дорожек {structure.Tracks.Count}, вложений {structure.Attachments.Count}", source: SourceName, properties: LogProps.Create("FileName", LogProps.FileName(item.FilePath)).With("Count", structure.Tracks.Count).With("Total", structure.Attachments.Count));
-                }
-            }
-            catch (Exception ex)
-            {
-                _logService.Write("media.probe.failed", LogLevel.Warning, LogStatus.Failed, $"Фоновый анализ структуры файла '{LogProps.FileName(item.FilePath)}' не выполнен", ex, SourceName, properties: LogProps.Create("ErrorCode", "BACKGROUND_PROBE_FAILED").With("FileName", LogProps.FileName(item.FilePath)));
-            }
-        });
     }
 
     /// <summary>

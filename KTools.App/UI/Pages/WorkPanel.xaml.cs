@@ -377,11 +377,16 @@ public sealed partial class WorkPanel : Page
 
         if (e.Parameter is AbstractScript script)
         {
+            // Файлы, сброшенные на карточку скрипта на главном экране, забираются один раз
+            // при любом входе на экран: и при смене скрипта, и при возврате на тот же.
+            IReadOnlyList<string>? pendingCardDrop = CardDropHandoff.Take(script.Name);
+
             if (_isScriptInitialized && ReferenceEquals(_script, script))
             {
                 // Повторный вход на тот же скрипт: дерево элементов уже построено,
                 // достаточно переподписать ViewModel и синхронизировать видимое состояние.
                 ViewModel.Initialize(_script!, FileList.Files);
+                AddPendingCardDrop(pendingCardDrop);
                 SelectTab("files");
 
                 if (ActualWidth < 1 || ActualHeight < 1)
@@ -410,11 +415,7 @@ public sealed partial class WorkPanel : Page
 
             // Подхватываем файлы, сброшенные на карточку домашнего экрана (ишью #47):
             // HomePage отфильтровала их по расширениям скрипта и запомнила до навигации.
-            var pendingCardDrop = CardDropHandoff.Take(_script.Name);
-            if (pendingCardDrop is { Count: > 0 })
-            {
-                FileList.AddFiles(pendingCardDrop);
-            }
+            AddPendingCardDrop(pendingCardDrop);
 
             ScriptSettings.EnsureSettingsUI(_script);
 
@@ -583,6 +584,29 @@ public sealed partial class WorkPanel : Page
             // Инициализируем режим блокировки списка файлов
             FileList.IsProcessing = ViewModel.IsProcessing;
         }
+    }
+
+    /// <summary>
+    /// Добавляет в очередь файлы, сброшенные на карточку скрипта на главном экране.
+    /// Вызывается при каждом входе на экран, включая возврат на уже открытый скрипт:
+    /// иначе сброшенные файлы теряются молча.
+    /// </summary>
+    /// <param name="paths">Отфильтрованные домашним экраном пути или null, если дропа не было.</param>
+    private void AddPendingCardDrop(IReadOnlyList<string>? paths)
+    {
+        if (paths is not { Count: > 0 })
+        {
+            return;
+        }
+
+        FileList.AddFiles(paths);
+        _logService.Write(
+            "ui.files.card_drop.applied",
+            LogLevel.Debug,
+            LogStatus.Succeeded,
+            $"Файлы с карточки скрипта добавлены в очередь: {paths.Count}",
+            source: SourceName,
+            properties: LogProps.Create("Count", paths.Count).With("ScriptId", LogRedactor.CompactSafeToken(_script?.Name ?? string.Empty)));
     }
 
     /// <summary>

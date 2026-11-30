@@ -706,28 +706,6 @@ public sealed partial class StreamReplaceControl : UserControl
         }
     }
 
-    private void StartFileAnalysis(FileQueueItem item)
-    {
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                var structure = await _mediaProbeService.ProbeAsync(item.FilePath);
-                if (structure != null)
-                {
-                    _dispatcherQueue.TryEnqueue(() =>
-                    {
-                        item.MediaInfo = structure;
-                    });
-                }
-            }
-            catch (Exception ex)
-            {
-                _logService.Write("media.probe.failed", LogLevel.Warning, LogStatus.Failed, $"Анализ исходного файла '{item.FileName}' не выполнен", ex, SourceName, properties: LogProps.Create("ErrorCode", "SOURCE_PROBE_FAILED").With("FileName", item.FileName));
-            }
-        });
-    }
-
     private void StartReplacementFileAnalysis(ReplacementFileItem item)
     {
         string ext = Path.GetExtension(item.FilePath).ToLowerInvariant();
@@ -962,7 +940,6 @@ public sealed partial class StreamReplaceControl : UserControl
                         {
                             var item = new FileQueueItem(path);
                             _files.Add(item);
-                            StartFileAnalysis(item);
                         }
                     }
                     _logService.Write("ui.files.dropped", LogLevel.Debug, LogStatus.Succeeded, $"Перетаскиванием добавлено исходных файлов: {paths.Count}", source: SourceName, properties: LogProps.Create("Count", paths.Count));
