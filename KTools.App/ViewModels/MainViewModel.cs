@@ -1,4 +1,4 @@
-﻿// -*- coding: utf-8 -*-
+// -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -43,7 +43,7 @@ public partial class MainViewModel : ThreadSafeViewModel
     /// Заголовок в верхней панели приложения.
     /// </summary>
     [ObservableProperty]
-    public partial string HeaderTitle { get; set; } = "K-Tools";
+    public partial string HeaderTitle { get; set; } = "KTools";
 
     /// <summary>
     /// Подзаголовок в верхней панели приложения.
@@ -371,7 +371,7 @@ public partial class MainViewModel : ThreadSafeViewModel
         }
         else if (tag == "home")
         {
-            HeaderTitle = "K-Tools";
+            HeaderTitle = "KTools";
             HeaderSubtitle =
                 "Ваш персональный набор инструментов для обработки медиа";
             // Показываем пилюлю обновлений снова, если обновление доступно, но еще не загружается/устанавливается
@@ -607,7 +607,7 @@ public partial class MainViewModel : ThreadSafeViewModel
                 continue; // Исключаем дубликаты
             }
 
-            var item = new FileQueueItem(file);
+            var item = new FileQueueItem(file, _settingsManager);
             script.FilesQueue.Add(item);
 
             // Запускаем фоновый асинхронный анализ структуры файла

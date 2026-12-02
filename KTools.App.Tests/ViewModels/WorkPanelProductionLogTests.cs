@@ -364,7 +364,8 @@ public sealed class WorkPanelProductionLogTests : IsolatedMessengerTestBase
             _mocks.Settings.Object,
             logService,
             _mocks.Dependencies.Object,
-            _mocks.Probe.Object);
+            _mocks.Probe.Object,
+            MockBuilders.CreateQueueExecutionService());
         MessengerIsolation.Track(vm);
         return vm;
     }

@@ -31,6 +31,7 @@ public class DependencyManagerTests
     private Mock<ISettingsManager> _settingsManagerMock = null!;
     private Mock<KTools_App.Encoders.IHardwareCapabilityCache> _hardwareCacheMock = null!;
     private string _tempBinDir = null!;
+    private string _tempBaseDir = null!;
 
     [TestInitialize]
     public void Setup()
@@ -45,7 +46,13 @@ public class DependencyManagerTests
         _tempBinDir = Path.Combine(Path.GetTempPath(), "KTools_DepsTests_" + Guid.NewGuid().ToString());
         Directory.CreateDirectory(_tempBinDir);
 
+        // Временный каталог установки без legacy-bin: удаление работает только с каноническим путём.
+        _tempBaseDir = Path.Combine(Path.GetTempPath(), "KTools_DepsTests_Base_" + Guid.NewGuid().ToString());
+        Directory.CreateDirectory(_tempBaseDir);
+
         _pathManagerMock.Setup(pm => pm.GetBinDirectory()).Returns(_tempBinDir);
+
+        _pathManagerMock.Setup(pm => pm.GetBaseDirectory()).Returns(_tempBaseDir);
         
         // По умолчанию GetBinaryPath возвращает переданное имя файла
         _pathManagerMock.Setup(pm => pm.GetBinaryPath(It.IsAny<string>()))
@@ -63,6 +70,11 @@ public class DependencyManagerTests
         {
             try { Directory.Delete(_tempBinDir, true); } catch { }
         }
+
+        if (Directory.Exists(_tempBaseDir))
+        {
+            try { Directory.Delete(_tempBaseDir, true); } catch { }
+        }
     }
 
     /// <summary>
@@ -77,12 +89,20 @@ public class DependencyManagerTests
 
         // Assert
         registry.Should().NotBeNull();
-        registry.Should().HaveCount(9);
+        registry.Should().HaveCount(10);
 
         var ffmpeg = registry.FirstOrDefault(d => d.Key == "ffmpeg");
         ffmpeg.Should().NotBeNull();
-        ffmpeg!.DisplayName.Should().Be("FFmpeg + QAAC");
+        ffmpeg!.DisplayName.Should().Be("FFmpeg");
         ffmpeg.IsRequired.Should().BeTrue();
+
+        // Ишью 54: QAAC — отдельная запись реестра (поставляется в архиве FFmpeg).
+        var qaac = registry.FirstOrDefault(d => d.Key == "qaac");
+        qaac.Should().NotBeNull();
+        qaac!.VerifyBinary.Should().Be("qaac64.exe");
+        qaac.Subfolder.Should().Be("ffmpeg");
+        qaac.ArchiveName.Should().Be("ffmpeg.tar.xz");
+        qaac.IsRequired.Should().BeFalse();
 
         var mkvtoolnix = registry.FirstOrDefault(d => d.Key == "mkvtoolnix");
         mkvtoolnix.Should().NotBeNull();
@@ -141,7 +161,7 @@ public class DependencyManagerTests
     /// Проверяет удаление директории зависимости с диска.
     /// </summary>
     [TestMethod]
-    public void RemoveDependency_WhenDirectoryExists_DeletesDirectoryAndUpdatesStatus()
+    public async Task RemoveDependency_WhenDirectoryExists_DeletesDirectoryAndUpdatesStatus()
     {
         // Arrange
         string ffmpegFolder = Path.Combine(_tempBinDir, "ffmpeg");
@@ -153,12 +173,109 @@ public class DependencyManagerTests
         manager.IsInstalled("ffmpeg").Should().BeTrue();
 
         // Act
-        bool result = manager.RemoveDependency("ffmpeg");
+        bool result = await manager.RemoveDependencyAsync("ffmpeg");
 
         // Assert
         result.Should().BeTrue();
         Directory.Exists(ffmpegFolder).Should().BeFalse();
         manager.GetStatus("ffmpeg").Should().Be(DependencyStatus.NotInstalled);
+    }
+
+    /// <summary>
+    /// Проверяет удаление legacy-остатка при побайтовой идентичности канонической копии.
+    /// </summary>
+    [TestMethod]
+    public async Task RemoveDependency_LegacyIdentical_DeletesBothAndReturnsTrue()
+    {
+        // Arrange — одинаковое содержимое в обоих местах.
+        string canonicalFile = Path.Combine(_tempBinDir, "ffmpeg", "kt-ffmpeg.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(canonicalFile)!);
+        File.WriteAllText(canonicalFile, "same-bytes");
+        string legacyFile = Path.Combine(_tempBaseDir, "bin", "ffmpeg", "kt-ffmpeg.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(legacyFile)!);
+        File.WriteAllText(legacyFile, "same-bytes");
+
+        var manager = new DependencyManager(_logServiceMock.Object, _pathManagerMock.Object, _httpClientFactoryMock.Object, _settingsManagerMock.Object, _hardwareCacheMock.Object);
+
+        // Act
+        bool result = await manager.RemoveDependencyAsync("ffmpeg");
+
+        // Assert — идентичный остаток удаляется вместе с канонической копией.
+        result.Should().BeTrue();
+        File.Exists(canonicalFile).Should().BeFalse();
+        File.Exists(legacyFile).Should().BeFalse();
+    }
+
+    /// <summary>
+    /// Проверяет сохранение расходящегося legacy-остатка: молча не трём чужие данные.
+    /// </summary>
+    [TestMethod]
+    public async Task RemoveDependency_LegacyDiverged_KeepsLegacyAndReturnsFalse()
+    {
+        // Arrange — содержимое различается (конфликт после миграции).
+        string canonicalFile = Path.Combine(_tempBinDir, "ffmpeg", "kt-ffmpeg.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(canonicalFile)!);
+        File.WriteAllText(canonicalFile, "NEW-BYTES");
+        string legacyFile = Path.Combine(_tempBaseDir, "bin", "ffmpeg", "kt-ffmpeg.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(legacyFile)!);
+        File.WriteAllText(legacyFile, "OLD-BYTES");
+
+        var manager = new DependencyManager(_logServiceMock.Object, _pathManagerMock.Object, _httpClientFactoryMock.Object, _settingsManagerMock.Object, _hardwareCacheMock.Object);
+
+        // Act
+        bool result = await manager.RemoveDependencyAsync("ffmpeg");
+
+        // Assert — каноническая копия удалена, расходящийся исходник оставлен.
+        result.Should().BeFalse("неполное удаление обязано сигнализировать сбоем");
+        File.Exists(canonicalFile).Should().BeFalse();
+        File.Exists(legacyFile).Should().BeTrue("расходящийся остаток не трогаем");
+    }
+
+    /// <summary>
+    /// Проверяет удаление единственной legacy-копии при отсутствии канонической.
+    /// </summary>
+    [TestMethod]
+    public async Task RemoveDependency_CanonicalMissing_DeletesLegacyOnly()
+    {
+        // Arrange — файлы только в каталоге установки (состояние до миграции).
+        string legacyFile = Path.Combine(_tempBaseDir, "bin", "ffmpeg", "kt-ffmpeg.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(legacyFile)!);
+        File.WriteAllText(legacyFile, "legacy-bytes");
+
+        var manager = new DependencyManager(_logServiceMock.Object, _pathManagerMock.Object, _httpClientFactoryMock.Object, _settingsManagerMock.Object, _hardwareCacheMock.Object);
+
+        // Act
+        bool result = await manager.RemoveDependencyAsync("ffmpeg");
+
+        // Assert — единственная копия удалена по запросу пользователя.
+        result.Should().BeTrue();
+        File.Exists(legacyFile).Should().BeFalse();
+        manager.GetStatus("ffmpeg").Should().Be(DependencyStatus.NotInstalled);
+    }
+
+    /// <summary>
+    /// Проверяет пробу версий: неисполняемый мусор даёт маркер «версия не извлечена».
+    /// </summary>
+    [TestMethod]
+    public async Task ProbeInstalledBinaries_BrokenBinary_ReportsUnknownMarker()
+    {
+        // Arrange — мусор вместо исполняемого файла (запуск невозможен).
+        string fake = Path.Combine(_tempBinDir, "ffmpeg", "kt-ffmpeg.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(fake)!);
+        File.WriteAllText(fake, "not-an-executable");
+        _pathManagerMock.Setup(pm => pm.GetBinaryPath("kt-ffmpeg.exe")).Returns(fake);
+
+        var manager = new DependencyManager(_logServiceMock.Object, _pathManagerMock.Object, _httpClientFactoryMock.Object, _settingsManagerMock.Object, _hardwareCacheMock.Object);
+
+        // Act
+        IReadOnlyList<BinaryProbeResult> probes = await manager.ProbeInstalledBinariesAsync(CancellationToken.None);
+
+        // Assert — файл на месте и в текущем bin, но версия не извлечена.
+        BinaryProbeResult ffmpeg = probes.Should().ContainSingle(p => p.Key == "ffmpeg").Which;
+        ffmpeg.Exists.Should().BeTrue();
+        ffmpeg.IsUnderBinDirectory.Should().BeTrue();
+        ffmpeg.Version.Should().Be(BinaryProbeResult.VersionUnknownMarker);
+        probes.Should().ContainSingle(p => p.Key == "eac3to_decoders" && p.IsSkipped);
     }
 
     /// <summary>
@@ -388,6 +505,64 @@ public class DependencyManagerTests
 
         // Assert
         afterChange.Should().NotBe(seededVersion, "смена бинарника инвалидирует запись персистентного кэша");
+    }
+
+    /// <summary>
+    /// Проверяет, что отмена во время ожидания ответа сервера прерывает загрузку сразу.
+    /// </summary>
+    [TestMethod]
+    public async Task InstallDependencyAsync_CancelDuringResponseHeaders_AbortsDownload()
+    {
+        // Arrange — обработчик виснет в SendAsync, пока не отменят токен из GetAsync.
+        var blockingHandler = new BlockingDownloadHttpMessageHandler();
+        _httpClientFactoryMock
+            .Setup(f => f.CreateClient(It.IsAny<string>()))
+            .Returns(new HttpClient(blockingHandler));
+        var manager = new DependencyManager(_logServiceMock.Object, _pathManagerMock.Object, _httpClientFactoryMock.Object, _settingsManagerMock.Object, _hardwareCacheMock.Object);
+        bool? finishedSuccess = null;
+        manager.InstallFinished += (key, success, _) =>
+        {
+            if (key == "ffmpeg")
+            {
+                finishedSuccess = success;
+            }
+        };
+
+        // Act — запускаем установку и отменяем, пока GetAsync ждёт заголовки ответа.
+        Task installTask = manager.InstallDependencyAsync("ffmpeg");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (!blockingHandler.SendStarted && sw.Elapsed < TimeSpan.FromSeconds(10))
+        {
+            await Task.Delay(50);
+        }
+
+        blockingHandler.SendStarted.Should().BeTrue("загрузка должна дойти до ожидания ответа сервера");
+        manager.CancelInstallation("ffmpeg");
+        Task completed = await Task.WhenAny(installTask, Task.Delay(TimeSpan.FromSeconds(10)));
+
+        // Assert — отмена во время DNS/connect/ожидания заголовков прерывает загрузку сразу.
+        completed.Should().Be(installTask, "отмена обязана прервать ожидание ответа сервера");
+        await installTask;
+        finishedSuccess.Should().BeFalse("отменённая установка не считается успешной");
+        manager.GetStatus("ffmpeg").Should().Be(DependencyStatus.NotInstalled);
+    }
+
+    /// <summary>
+    /// Обработчик, бесконечно ждущий ответа сервера, пока не отменят токен из GetAsync.
+    /// Если токен не передан в GetAsync, ожидание никогда не прерывается.
+    /// </summary>
+    private sealed class BlockingDownloadHttpMessageHandler : HttpMessageHandler
+    {
+        public volatile bool SendStarted;
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            SendStarted = true;
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
     }
 
     /// <summary>

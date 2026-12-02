@@ -406,7 +406,7 @@ public sealed partial class MainPage : Page
     {
         if (targetTag == "home")
         {
-            ViewModel.HeaderTitle = "K-Tools";
+            ViewModel.HeaderTitle = "KTools";
             ViewModel.HeaderSubtitle =
                 "Ваш персональный набор инструментов для обработки медиа";
         }

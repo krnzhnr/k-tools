@@ -7,6 +7,7 @@ using System.Linq;
 
 using KTools_App.Core;
 using KTools_App.Diagnostics;
+using KTools_App.Infrastructure;
 using KTools_App.Scripts;
 using KTools_App.Services.Contracts;
 using KTools_App.UI.Controls;
@@ -377,11 +378,16 @@ public sealed partial class WorkPanel : Page
 
         if (e.Parameter is AbstractScript script)
         {
+            // Файлы, сброшенные на карточку скрипта на главном экране, забираются один раз
+            // при любом входе на экран: и при смене скрипта, и при возврате на тот же.
+            IReadOnlyList<string>? pendingCardDrop = CardDropHandoff.Take(script.Name);
+
             if (_isScriptInitialized && ReferenceEquals(_script, script))
             {
                 // Повторный вход на тот же скрипт: дерево элементов уже построено,
                 // достаточно переподписать ViewModel и синхронизировать видимое состояние.
                 ViewModel.Initialize(_script!, FileList.Files);
+                AddPendingCardDrop(pendingCardDrop);
                 SelectTab("files");
 
                 if (ActualWidth < 1 || ActualHeight < 1)
@@ -407,6 +413,11 @@ public sealed partial class WorkPanel : Page
             // (визуальное дерево настроек строится лениво при открытии вкладки)
             FileList.ActiveScript = _script;
             FileList.SetFiles(_script.FilesQueue);
+
+            // Подхватываем файлы, сброшенные на карточку домашнего экрана (ишью #47):
+            // HomePage отфильтровала их по расширениям скрипта и запомнила до навигации.
+            AddPendingCardDrop(pendingCardDrop);
+
             ScriptSettings.EnsureSettingsUI(_script);
 
             // Если скрипт — Пересадка аудио, подменяем стандартный файл-лист на карточный DubSwap контрол
@@ -574,6 +585,29 @@ public sealed partial class WorkPanel : Page
             // Инициализируем режим блокировки списка файлов
             FileList.IsProcessing = ViewModel.IsProcessing;
         }
+    }
+
+    /// <summary>
+    /// Добавляет в очередь файлы, сброшенные на карточку скрипта на главном экране.
+    /// Вызывается при каждом входе на экран, включая возврат на уже открытый скрипт:
+    /// иначе сброшенные файлы теряются молча.
+    /// </summary>
+    /// <param name="paths">Отфильтрованные домашним экраном пути или null, если дропа не было.</param>
+    private void AddPendingCardDrop(IReadOnlyList<string>? paths)
+    {
+        if (paths is not { Count: > 0 })
+        {
+            return;
+        }
+
+        FileList.AddFiles(paths);
+        _logService.Write(
+            "ui.files.card_drop.applied",
+            LogLevel.Debug,
+            LogStatus.Succeeded,
+            $"Файлы с карточки скрипта добавлены в очередь: {paths.Count}",
+            source: SourceName,
+            properties: LogProps.Create("Count", paths.Count).With("ScriptId", LogRedactor.CompactSafeToken(_script?.Name ?? string.Empty)));
     }
 
     /// <summary>
@@ -851,8 +885,10 @@ public sealed partial class WorkPanel : Page
         }
         else
         {
-            // Если процесс не запущен, собираем настройки из UI и запускаем команду ViewModel на выполнение
-            var settings = ReadCurrentSettings();
+            // Если процесс не запущен, собираем настройки из ViewModel и запускаем команду ViewModel на выполнение.
+            // ViewModel — единственная точка чтения схемы настроек (ишью #121);
+            // Code-Behind добавляет лишь значения из UI-контролов (подмены дорожек).
+            var settings = ViewModel.ReadCurrentSettings();
             if (_script.UseCustomWidget)
             {
                 if (_script is StreamReplacementScript)
@@ -897,48 +933,6 @@ public sealed partial class WorkPanel : Page
         }
     }
 
-    /// <summary>
-    /// Собирает текущие настройки скрипта из SettingsManager на основе схемы.
-    /// </summary>
-    private Dictionary<string, object> ReadCurrentSettings()
-    {
-        var settings = new Dictionary<string, object>();
-        if (_script == null) return settings;
-
-        string settingsGroup = _settingsManager.GetSafeGroupName(_script.Name);
-
-        // 1. Считываем все сохраненные на диске/в памяти настройки текущей группы скрипта
-        var allGroupSettings = _settingsManager.GetAllSettingsInGroup(settingsGroup);
-        foreach (var kvp in allGroupSettings)
-        {
-            settings[kvp.Key] = kvp.Value;
-        }
-
-        // 2. Дополняем/уточняем значениями по умолчанию из схемы
-        foreach (var field in _script.GetFullSettingsSchema())
-        {
-            if (field.Type != SettingType.Subtitle && !settings.ContainsKey(field.Key))
-            {
-                object val = _settingsManager.GetSetting(settingsGroup, field.Key, field.DefaultValue);
-                settings[field.Key] = val;
-            }
-
-            if (field.ChildFields != null && field.ChildFields.Count > 0)
-            {
-                foreach (var child in field.ChildFields)
-                {
-                    if (child.Type != SettingType.Subtitle && !settings.ContainsKey(child.Key))
-                    {
-                        object childVal = _settingsManager.GetSetting(settingsGroup, child.Key, child.DefaultValue);
-                        settings[child.Key] = childVal;
-                    }
-                }
-            }
-        }
-
-        return settings;
-    }
-
     private T? FindParentPage<T>(DependencyObject child) where T : DependencyObject
     {
         DependencyObject parentObject = VisualTreeHelper.GetParent(child);
@@ -975,6 +969,11 @@ public sealed partial class WorkPanel : Page
         // Журнал не сбрасываем при выгрузке: страница остается в кэше фрейма,
         // а актуальный текст подтянется при следующем входе через RestoreState.
         FlushPendingRightPanelWidth();
+
+        // Ишью #125: Transient-VM снимает подписки мессенджера детерминированно,
+        // иначе оставалась бы получателем сообщений до сборки мусора.
+        // Вызов идемпотентен; следующий вход (Initialize) подписки восстановит.
+        ViewModel.Dispose();
     }
 
     private void ApplyLogText()
@@ -1097,7 +1096,12 @@ public sealed partial class WorkPanel : Page
                 subScript.FilterState.TextPatterns.AddRange(rawPatterns);
             }
 
-            var viewModel = new SubtitlePreviewViewModel(subScript.FilterState, settingsGroup);
+            var viewModel = new SubtitlePreviewViewModel(
+                subScript.FilterState,
+                settingsGroup,
+                App.Services.GetRequiredService<IAssParser>(),
+                settingsManager,
+                App.Services.GetRequiredService<ILogService>());
             await viewModel.LoadDataAsync(filePaths);
 
             var previewWindow = new SubtitlePreviewWindow(viewModel);

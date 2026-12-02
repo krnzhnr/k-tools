@@ -33,6 +33,13 @@ public sealed class UpdateInfo
     public bool IsPrerelease { get; }
 
     /// <summary>
+    /// Ожидаемый SHA-256 хеш файла установщика в шестнадцатеричном виде (ишью 84).
+    /// Null означает, что релиз не публикует контрольную сумму: сверка пропускается
+    /// с предупреждением в журнале.
+    /// </summary>
+    public string? ExpectedSha256Hex { get; }
+
+    /// <summary>
     /// Инициализирует новый экземпляр класса UpdateInfo с подробными метаданными о релизе.
     /// </summary>
     public UpdateInfo(
@@ -42,7 +49,8 @@ public sealed class UpdateInfo
         string downloadUrl,
         string fileName,
         long size,
-        bool isPrerelease)
+        bool isPrerelease,
+        string? expectedSha256Hex = null)
     {
         Version = version;
         Title = title;
@@ -51,6 +59,7 @@ public sealed class UpdateInfo
         FileName = fileName;
         Size = size;
         IsPrerelease = isPrerelease;
+        ExpectedSha256Hex = expectedSha256Hex;
     }
 }
 
@@ -77,12 +86,14 @@ public interface IUpdateService
     /// <param name="fileName">Имя сохраняемого файла на диске.</param>
     /// <param name="progressCallback">Обратный вызов для уведомления о прогрессе скачивания (значение от 0.0 до 100.0).</param>
     /// <param name="cancellationToken">Токен отмены асинхронной операции.</param>
+    /// <param name="expectedSha256Hex">Ожидаемый SHA-256 хеш установщика; при null сверка пропускается.</param>
     /// <returns>Асинхронная задача выполнения установки.</returns>
     Task DownloadAndInstallUpdateAsync(
         string downloadUrl,
         string fileName,
         Action<double> progressCallback,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        string? expectedSha256Hex = null);
 
     /// <summary>
     /// Удаляет устаревшие файлы собственных установщиков из временной папки.

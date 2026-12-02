@@ -31,7 +31,7 @@
 2. `py -3 tools/perf/Analyze-StartupLog.py <свежий ktools_*.log>` — фазы и число
    запусков процессов.
 3. От администратора: `Trace-Startup.ps1` — истина по файловым операциям.
-4. `dotnet test KTools.sln -c Debug -p:Platform=x64` с trx — соседние тесты не
+4. `dotnet test KTools.slnx -c Debug -p:Platform=x64` с trx — соседние тесты не
    деградировали по времени.
 5. В отчет блока: цифры до/после + файлы из `tools/perf/results`.
 

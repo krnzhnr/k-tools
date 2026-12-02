@@ -66,7 +66,8 @@ public sealed class RaceConditionTests : IsolatedMessengerTestBase
             _settingsMock.Object,
             _logMock.Object,
             _dependencyMock.Object,
-            _probeMock.Object);
+            _probeMock.Object,
+            MockBuilders.CreateQueueExecutionService());
     }
 
     private StubScript CreateScript(

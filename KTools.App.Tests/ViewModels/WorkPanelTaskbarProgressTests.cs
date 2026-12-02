@@ -53,6 +53,7 @@ public class WorkPanelTaskbarProgressTests : IsolatedMessengerTestBase
             _logMock.Object,
             _dependencyMock.Object,
             _probeMock.Object,
+            MockBuilders.CreateQueueExecutionService(),
             _taskbarMock.Object);
         MessengerIsolation.Track(vm);
         return vm;

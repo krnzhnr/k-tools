@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -52,6 +53,8 @@ public class DependencyManager : IDependencyManager
     private readonly IHardwareCapabilityCache _hardwareCache;
 
     private const string DepsReleaseTag = "deps-v1";
+    // Стабильный канал зависимостей: тег обновляется только сборкой с main
+    // (см. .github/workflows/upload-dependencies.yml), пуш в develop его не трогает.
     private const string DepsBaseUrl = $"https://github.com/krnzhnr/k-tools/releases/download/{DepsReleaseTag}";
 
     /// <summary>
@@ -59,6 +62,13 @@ public class DependencyManager : IDependencyManager
     /// не перенастраивается, чтобы не ломать длинные скачивания архивов.
     /// </summary>
     private const int UpdateCheckHttpTimeoutSeconds = 10;
+
+    /// <summary>
+    /// Минимальный интервал между событиями прогресса скачивания одной зависимости (ишью 141).
+    /// Дополняет дедупликацию и временное окно в DependencySetupViewModel: шторм событий
+    /// на каждый 8-КБ чанк не уходит дальше очереди диспетчера.
+    /// </summary>
+    private const int ProgressEventThrottleMs = 100;
 
     /// <summary>
     /// Общий бюджет времени на версионные пробы (запуски процессов) внутри одной
@@ -71,7 +81,19 @@ public class DependencyManager : IDependencyManager
     /// </summary>
     private const string VersionCacheGroup = "DependencyVersions";
 
-    private readonly string _binDir;
+    /// <summary>
+    /// Группа настроек для источника бинарников зависимостей (ишью 54).
+    /// Ключи: «&lt;ключ зависимости&gt;.Path» (строка) и «&lt;ключ зависимости&gt;.UseSystemPath» (флаг).
+    /// </summary>
+    public const string BinarySourceSettingsGroup = "BinarySources";
+
+    /// <summary>
+    /// Текущий каталог bin. Запрашивается через IPathManager при каждом обращении,
+    /// а не фиксируется в конструкторе: смена базового каталога (например, после
+    /// миграции данных в LocalAppData) не оставляет устаревшего пути.
+    /// </summary>
+    private string BinDir => _pathManager.GetBinDirectory();
+
     private readonly Dictionary<string, DependencyStatus> _statuses = new();
     private readonly List<DependencyInfo> _registry = new();
     private readonly IHttpClientFactory _httpClientFactory;
@@ -107,29 +129,36 @@ public class DependencyManager : IDependencyManager
         _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
         _settingsManager = settingsManager ?? throw new ArgumentNullException(nameof(settingsManager));
         _hardwareCache = hardwareCache ?? throw new ArgumentNullException(nameof(hardwareCache));
-        // Используем метод интеллектуального поиска директории bin
-        _binDir = _pathManager.GetBinDirectory();
         _httpClient = _httpClientFactory.CreateClient("DefaultClient");
         _httpClient.Timeout = TimeSpan.FromMinutes(10);
 
         if (_httpClient.DefaultRequestHeaders.UserAgent.Count == 0)
         {
-            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("K-Tools-DependencyManager-WinUI3");
+            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("KTools-DependencyManager-WinUI3");
         }
 
         InitializeRegistry();
+        LoadBinarySourceOverrides();
         RefreshAllStatuses();
     }
 
     /// <summary>
-    /// Инициализирует внутренний реестр зависимостей K-Tools.
+    /// Инициализирует внутренний реестр зависимостей KTools.
+    /// Пины SHA-256 (ишью 84) заданы только для неизменяемых сторонних артефактов
+    /// (node, whisper): их содержимое фиксировано релизом апстрима и сверено с
+    /// официальными источниками. Архивы deps-v1 пересобираются каждым пушем в main
+    /// и nightly-сборка yt-dlp — мутабельные каналы: статический пин невозможен,
+    /// пропуск сверки для них фиксируется событием dependency.hash.skipped.
     /// </summary>
     private void InitializeRegistry()
     {
+        // Ишью 54: FFmpeg и QAAC — отдельные записи реестра. QAAC поставляется
+        // в составе архива FFmpeg (тот же tar.xz в ту же подпапку), но карточка,
+        // статус установки, версия и обновления у него свои.
         _registry.Add(new DependencyInfo
         {
             Key = "ffmpeg",
-            DisplayName = "FFmpeg + QAAC",
+            DisplayName = "FFmpeg",
             Description = "Кодирование аудио и видеодорожек",
             IconName = "video",
             Subfolder = "ffmpeg",
@@ -138,6 +167,20 @@ public class DependencyManager : IDependencyManager
             ArchiveName = "ffmpeg.tar.xz",
             VerifyBinary = "kt-ffmpeg.exe",
             IsRequired = true
+        });
+
+        _registry.Add(new DependencyInfo
+        {
+            Key = "qaac",
+            DisplayName = "QAAC",
+            Description = "Кодирование Apple AAC через qaac64 (рантайм Apple Application Support, поставляется в архиве FFmpeg)",
+            IconName = "audio",
+            Subfolder = "ffmpeg",
+            SizeMb = 471.4,
+            ArchiveSizeMb = 122.0,
+            ArchiveName = "ffmpeg.tar.xz",
+            VerifyBinary = "qaac64.exe",
+            IsRequired = false
         });
 
         _registry.Add(new DependencyInfo
@@ -208,6 +251,9 @@ public class DependencyManager : IDependencyManager
             ArchiveName = "yt-dlp.exe",
             VerifyBinary = "yt-dlp.exe",
             IsRequired = false,
+            // Ишью 84: nightly-канал осознанно мутабельный (rolling): статический пин невозможен.
+            // Эффективная фиксация версии — в настройках (Updates/YtDlpInstalledVersion после
+            // установки) с фоновой проверкой и автообновлением; пропуск сверки логируется.
             CustomDownloadUrl = "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp.exe",
             IsRawExecutable = true
         });
@@ -225,7 +271,9 @@ public class DependencyManager : IDependencyManager
             VerifyBinary = "node.exe",
             IsRequired = false,
             CustomDownloadUrl = "https://nodejs.org/dist/v22.11.0/node-v22.11.0-win-x64.zip",
-            StripTopLevelFolder = true
+            StripTopLevelFolder = true,
+            // Ишью 84: неизменяемый апстрим-артефакт, хеш из официального SHASUMS256.txt (nodejs.org/dist).
+            Sha256 = "905373a059aecaf7f48c1ce10ffbd5334457ca00f678747f19db5ea7d256c236"
         });
 
         _registry.Add(new DependencyInfo
@@ -241,7 +289,9 @@ public class DependencyManager : IDependencyManager
             VerifyBinary = "whisper-cli.exe",
             IsRequired = false,
             CustomDownloadUrl = "https://github.com/ggml-org/whisper.cpp/releases/download/b5130/whisper-bin-x64.zip",
-            StripTopLevelFolder = true
+            StripTopLevelFolder = true,
+            // Ишью 84: неизменяемый ассет релиза b5130, хеш из digest официального GitHub API.
+            Sha256 = "f9ec6c52a2e949b62ab51fa21d0d497958f9e41c3010c157c4e42932d5316f3c"
         });
 
         _registry.Add(new DependencyInfo
@@ -257,7 +307,9 @@ public class DependencyManager : IDependencyManager
             VerifyBinary = "whisper-cli.exe",
             IsRequired = false,
             CustomDownloadUrl = "https://github.com/ggml-org/whisper.cpp/releases/download/b5130/whisper-cublas-12.4.0-bin-x64.zip",
-            StripTopLevelFolder = true
+            StripTopLevelFolder = true,
+            // Ишью 84: неизменяемый ассет релиза b5130, хеш из digest официального GitHub API.
+            Sha256 = "af520ddd034d985b55dfeea3e465ed93653ba2aee1a55e865033edc548c272a7"
         });
     }
 
@@ -332,7 +384,7 @@ public class DependencyManager : IDependencyManager
         // Проверяем только наличие файлов (дёшево): проверка версии Node.js через
         // FileVersionInfo выполняется лениво при первом запросе версии, а не здесь.
         // 1. Проверяем локальный путь релиза
-        string localPath = Path.Combine(_binDir, dep.Subfolder, dep.VerifyBinary);
+        string localPath = Path.Combine(BinDir, dep.Subfolder, dep.VerifyBinary);
         if (File.Exists(localPath))
         {
             return true;
@@ -378,6 +430,448 @@ public class DependencyManager : IDependencyManager
     {
         var dep = _registry.FirstOrDefault(d => d.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
         return dep != null && IsBinaryPresent(dep);
+    }
+
+    /// <summary>
+    /// Возвращает источник исполняемого файла зависимости (ишью 54).
+    /// Неизвестный ключ считается встроенным: поведение не меняется.
+    /// </summary>
+    /// <param name="key">Уникальный ключ зависимости.</param>
+    /// <returns>Текущий источник бинарника.</returns>
+    public BinarySource GetBinarySource(string key)
+    {
+        var dep = _registry.FirstOrDefault(d => d.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+        if (dep == null)
+        {
+            return BinarySource.Builtin;
+        }
+
+        string custom = _settingsManager.GetSetting(BinarySourceSettingsGroup, dep.Key + ".Path", string.Empty) ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(custom))
+        {
+            return BinarySource.Custom;
+        }
+
+        bool useSystemPath = _settingsManager.GetSetting(BinarySourceSettingsGroup, dep.Key + ".UseSystemPath", false);
+        return useSystemPath ? BinarySource.SystemPath : BinarySource.Builtin;
+    }
+
+    /// <summary>
+    /// Возвращает путь к исполняемому файлу, указанный вручную, или null.
+    /// </summary>
+    /// <param name="key">Уникальный ключ зависимости.</param>
+    /// <returns>Сохранённый путь или null, если свой путь не задан.</returns>
+    public string? GetCustomBinaryPath(string key)
+    {
+        var dep = _registry.FirstOrDefault(d => d.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+        if (dep == null)
+        {
+            return null;
+        }
+
+        string custom = _settingsManager.GetSetting(BinarySourceSettingsGroup, dep.Key + ".Path", string.Empty) ?? string.Empty;
+        return string.IsNullOrWhiteSpace(custom) ? null : custom;
+    }
+
+    /// <summary>
+    /// Возвращает текущий эффективный путь к исполняемому файлу зависимости
+    /// с учётом источника: свой путь, резолв PATH или встроенный bin/.
+    /// Для системного компонента без бинарника и неизвестного ключа — пустая строка.
+    /// </summary>
+    /// <param name="key">Уникальный ключ зависимости.</param>
+    /// <returns>Эффективный путь или пустая строка.</returns>
+    public string GetEffectiveBinaryPath(string key)
+    {
+        var dep = _registry.FirstOrDefault(d => d.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+        if (dep == null || IsSystemComponentWithoutBinary(dep))
+        {
+            return string.Empty;
+        }
+
+        if (GetBinarySource(key) == BinarySource.Custom)
+        {
+            return GetCustomBinaryPath(key) ?? string.Empty;
+        }
+
+        string resolved = _pathManager.GetBinaryPath(dep.VerifyBinary);
+        if (GetBinarySource(key) == BinarySource.SystemPath && !File.Exists(resolved))
+        {
+            return string.Empty;
+        }
+
+        return resolved;
+    }
+
+    /// <summary>
+    /// Задаёт путь к исполняемому файлу зависимости вручную (ишью 54).
+    /// Путь сохраняется в настройках и переживает перезапуск, переопределение
+    /// применяется к PathManager, кэши версий и резолва инвалидируются.
+    /// </summary>
+    /// <param name="key">Уникальный ключ зависимости.</param>
+    /// <param name="fullPath">Абсолютный путь к исполняемому файлу.</param>
+    /// <returns>Результат операции сохранения.</returns>
+    public PersistenceResult SetCustomBinaryPath(string key, string fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            throw new ArgumentException("Ключ зависимости не задан.", nameof(key));
+        }
+
+        var dep = _registry.FirstOrDefault(d => d.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+        if (dep == null)
+        {
+            _logService.Write(
+                "dependency.binary_source.unknown_key",
+                LogLevel.Error,
+                LogStatus.Failed,
+                $"Не удалось задать свой путь: зависимость '{LogRedactor.CompactSafeToken(key)}' не найдена в реестре",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(key))
+                    .With("ErrorCode", "DEPENDENCY_NOT_IN_MANIFEST"));
+            return PersistenceResult.Failed(
+                PersistenceErrorCodes.NotApplied,
+                "Зависимость не найдена в реестре компонентов.",
+                null);
+        }
+
+        if (IsSystemComponentWithoutBinary(dep))
+        {
+            _logService.Write(
+                "dependency.binary_source.unsupported",
+                LogLevel.Warning,
+                LogStatus.Skipped,
+                $"Для системного компонента '{dep.DisplayName}' свой путь не задаётся",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("ErrorCode", "BINARY_SOURCE_UNSUPPORTED"));
+            return PersistenceResult.Failed(
+                PersistenceErrorCodes.NotApplied,
+                "Для системного компонента свой путь не задаётся.",
+                null);
+        }
+
+        if (string.IsNullOrWhiteSpace(fullPath))
+        {
+            return PersistenceResult.Failed(
+                PersistenceErrorCodes.InvalidPath,
+                "Путь к исполняемому файлу не задан.",
+                null);
+        }
+
+        string normalized;
+        try
+        {
+            normalized = Path.GetFullPath(fullPath);
+        }
+        catch (Exception ex)
+        {
+            _logService.Write(
+                "dependency.binary_source.invalid_path",
+                LogLevel.Warning,
+                LogStatus.Failed,
+                $"Указанный путь зависимости '{dep.DisplayName}' некорректен",
+                ex,
+                SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("ErrorCode", "BINARY_SOURCE_INVALID_PATH"));
+            return PersistenceResult.Failed(
+                PersistenceErrorCodes.InvalidPath,
+                "Указанный путь некорректен.",
+                ex);
+        }
+
+        if (!File.Exists(normalized))
+        {
+            _logService.Write(
+                "dependency.binary_source.missing_file",
+                LogLevel.Warning,
+                LogStatus.Skipped,
+                $"Указанный файл зависимости '{dep.DisplayName}' отсутствует на диске, статус — «Не установлено»",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("FileName", LogProps.FileName(normalized)));
+        }
+
+        // Ишью 54: валидация комплекта QAAC при ручном пути. QAAC не работает без
+        // рантайма Apple Application Support рядом с qaac64.exe — неполный комплект
+        // отклоняется с понятной ошибкой, настройка не сохраняется.
+        string? bundleError = ValidateQaacBundle(dep.Key, normalized);
+        if (bundleError != null)
+        {
+            _logService.Write(
+                "dependency.binary_source.incomplete_bundle",
+                LogLevel.Warning,
+                LogStatus.Failed,
+                $"Свой путь для '{dep.DisplayName}' отклонён: комплект рантайма неполный",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("FileName", LogProps.FileName(normalized))
+                    .With("ErrorCode", "BINARY_SOURCE_INCOMPLETE"));
+            return PersistenceResult.Failed(
+                PersistenceErrorCodes.InvalidPath,
+                bundleError,
+                null);
+        }
+
+        PersistenceResult stored = PersistenceResult.Normalize(
+            _settingsManager.SetSetting(BinarySourceSettingsGroup, dep.Key + ".Path", normalized));
+        if (stored.IsFailure)
+        {
+            return stored;
+        }
+
+        // Свой путь имеет высший приоритет: флаг PATH гасится, чтобы после
+        // сброса к встроенным не всплывал неожиданный источник.
+        _settingsManager.SetSetting(BinarySourceSettingsGroup, dep.Key + ".UseSystemPath", false);
+        _pathManager.SetCustomBinaryPath(dep.VerifyBinary, normalized);
+        InvalidateVersionCache(dep.Key);
+
+        _logService.Write(
+            SettingsEventIds.Changed,
+            LogLevel.Info,
+            LogStatus.Changed,
+            $"Источник зависимости '{dep.DisplayName}' переключён на путь, указанный вручную",
+            source: SourceName,
+            properties: LogProps
+                .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                .With("Value", LogProps.FileName(normalized)));
+
+        RefreshAllStatuses();
+        StatusChanged?.Invoke(key, GetStatus(key));
+        return stored;
+    }
+
+    /// <summary>
+    /// Проверяет полноту комплекта QAAC для пути, указанного вручную (ишью 54).
+    /// Для остальных зависимостей всегда возвращает null (валидация не требуется).
+    /// </summary>
+    /// <param name="key">Ключ зависимости в реестре.</param>
+    /// <param name="normalizedPath">Нормализованный абсолютный путь к исполняемому файлу.</param>
+    /// <returns>Текст ошибки для пользователя или null, если комплект полный.</returns>
+    private static string? ValidateQaacBundle(string key, string normalizedPath)
+    {
+        if (!key.Equals("qaac", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        string fileName = Path.GetFileName(normalizedPath);
+        if (!fileName.StartsWith("qaac", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Выбранный файл не похож на QAAC: ожидается qaac64.exe из комплекта с рантаймом Apple Application Support.";
+        }
+
+        string? directory = Path.GetDirectoryName(normalizedPath);
+        if (string.IsNullOrEmpty(directory))
+        {
+            return "Неполный комплект QAAC: рядом с qaac64.exe отсутствует рантайм Apple Application Support (QTfiles64/CoreAudioToolbox.dll).";
+        }
+
+        // Рантайм Apple лежит в подпапке QTfiles64 (варианты регистра) либо рядом с exe.
+        string[] runtimeFolders = { "QTfiles64", "QTFiles64", "QTFiles", "QTfiles" };
+        foreach (string folder in runtimeFolders)
+        {
+            if (File.Exists(Path.Combine(directory, folder, "CoreAudioToolbox.dll")))
+            {
+                return null;
+            }
+        }
+
+        if (File.Exists(Path.Combine(directory, "CoreAudioToolbox.dll")))
+        {
+            return null;
+        }
+
+        return "Неполный комплект QAAC: рядом с qaac64.exe отсутствует рантайм Apple Application Support (QTfiles64/CoreAudioToolbox.dll).";
+    }
+
+    /// <summary>
+    /// Включает или выключает поиск исполняемого файла в системном PATH (ишью 54).
+    /// Настройка сохраняется, кэши версий и резолва инвалидируются.
+    /// </summary>
+    /// <param name="key">Уникальный ключ зависимости.</param>
+    /// <param name="enabled">True — искать в системном PATH.</param>
+    /// <returns>Результат операции сохранения.</returns>
+    public PersistenceResult SetBinaryUseSystemPath(string key, bool enabled)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            throw new ArgumentException("Ключ зависимости не задан.", nameof(key));
+        }
+
+        var dep = _registry.FirstOrDefault(d => d.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+        if (dep == null)
+        {
+            return PersistenceResult.Failed(
+                PersistenceErrorCodes.NotApplied,
+                "Зависимость не найдена в реестре компонентов.",
+                null);
+        }
+
+        if (IsSystemComponentWithoutBinary(dep))
+        {
+            return PersistenceResult.Failed(
+                PersistenceErrorCodes.NotApplied,
+                "Для системного компонента поиск в PATH не задаётся.",
+                null);
+        }
+
+        PersistenceResult stored = PersistenceResult.Normalize(
+            _settingsManager.SetSetting(BinarySourceSettingsGroup, dep.Key + ".UseSystemPath", enabled));
+        if (stored.IsFailure)
+        {
+            return stored;
+        }
+
+        _pathManager.SetUseSystemPath(dep.VerifyBinary, enabled);
+        InvalidateVersionCache(dep.Key);
+
+        _logService.Write(
+            SettingsEventIds.Changed,
+            LogLevel.Info,
+            LogStatus.Changed,
+            enabled
+                ? $"Источник зависимости '{dep.DisplayName}' переключён на системный PATH"
+                : $"Источник зависимости '{dep.DisplayName}' сброшен к встроенным из bin/",
+            source: SourceName,
+            properties: LogProps
+                .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                .With("Mode", enabled ? "system" : "builtin"));
+
+        RefreshAllStatuses();
+        StatusChanged?.Invoke(key, GetStatus(key));
+        return stored;
+    }
+
+    /// <summary>
+    /// Сбрасывает источник зависимости к встроенным бинарникам (ишью 54):
+    /// свой путь и флаг PATH очищаются, кэши инвалидируются.
+    /// </summary>
+    /// <param name="key">Уникальный ключ зависимости.</param>
+    /// <returns>Результат операции сохранения.</returns>
+    public PersistenceResult ClearBinarySource(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            throw new ArgumentException("Ключ зависимости не задан.", nameof(key));
+        }
+
+        var dep = _registry.FirstOrDefault(d => d.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+        if (dep == null)
+        {
+            return PersistenceResult.Failed(
+                PersistenceErrorCodes.NotApplied,
+                "Зависимость не найдена в реестре компонентов.",
+                null);
+        }
+
+        PersistenceResult stored = PersistenceResult.Normalize(
+            _settingsManager.SetSetting(BinarySourceSettingsGroup, dep.Key + ".Path", string.Empty));
+        if (stored.IsFailure)
+        {
+            return stored;
+        }
+
+        _settingsManager.SetSetting(BinarySourceSettingsGroup, dep.Key + ".UseSystemPath", false);
+        _pathManager.SetCustomBinaryPath(dep.VerifyBinary, null);
+        _pathManager.SetUseSystemPath(dep.VerifyBinary, false);
+        InvalidateVersionCache(dep.Key);
+
+        _logService.Write(
+            SettingsEventIds.Changed,
+            LogLevel.Info,
+            LogStatus.Changed,
+            $"Источник зависимости '{dep.DisplayName}' сброшен к встроенным из bin/",
+            source: SourceName,
+            properties: LogProps
+                .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                .With("Mode", "builtin"));
+
+        RefreshAllStatuses();
+        StatusChanged?.Invoke(key, GetStatus(key));
+        return stored;
+    }
+
+    /// <summary>
+    /// Восстанавливает сохранённые источники бинарников в PathManager (ишью 54):
+    /// пути переживают перезапуск приложения.
+    /// </summary>
+    private void LoadBinarySourceOverrides()
+    {
+        foreach (var dep in _registry)
+        {
+            try
+            {
+                if (IsSystemComponentWithoutBinary(dep))
+                {
+                    continue;
+                }
+
+                string custom = _settingsManager.GetSetting(BinarySourceSettingsGroup, dep.Key + ".Path", string.Empty) ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(custom))
+                {
+                    _pathManager.SetCustomBinaryPath(dep.VerifyBinary, custom);
+                }
+
+                bool useSystemPath = _settingsManager.GetSetting(BinarySourceSettingsGroup, dep.Key + ".UseSystemPath", false);
+                if (useSystemPath)
+                {
+                    _pathManager.SetUseSystemPath(dep.VerifyBinary, true);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logService.Write(
+                    "dependency.binary_source.load_failed",
+                    LogLevel.Warning,
+                    LogStatus.Skipped,
+                    $"Не удалось восстановить источник бинарника зависимости '{dep.DisplayName}'",
+                    ex,
+                    SourceName,
+                    properties: LogProps
+                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                        .With("ErrorCode", "BINARY_SOURCE_LOAD_FAILED"));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Проверяет, является ли зависимость системным компонентом без исполняемого
+    /// файла (декодеры eac3to — DirectShow-фильтры): свой источник для неё бессмысленен.
+    /// </summary>
+    /// <param name="dep">Запись реестра зависимости.</param>
+    /// <returns>True для системного компонента без бинарника.</returns>
+    private static bool IsSystemComponentWithoutBinary(DependencyInfo dep)
+    {
+        return dep.Key.Equals("eac3to_decoders", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Сбрасывает закэшированную версию зависимости (память и диск):
+    /// смена бинарника обязана инвалидировать прошлый опрос версии.
+    /// </summary>
+    /// <param name="key">Уникальный ключ зависимости.</param>
+    private void InvalidateVersionCache(string key)
+    {
+        lock (_cachedVersions)
+        {
+            _cachedVersions.Remove(key);
+            if (key.Equals("ffmpeg", StringComparison.OrdinalIgnoreCase))
+            {
+                _cachedVersions.Remove("qaac");
+            }
+        }
+
+        InvalidatePersistentCachedVersion(key);
+        if (key.Equals("ffmpeg", StringComparison.OrdinalIgnoreCase))
+        {
+            InvalidatePersistentCachedVersion("qaac");
+        }
     }
 
     /// <summary>
@@ -463,22 +957,6 @@ public class DependencyManager : IDependencyManager
     /// <summary>
     /// Определяет и возвращает строку версии установленной зависимости.
     /// </summary>
-    public string GetInstalledVersion(string key)
-    {
-        return GetInstalledVersionAsync(key).GetAwaiter().GetResult();
-    }
-
-    /// <summary>
-    /// Синхронная обёртка удаления файлов зависимости.
-    /// </summary>
-    public bool RemoveDependency(string key)
-    {
-        return RemoveDependencyAsync(key).GetAwaiter().GetResult();
-    }
-
-    /// <summary>
-    /// Определяет и возвращает строку версии установленной зависимости.
-    /// </summary>
     public async Task<string> GetInstalledVersionAsync(string key)
     {
         bool isQaac = key.Equals("qaac", StringComparison.OrdinalIgnoreCase);
@@ -506,6 +984,193 @@ public class DependencyManager : IDependencyManager
             return persistedVersion;
         }
 
+        return await QueryBinaryVersionAsync(key, binaryPath).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Ключи инструментов с известным форматом вывода версии: для них проверка
+    /// миграции требует непустой извлечённой версии, остальные достаточно
+    /// подтвердить наличием файла по новому пути.
+    /// </summary>
+    private static readonly HashSet<string> VersionExpectedKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ffmpeg", "mkvtoolnix", "eac3to", "node", "yt-dlp", "qaac"
+    };
+
+    /// <summary>
+    /// Опрашивает версии всех зарегистрированных бинарных зависимостей по текущим путям,
+    /// в обход кэшей версий. Используется проверкой миграции (ишью 46): доказывает, что
+    /// запросы версий идут по новым путям, а не по остаткам в каталоге установки.
+    /// Процессы запускаются с тем же жёстким таймаутом, что и в обычном опросе версий.
+    /// </summary>
+    /// <param name="cancellationToken">Токен отмены (проверяется между опросами).</param>
+    /// <returns>Результат опроса по каждой записи реестра.</returns>
+    public async Task<IReadOnlyList<BinaryProbeResult>> ProbeInstalledBinariesAsync(CancellationToken cancellationToken = default)
+    {
+        List<BinaryProbeResult> results = new(_registry.Count);
+        string binDir = BinDir;
+        foreach (DependencyInfo dep in _registry)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Декодеры eac3to — системный DirectShow-фильтр без исполняемого файла: пропускаем.
+            if (dep.Key.Equals("eac3to_decoders", StringComparison.OrdinalIgnoreCase))
+            {
+                results.Add(BinaryProbeResult.Skipped(dep.Key, "системный компонент без исполняемого файла"));
+                continue;
+            }
+
+            bool versionExpected = VersionExpectedKeys.Contains(dep.Key);
+            string binaryPath = string.Empty;
+            bool exists = false;
+            try
+            {
+                binaryPath = _pathManager.GetBinaryPath(dep.VerifyBinary);
+                exists = !string.IsNullOrEmpty(binaryPath) && File.Exists(binaryPath);
+            }
+            catch (Exception ex)
+            {
+                results.Add(new BinaryProbeResult(dep.Key, dep.Subfolder, dep.VerifyBinary, binaryPath, false, string.Empty, versionExpected, false, ex.GetType().Name));
+                continue;
+            }
+
+            string version = string.Empty;
+            string error = string.Empty;
+            if (exists && versionExpected)
+            {
+                try
+                {
+                    // Тот же опрос, что показывает вкладка «Компоненты», но мимо всех кэшей:
+                    // персистентный кэш мог остаться валидным после перемещения (метки времени
+                    // файла сохраняются), и только живой опрос доказывает новый путь.
+                    // Инструменты без известного формата версии (dee, whisper) не запускаем:
+                    // запускать неизвестный бинарник без аргументов ради проверки нельзя,
+                    // для них достаточно наличия файла по новому пути.
+                    version = await QueryBinaryVersionAsync(dep.Key, binaryPath).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    // QueryBinaryVersionAsync исключений не бросает (гасит внутри),
+                    // ветка — страховка от будущих изменений.
+                    error = ex.GetType().Name;
+                }
+            }
+            else if (exists)
+            {
+                error = "опрос версии не выполняется для этого инструмента";
+            }
+
+            bool underBin = exists && IsUnderDirectory(binaryPath, binDir);
+            results.Add(new BinaryProbeResult(dep.Key, dep.Subfolder, dep.VerifyBinary, binaryPath, exists, version, versionExpected, underBin, error));
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// Проверяет, лежит ли путь внутри указанного каталога (регистр не важен).
+    /// </summary>
+    /// <param name="path">Проверяемый путь.</param>
+    /// <param name="directory">Каталог-контейнер.</param>
+    /// <returns>True, если путь находится внутри каталога.</returns>
+    private static bool IsUnderDirectory(string path, string directory)
+    {
+        try
+        {
+            string fullPath = Path.GetFullPath(path);
+            string fullDir = Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+            return fullPath.StartsWith(fullDir, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Сравнивает два пути после нормализации (регистр и концевые разделители не важны).
+    /// </summary>
+    /// <returns>True, если пути указывают на один каталог.</returns>
+    private static bool PathsEqual(string first, string second)
+    {
+        try
+        {
+            return string.Equals(
+                Path.GetFullPath(first).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                Path.GetFullPath(second).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception)
+        {
+            return string.Equals(first, second, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    /// <summary>
+    /// Проверяет, что каждый файл исходного дерева имеет побайтово идентичную копию
+    /// по тому же относительному пути в целевом дереве. Несовпадение размера —
+    /// гарантированное различие без чтения содержимого; совпадение размера
+    /// подтверждается только хэшем (метки времени доказательством не являются).
+    /// </summary>
+    /// <returns>True, если всё содержимое источника идентично есть в назначении.</returns>
+    private static bool TreesIdentical(string sourceRoot, string destRoot)
+    {
+        try
+        {
+            foreach (string sourceFile in Directory.EnumerateFiles(sourceRoot, "*", SearchOption.AllDirectories))
+            {
+                string relative = Path.GetRelativePath(sourceRoot, sourceFile);
+                string destFile = Path.Combine(destRoot, relative);
+
+                FileInfo a = new(sourceFile);
+                FileInfo b = new(destFile);
+                if (!b.Exists || a.Length != b.Length || !FilesContentEqual(sourceFile, destFile))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Побайтовое сравнение двух файлов по SHA256.
+    /// </summary>
+    private static bool FilesContentEqual(string first, string second)
+    {
+        try
+        {
+            using var hasher = SHA256.Create();
+            using var a = new FileStream(first, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 20);
+            byte[] hashA = hasher.ComputeHash(a);
+            using var b = new FileStream(second, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 20);
+            byte[] hashB = SHA256.HashData(b);
+            return CryptographicOperations.FixedTimeEquals(hashA, hashB);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Запрашивает версию зависимости у её исполняемого файла (живой опрос без кэшей).
+    /// Общая логика с GetInstalledVersionAsync: те же ветки и аргументы запуска.
+    /// При сбое возвращает "Установлено" (как и обычный опрос); вызывающий код
+    /// проверки миграции трактует такое значение как непройденную пробу.
+    /// </summary>
+    /// <param name="key">Ключ зависимости.</param>
+    /// <param name="binaryPath">Разрешённый путь к исполняемому файлу.</param>
+    /// <returns>Строка версии или "Установлено" при сбое извлечения.</returns>
+    private async Task<string> QueryBinaryVersionAsync(string key, string binaryPath)
+    {
+        bool isQaac = key.Equals("qaac", StringComparison.OrdinalIgnoreCase);
         try
         {
             if (key.Equals("yt-dlp", StringComparison.OrdinalIgnoreCase))
@@ -541,7 +1206,7 @@ public class DependencyManager : IDependencyManager
             }
 
             // Для qaac вызываем qaac64.exe --check
-            if (key.Equals("qaac", StringComparison.OrdinalIgnoreCase))
+            if (isQaac)
             {
                 string qaacPath = _pathManager.GetBinaryPath("qaac64.exe");
                 if (!File.Exists(qaacPath)) return string.Empty;
@@ -589,7 +1254,7 @@ public class DependencyManager : IDependencyManager
         catch (Exception ex)
         {
             _logService.Write("dependency.version_extract_failed", LogLevel.Warning, LogStatus.Skipped, $"Не удалось извлечь версию зависимости '{key}'", ex, "DependencyManager");
-            return "Установлено";
+            return BinaryProbeResult.VersionUnknownMarker;
         }
     }
 
@@ -804,11 +1469,8 @@ public class DependencyManager : IDependencyManager
 
         try
         {
-            Task completed = await Task.WhenAny(readTask, Task.Delay(TimeSpan.FromSeconds(2)));
-            if (completed == readTask)
-            {
-                return await readTask;
-            }
+            // WaitAsync вместо WhenAny+Delay: таймер не продолжает жить после завершения операции (CA2027).
+            return await readTask.WaitAsync(TimeSpan.FromSeconds(2));
         }
         catch
         {
@@ -848,6 +1510,21 @@ public class DependencyManager : IDependencyManager
             return;
         }
 
+        if (GetBinarySource(key) != BinarySource.Builtin)
+        {
+            _logService.Write(
+                "dependency.install.skipped",
+                LogLevel.Info,
+                LogStatus.Skipped,
+                $"Установка зависимости '{dep.DisplayName}' пропущена: задан свой источник бинарника",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("ErrorCode", "BINARY_SOURCE_CUSTOM"));
+            InstallFinished?.Invoke(key, false, "Для зависимости задан свой путь или поиск в PATH: сначала сбросьте источник к встроенным.");
+            return;
+        }
+
         lock (_activeDownloads)
         {
             if (_activeDownloads.ContainsKey(key))
@@ -869,7 +1546,7 @@ public class DependencyManager : IDependencyManager
                 .With("Group", dep.DisplayName));
 
         // Предварительная проверка доступности бинарных файлов на запись (не заняты ли они другими процессами)
-        string verifyPath = Path.Combine(_binDir, dep.Subfolder, dep.VerifyBinary);
+        string verifyPath = Path.Combine(BinDir, dep.Subfolder, dep.VerifyBinary);
         if (File.Exists(verifyPath))
         {
             try
@@ -905,8 +1582,10 @@ public class DependencyManager : IDependencyManager
                 ? dep.CustomDownloadUrl
                 : $"{DepsBaseUrl}/{dep.ArchiveName}";
 
-            // Для компонентов Whisper динамически получаем актуальный URL релиза с бинарными сборками, если доступен
-            if (key.StartsWith("whisper_", StringComparison.OrdinalIgnoreCase))
+            // Для компонентов Whisper без пина хеша динамически получаем актуальный URL
+            // релиза с бинарными сборками, если доступен. Записи с заданным Sha256 качают
+            // строго pinned-URL из реестра (ишью 84: детерминизм и проверяемость поставки).
+            if (key.StartsWith("whisper_", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(dep.Sha256))
             {
                 string resolvedUrl = await ResolveWhisperDownloadUrlAsync(key, dep.ArchiveName, downloadUrl);
                 if (!string.IsNullOrEmpty(resolvedUrl))
@@ -929,12 +1608,13 @@ public class DependencyManager : IDependencyManager
                     ["HostLabel"] = SafeHostLabel(downloadUrl),
                     ["FileName"] = dep.ArchiveName
                 });
-            using (var response = await _httpClient.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead))
+            var downloadToken = _activeDownloads[key].Token;
+            using (var response = await _httpClient.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead, downloadToken))
             {
                 response.EnsureSuccessStatusCode();
                 long? totalBytes = response.Content.Headers.ContentLength;
 
-                using (var contentStream = await response.Content.ReadAsStreamAsync())
+                using (var contentStream = await response.Content.ReadAsStreamAsync(downloadToken))
                 using (var fileStream = new FileStream(tempArchivePath, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true))
                 {
                     var buffer = new byte[8192];
@@ -943,8 +1623,12 @@ public class DependencyManager : IDependencyManager
                     var stopwatch = Stopwatch.StartNew();
                     long lastBytesRead = 0;
                     var lastSpeedUpdate = DateTime.UtcNow;
+                    // Троттлинг источника прогресса (ишью 141): событие уходит только при смене
+                    // процента и не чаще окна; кэш _downloadProgress обновляется всегда.
+                    int lastFiredProgressPercent = -1;
+                    int lastFiredProgressTick = Environment.TickCount;
 
-                    var token = _activeDownloads[key].Token;
+                    var token = downloadToken;
 
                     while ((bytesRead = await contentStream.ReadAsync(buffer, token)) != 0)
                     {
@@ -961,7 +1645,17 @@ public class DependencyManager : IDependencyManager
                             {
                                 _downloadProgress[key] = pct;
                             }
-                            ProgressChanged?.Invoke(key, pct);
+
+                            // Временное окно поверх дедупликации: событие при смене процента
+                            // и не чаще раза в 100 мс; финальные 100% уходят всегда.
+                            // Дедупликация и второе окно живут в DependencySetupViewModel.
+                            if (pct != lastFiredProgressPercent
+                                && (pct >= 100 || unchecked(Environment.TickCount - lastFiredProgressTick) >= ProgressEventThrottleMs))
+                            {
+                                lastFiredProgressPercent = pct;
+                                lastFiredProgressTick = Environment.TickCount;
+                                ProgressChanged?.Invoke(key, pct);
+                            }
                         }
 
                         // Расчет и отправка скорости скачивания раз в секунду
@@ -999,7 +1693,65 @@ public class DependencyManager : IDependencyManager
                     ["FileName"] = dep.ArchiveName
                 });
 
-            string destinationFolder = Path.Combine(_binDir, dep.Subfolder);
+            // Сверка целостности до распаковки и запуска: подмена детектируется здесь,
+            // отбракованный файл удаляется и установка прерывается с понятной ошибкой.
+            if (!string.IsNullOrWhiteSpace(dep.Sha256))
+            {
+                try
+                {
+                    FileIntegrity.VerifySha256(tempArchivePath, dep.Sha256);
+                    _logService.Write(
+                        "dependency.hash.verified",
+                        LogLevel.Debug,
+                        LogStatus.Succeeded,
+                        "Контрольная сумма скачанного файла совпала с ожидаемой",
+                        source: SourceName,
+                        properties: LogProps
+                            .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                            .With("FileName", LogProps.FileName(dep.ArchiveName))
+                            .With("Fingerprint", LogProps.Fingerprint(dep.Sha256)));
+                }
+                catch (Exception ex) when (ex is InvalidDataException || ex is FileNotFoundException || ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    try
+                    {
+                        if (File.Exists(tempArchivePath))
+                        {
+                            File.Delete(tempArchivePath);
+                        }
+                    }
+                    catch { /* Игнорируем ошибки удаления отбракованного файла */ }
+                    SetStatus(key, DependencyStatus.Error);
+                    _logService.Write(
+                        "dependency.hash.mismatch",
+                        LogLevel.Error,
+                        LogStatus.Failed,
+                        "Скачанный файл не прошёл проверку целостности и удалён, установка прервана",
+                        ex,
+                        SourceName,
+                        properties: LogProps
+                            .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                            .With("FileName", LogProps.FileName(dep.ArchiveName))
+                            .With("ErrorCode", "DEPENDENCY_HASH_MISMATCH"));
+                    InstallFinished?.Invoke(key, false, "Скачанный файл не прошёл проверку целостности (хеш SHA-256 не совпал). Файл удалён, повторите попытку позже.");
+                    return;
+                }
+            }
+            else
+            {
+                _logService.Write(
+                    "dependency.hash.skipped",
+                    LogLevel.Warning,
+                    LogStatus.Skipped,
+                    "Для зависимости не задан ожидаемый хеш, проверка целостности пропущена",
+                    source: SourceName,
+                    properties: LogProps
+                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                        .With("FileName", LogProps.FileName(dep.ArchiveName))
+                        .With("Reason", "HashNotPinned"));
+            }
+
+            string destinationFolder = Path.Combine(BinDir, dep.Subfolder);
 
             // Гарантируем наличие целевых папок и очистку от старых файлов перед новой распаковкой
             try
@@ -1133,6 +1885,11 @@ public class DependencyManager : IDependencyManager
                             .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
                             .With("FileName", LogProps.FileName(setupPath))
                             .With("IsAdmin", true));
+                    // Ишью 84: повышение прав здесь обосновано и сохранено осознанно.
+                    // Официальный установщик декодеров пишет DirectShow-фильтры в System32/SysWOW64
+                    // и разделы HKLM — без администратора установка невозможна. Запуск строго
+                    // по явному действию пользователя на странице «Компоненты», событие логируется
+                    // с IsAdmin. Целостность архива перед запуском уже сверена по Sha256 выше.
                     var startInfo = new ProcessStartInfo
                     {
                         FileName = setupPath,
@@ -1387,6 +2144,12 @@ public class DependencyManager : IDependencyManager
 
             bool isZip = archivePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
             int extractedEntries = 0;
+            int skippedEntries = 0;
+
+            // Канонический путь назначения: все извлекаемые файлы обязаны оставаться внутри него.
+            string destinationFull = Path.GetFullPath(destinationDir);
+            string destinationPrefix = destinationFull.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
 
             using var fileStream = File.OpenRead(archivePath);
             using var xzStream = isZip ? null : new XZStream(fileStream);
@@ -1401,6 +2164,14 @@ public class DependencyManager : IDependencyManager
                     string? entryKey = reader.Entry.Key;
                     if (string.IsNullOrEmpty(entryKey)) continue;
 
+                    // Отбрасываем абсолютные пути до срезки верхней папки.
+                    if (IsUnsafeEntryKey(entryKey))
+                    {
+                        skippedEntries++;
+                        LogSkippedEntry(archivePath, entryKey);
+                        continue;
+                    }
+
                     if (dep.StripTopLevelFolder)
                     {
                         int slashIndex = entryKey.IndexOf('/');
@@ -1409,10 +2180,47 @@ public class DependencyManager : IDependencyManager
                         {
                             entryKey = entryKey.Substring(slashIndex + 1);
                         }
+
+                        if (string.IsNullOrEmpty(entryKey)) continue;
+
+                        // Срезка могла оголить абсолютный путь или выход наверх — проверяем повторно.
+                        if (IsUnsafeEntryKey(entryKey))
+                        {
+                            skippedEntries++;
+                            LogSkippedEntry(archivePath, entryKey);
+                            continue;
+                        }
+                    }
+
+                    // Отбрасываем записи с выходом наверх: ни один сегмент не должен быть "..".
+                    if (ContainsParentSegment(entryKey))
+                    {
+                        skippedEntries++;
+                        LogSkippedEntry(archivePath, entryKey);
+                        continue;
+                    }
+
+                    // Канонизация итогового пути и проверка префикса назначения.
+                    string targetPath;
+                    try
+                    {
+                        targetPath = Path.GetFullPath(Path.Combine(destinationFull, entryKey));
+                    }
+                    catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException)
+                    {
+                        skippedEntries++;
+                        LogSkippedEntry(archivePath, entryKey);
+                        continue;
+                    }
+
+                    if (!targetPath.StartsWith(destinationPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        skippedEntries++;
+                        LogSkippedEntry(archivePath, entryKey);
+                        continue;
                     }
 
                     extractedEntries++;
-                    string targetPath = Path.Combine(destinationDir, entryKey);
                     string? dir = Path.GetDirectoryName(targetPath);
                     if (dir != null && !Directory.Exists(dir))
                     {
@@ -1433,8 +2241,60 @@ public class DependencyManager : IDependencyManager
                 source: SourceName,
                 properties: LogProps
                     .Create("FileName", LogProps.FileName(archivePath))
-                    .With("Count", extractedEntries));
+                    .With("Count", extractedEntries)
+                    .With("Skipped", skippedEntries));
         }, cancellationToken);
+    }
+
+    /// <summary>
+    /// Определяет, является ли имя записи архива заведомо опасным: абсолютный путь
+    /// или путь с ведущим разделителем каталога.
+    /// </summary>
+    private static bool IsUnsafeEntryKey(string entryKey)
+    {
+        return entryKey.Length == 0
+            || Path.IsPathRooted(entryKey)
+            || entryKey[0] == '/'
+            || entryKey[0] == '\\';
+    }
+
+    /// <summary>
+    /// Проверяет, содержит ли имя записи сегмент выхода наверх ("..").
+    /// </summary>
+    private static bool ContainsParentSegment(string entryKey)
+    {
+        string[] segments = entryKey.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0)
+        {
+            return true;
+        }
+
+        foreach (string segment in segments)
+        {
+            if (segment == "..")
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Фиксирует в журнале пропуск опасной записи архива, выходящей за пределы папки назначения.
+    /// </summary>
+    private void LogSkippedEntry(string archivePath, string entryKey)
+    {
+        _logService.Write(
+            "dependency.archive.entry_skipped",
+            LogLevel.Warning,
+            LogStatus.Skipped,
+            "Пропущена опасная запись архива: путь выходит за пределы папки назначения",
+            source: SourceName,
+            properties: LogProps
+                .Create("FileName", LogProps.FileName(archivePath))
+                .With("Value", LogProps.FileName(entryKey))
+                .With("ErrorCode", "PATH_TRAVERSAL_BLOCKED"));
     }
 
     /// <summary>
@@ -1455,6 +2315,23 @@ public class DependencyManager : IDependencyManager
                     .Create("Key", LogRedactor.CompactSafeToken(key))
                     .With("ErrorCode", "DEPENDENCY_NOT_IN_MANIFEST"));
             return false;
+        }
+
+        if (GetBinarySource(key) != BinarySource.Builtin)
+        {
+            // Свой файл пользователя никогда не удаляется: встроенной папки
+            // может не быть, статус пересчитывается по фактическому наличию файла.
+            _logService.Write(
+                "dependency.remove.custom_source_skipped",
+                LogLevel.Info,
+                LogStatus.Skipped,
+                $"Удаление зависимости '{dep.DisplayName}' пропущено: задан свой источник бинарника",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("ErrorCode", "BINARY_SOURCE_CUSTOM"));
+            RefreshAllStatuses();
+            return true;
         }
 
         _logService.Write(
@@ -1495,6 +2372,9 @@ public class DependencyManager : IDependencyManager
                                 .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
                                 .With("FileName", LogProps.FileName(exePath))
                                 .With("IsAdmin", true));
+                        // Ишью 84: повышение прав обосновано — официальный деинсталлятор чистит
+                        // системные фильтры и реестр HKLM. Запуск только по явному действию
+                        // пользователя (удаление компонента), событие логируется с IsAdmin.
                         var startInfo = new ProcessStartInfo
                         {
                             FileName = exePath,
@@ -1618,6 +2498,10 @@ public class DependencyManager : IDependencyManager
                             .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
                             .With("FileName", LogProps.FileName(tempBatPath))
                             .With("IsAdmin", true));
+                    // Ишью 84: повышение прав обосновано — резервная чистка системных фильтров
+                    // (System32/SysWOW64) и веток HKLM без официального деинсталлятора.
+                    // Запуск только по явному действию пользователя, скрипт генерируется
+                    // локально (не скачивается), событие логируется с IsAdmin.
                     var startInfo = new ProcessStartInfo
                     {
                         FileName = "cmd.exe",
@@ -1671,7 +2555,13 @@ public class DependencyManager : IDependencyManager
             }
         }
 
-        string folderPath = Path.Combine(_binDir, dep.Subfolder);
+        string folderPath = Path.Combine(BinDir, dep.Subfolder);
+        // Переходный период миграции (ишью 46): файлы могли остаться в каталоге
+        // установки (<exe>\bin), пока канонический каталог уже используется.
+        // Удаляем обе папки, чтобы статус «Компонентов» не расходился с диском
+        // («показывает установлено, а удалить не даёт»).
+        string legacyFolderPath = Path.Combine(_pathManager.GetBaseDirectory(), "bin", dep.Subfolder);
+        bool legacyDiffers = !PathsEqual(folderPath, legacyFolderPath);
         lock (_cachedVersions)
         {
             _cachedVersions.Remove(key);
@@ -1690,7 +2580,9 @@ public class DependencyManager : IDependencyManager
             _updatesAvailable[key] = false;
         }
 
-        if (!Directory.Exists(folderPath))
+        bool canonicalExists = Directory.Exists(folderPath);
+        bool legacyExists = legacyDiffers && Directory.Exists(legacyFolderPath);
+        if (!canonicalExists && !legacyExists)
         {
             _logService.Write(
                 "dependency.folder_missing",
@@ -1708,9 +2600,63 @@ public class DependencyManager : IDependencyManager
             return true;
         }
 
+        // Legacy-остаток удаляем только при побайтовой идентичности дереву назначения:
+        // расходящиеся файлы (например, конфликт после миграции) молча не трём —
+        // это скачанные данные пользователя, а не мусор.
+        bool legacyMatches = canonicalExists && legacyExists && TreesIdentical(legacyFolderPath, folderPath);
+        if (canonicalExists && legacyExists && !legacyMatches)
+        {
+            _logService.Write(
+                "dependency.remove.legacy_diverged",
+                LogLevel.Warning,
+                LogStatus.Skipped,
+                $"В каталоге установки остались отличающиеся файлы зависимости '{dep.DisplayName}', удалена только копия из LocalAppData",
+                null,
+                "DependencyManager",
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("Group", dep.DisplayName)
+                    .With("Retryable", true));
+        }
+
         try
         {
-            Directory.Delete(folderPath, true);
+            if (canonicalExists)
+            {
+                Directory.Delete(folderPath, true);
+            }
+
+            if (legacyExists && (!canonicalExists || legacyMatches))
+            {
+                Directory.Delete(legacyFolderPath, true);
+                _logService.Write(
+                    "dependency.remove.legacy_cleaned",
+                    LogLevel.Info,
+                    LogStatus.Succeeded,
+                    $"Удалён остаток зависимости '{dep.DisplayName}' из каталога установки",
+                    source: SourceName,
+                    properties: LogProps
+                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                        .With("Group", dep.DisplayName));
+            }
+
+            if (legacyExists && canonicalExists && !legacyMatches)
+            {
+                _logService.Write(
+                    "dependency.folder_removal_failed",
+                    LogLevel.Warning,
+                    LogStatus.Skipped,
+                    $"Не удалось полностью удалить зависимость '{dep.DisplayName}': в каталоге установки остались отличающиеся файлы",
+                    null,
+                    "DependencyManager",
+                    properties: LogProps
+                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                        .With("Group", dep.DisplayName)
+                        .With("ErrorCode", "DEPENDENCY_LEGACY_DIVERGED"));
+                RefreshAllStatuses();
+                return false;
+            }
+
             _logService.Write(
                 "dependency.remove.completed",
                 LogLevel.Info,
@@ -1853,7 +2799,7 @@ public class DependencyManager : IDependencyManager
             using var updateCheckTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(UpdateCheckHttpTimeoutSeconds));
             using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/krnzhnr/k-tools/releases/tags/deps-v1");
             request.Headers.UserAgent.Clear();
-            request.Headers.UserAgent.ParseAdd("K-Tools-DependencyManager-WinUI3");
+            request.Headers.UserAgent.ParseAdd("KTools-DependencyManager-WinUI3");
 
             using var response = await TrySendUpdateCheckAsync(request, updateCheckTimeout.Token, "deps");
             if (response == null)
@@ -1907,55 +2853,67 @@ public class DependencyManager : IDependencyManager
                         // с общим бюджетом времени; закэшированное не перезапрашивается.
                         var versionProbeWatch = Stopwatch.StartNew();
 
-                        // Проверяем FFmpeg (+ QAAC): обновление доступно, если отличается версия FFmpeg или версия QAAC
-                        if (IsInstalled("ffmpeg"))
+                        // Проверяем FFmpeg и QAAC раздельно (ишью 54): обновление доступно,
+                        // если отличается версия соответствующего компонента
+                        bool ffmpegInstalled = IsInstalled("ffmpeg");
+                        bool qaacInstalled = IsInstalled("qaac");
+                        if (ffmpegInstalled || qaacInstalled)
                         {
                             bool ffmpegUpdate = false;
-                            string localFfmpegVer = (await GetInstalledVersionWithinBudgetAsync("ffmpeg", versionProbeWatch)).TrimStart('v', 'V').Trim();
-                            if (remoteVersions.TryGetValue("ffmpeg", out var remoteFfmpeg) &&
-                                !string.IsNullOrEmpty(localFfmpegVer))
+                            if (ffmpegInstalled)
                             {
-                                string cleanRemoteFfmpeg = remoteFfmpeg.TrimStart('v', 'V').Trim();
-                                if (!cleanRemoteFfmpeg.Equals(localFfmpegVer, StringComparison.OrdinalIgnoreCase))
+                                string localFfmpegVer = (await GetInstalledVersionWithinBudgetAsync("ffmpeg", versionProbeWatch)).TrimStart('v', 'V').Trim();
+                                if (remoteVersions.TryGetValue("ffmpeg", out var remoteFfmpeg) &&
+                                    !string.IsNullOrEmpty(localFfmpegVer))
                                 {
-                                    ffmpegUpdate = true;
-                                    _logService.Write(
-                                    "dependency.update.available",
-                                    LogLevel.Info,
-                                    LogStatus.Changed,
-                                    $"Обнаружена новая версия FFmpeg: удалённая {LogRedactor.CompactSafeToken(remoteFfmpeg)}, локальная {LogRedactor.CompactSafeToken(localFfmpegVer)}",
-                                    source: SourceName,
-                                    properties: LogProps
-                                        .Create("Key", "ffmpeg")
-                                        .With("Version", LogRedactor.CompactSafeToken(remoteFfmpeg)));
-                                }
-                            }
-
-                            string localQaacVer = (await GetInstalledVersionWithinBudgetAsync("qaac", versionProbeWatch)).TrimStart('v', 'V').Trim();
-                            if (remoteVersions.TryGetValue("qaac", out var remoteQaac) &&
-                                !string.IsNullOrEmpty(localQaacVer))
-                            {
-                                string cleanRemoteQaac = remoteQaac.TrimStart('v', 'V').Trim();
-                                if (!cleanRemoteQaac.Equals(localQaacVer, StringComparison.OrdinalIgnoreCase))
-                                {
-                                    ffmpegUpdate = true;
-                                    _logService.Write(
+                                    string cleanRemoteFfmpeg = remoteFfmpeg.TrimStart('v', 'V').Trim();
+                                    if (!cleanRemoteFfmpeg.Equals(localFfmpegVer, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        ffmpegUpdate = true;
+                                        _logService.Write(
                                         "dependency.update.available",
                                         LogLevel.Info,
                                         LogStatus.Changed,
-                                        $"Обнаружена новая версия QAAC: удалённая {LogRedactor.CompactSafeToken(remoteQaac)}, локальная {LogRedactor.CompactSafeToken(localQaacVer)}",
+                                        $"Обнаружена новая версия FFmpeg: удалённая {LogRedactor.CompactSafeToken(remoteFfmpeg)}, локальная {LogRedactor.CompactSafeToken(localFfmpegVer)}",
                                         source: SourceName,
                                         properties: LogProps
-                                            .Create("Key", "qaac")
-                                            .With("Version", LogRedactor.CompactSafeToken(remoteQaac)));
+                                            .Create("Key", "ffmpeg")
+                                            .With("Version", LogRedactor.CompactSafeToken(remoteFfmpeg)));
+                                    }
+                                }
+                            }
+
+                            bool qaacUpdate = false;
+                            if (qaacInstalled)
+                            {
+                                string localQaacVer = (await GetInstalledVersionWithinBudgetAsync("qaac", versionProbeWatch)).TrimStart('v', 'V').Trim();
+                                if (remoteVersions.TryGetValue("qaac", out var remoteQaac) &&
+                                    !string.IsNullOrEmpty(localQaacVer))
+                                {
+                                    string cleanRemoteQaac = remoteQaac.TrimStart('v', 'V').Trim();
+                                    if (!cleanRemoteQaac.Equals(localQaacVer, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        qaacUpdate = true;
+                                        _logService.Write(
+                                            "dependency.update.available",
+                                            LogLevel.Info,
+                                            LogStatus.Changed,
+                                            $"Обнаружена новая версия QAAC: удалённая {LogRedactor.CompactSafeToken(remoteQaac)}, локальная {LogRedactor.CompactSafeToken(localQaacVer)}",
+                                            source: SourceName,
+                                            properties: LogProps
+                                                .Create("Key", "qaac")
+                                                .With("Version", LogRedactor.CompactSafeToken(remoteQaac)));
+                                    }
                                 }
                             }
 
                             lock (_updatesAvailable)
                             {
                                 _updatesAvailable["ffmpeg"] = ffmpegUpdate;
+                                _updatesAvailable["qaac"] = qaacUpdate;
                             }
                             StatusChanged?.Invoke("ffmpeg", GetStatus("ffmpeg"));
+                            StatusChanged?.Invoke("qaac", GetStatus("qaac"));
                         }
 
                         // Проверяем остальные зависимости из манифеста
@@ -2175,7 +3133,7 @@ public class DependencyManager : IDependencyManager
             using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/yt-dlp/yt-dlp-nightly-builds/releases/latest");
             // GitHub API требует User-Agent
             request.Headers.UserAgent.Clear();
-            request.Headers.UserAgent.ParseAdd("K-Tools-DependencyManager-WinUI3");
+            request.Headers.UserAgent.ParseAdd("KTools-DependencyManager-WinUI3");
 
             using var response = await TrySendUpdateCheckAsync(request, ytdlpTimeout.Token, "yt-dlp");
             if (response == null)
@@ -2359,7 +3317,7 @@ public class DependencyManager : IDependencyManager
                     .With("HostLabel", "api.github.com"));
 
             // Ищем последний релиз в ggml-org/whisper.cpp, содержащий бинарные сборки
-            var (latestTag, _) = await FindLatestWhisperReleaseWithAssetsAsync();
+            var (latestTag, latestAssets) = await FindLatestWhisperReleaseWithAssetsAsync();
             if (string.IsNullOrEmpty(latestTag))
             {
                 _logService.Write(
@@ -2409,6 +3367,9 @@ public class DependencyManager : IDependencyManager
             {
                 if (IsInstalled(wKey))
                 {
+                    // Ишью 84: перед скачиванием освежаем пин хеша из digest свежего релиза,
+                    // чтобы сверка проверяла именно новое содержимое, а не старый релиз.
+                    RefreshRegistrySha256FromAssets(wKey, latestAssets);
                     lock (_updatesAvailable) { _updatesAvailable[wKey] = true; }
                     _logService.Write(
                         "dependency.update.install_started",
@@ -2462,7 +3423,7 @@ public class DependencyManager : IDependencyManager
             using var whisperTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(UpdateCheckHttpTimeoutSeconds));
             using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10");
             request.Headers.UserAgent.Clear();
-            request.Headers.UserAgent.ParseAdd("K-Tools-DependencyManager-WinUI3");
+            request.Headers.UserAgent.ParseAdd("KTools-DependencyManager-WinUI3");
 
             using var response = await TrySendUpdateCheckAsync(request, whisperTimeout.Token, "whisper");
             if (response == null)
@@ -2525,6 +3486,65 @@ public class DependencyManager : IDependencyManager
         }
 
         return (string.Empty, null);
+    }
+
+    /// <summary>
+    /// Освежает пин SHA-256 записи реестра из digest свежего релиза апстрима (ишью 84).
+    /// Имя ассета обязано совпадать с <see cref="DependencyInfo.ArchiveName"/>, иначе пин не трогается.
+    /// </summary>
+    /// <param name="key">Ключ зависимости в реестре.</param>
+    /// <param name="assets">Клонированный массив ассетов релиза GitHub (может быть null).</param>
+    private void RefreshRegistrySha256FromAssets(string key, JsonElement? assets)
+    {
+        if (assets is not { ValueKind: JsonValueKind.Array } assetsArray)
+        {
+            return;
+        }
+
+        var dep = _registry.FirstOrDefault(d => d.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+        if (dep == null || string.IsNullOrWhiteSpace(dep.ArchiveName))
+        {
+            return;
+        }
+
+        foreach (var asset in assetsArray.EnumerateArray())
+        {
+            string name = asset.TryGetProperty("name", out var nameProp)
+                ? (nameProp.GetString() ?? string.Empty)
+                : string.Empty;
+            if (!string.Equals(name, dep.ArchiveName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string digest = asset.TryGetProperty("digest", out var digestProp)
+                ? (digestProp.GetString() ?? string.Empty)
+                : string.Empty;
+            const string prefix = "sha256:";
+            if (digest.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                digest = digest[prefix.Length..];
+            }
+
+            digest = digest.Trim();
+            if (string.IsNullOrWhiteSpace(digest))
+            {
+                return;
+            }
+
+            dep.Sha256 = digest;
+            _logService.Write(
+                "dependency.hash.repinned",
+                LogLevel.Debug,
+                LogStatus.Changed,
+                $"Пин хеша зависимости '{dep.Key}' освежён из свежего релиза апстрима",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("FileName", LogProps.FileName(dep.ArchiveName))
+                    .With("Fingerprint", LogProps.Fingerprint(digest)));
+            return;
+        }
     }
 
     /// <summary>

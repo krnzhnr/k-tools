@@ -31,17 +31,35 @@ public interface IFFmpegRunner
         ProcessExecutionContext? context = null);
 
     /// <summary>
+    /// Перегрузка с предельным сроком ожидания зависшего кодирования (ишью #110):
+    /// без него stall GPU-энкодера ждёт вечно. Отдельный метод (а не optional-параметр),
+    /// чтобы существующие моки Moq с 9 аргументами продолжали привязываться.
+    /// </summary>
+    Task<ProcessResult> RunAsync(
+        string inputPath,
+        string? outputPath,
+        List<string>? extraArgs,
+        List<string>? inputArgs,
+        bool overwrite,
+        double totalDuration,
+        Action<ProgressInfo>? onProgress,
+        CancellationToken cancellationToken,
+        ProcessExecutionContext? context,
+        TimeSpan? timeout);
+
+    /// <summary>
     /// Получить техническую информацию о медиафайле в формате JSON через ffprobe.
     /// </summary>
-    Task<JsonDocument?> GetVideoInfoAsync(string filePath, ProcessExecutionContext? context = null);
+    Task<JsonDocument?> GetVideoInfoAsync(string filePath, ProcessExecutionContext? context = null, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Быстро определяет длительность медиафайла в секундах путем считывания заголовочного вывода FFmpeg (Duration: HH:MM:SS.ms).
     /// Используется как высоконадежный фоллбэк для сырых потоков (AC3, EAC3, DTS, MP3 VBR), где ffprobe возвращает N/A.
     /// </summary>
     /// <param name="filePath">Абсолютный путь к исследуемому медиафайлу.</param>
+    /// <param name="cancellationToken">Токен отмены зонда (ишью #122): прерванный зонд не ждёт процесс.</param>
     /// <returns>Длительность в секундах или 0.0 при невозможности определить.</returns>
-    Task<double> ProbeDurationViaFfmpegAsync(string filePath);
+    Task<double> ProbeDurationViaFfmpegAsync(string filePath, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Извлечь выбранную дорожку субтитров и перекодировать её в формат ASS.
@@ -83,6 +101,11 @@ public interface IFFmpegRunner
     /// Проверить поддержку параметра Temporal AQ для NVENC.
     /// </summary>
     Task<bool> CheckNvencTemporalAqSupportAsync();
+
+    /// <summary>
+    /// Проверить поддержку аппаратного кодирования AV1 через NVENC (наличие AV1-блока в видеокарте).
+    /// </summary>
+    Task<bool> CheckNvencAv1SupportAsync();
 
     /// <summary>
     /// Выполнить зондирование и автоматическое определение обрезки черных полос (cropdetect).

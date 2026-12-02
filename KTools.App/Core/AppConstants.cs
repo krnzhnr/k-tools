@@ -140,9 +140,14 @@ public static class AppConstants
         public const string StreamReplacement = "\uE8AB";
         public const string TrackExtractor = "\uE7AC";
         public const string SubtitlesConvert = "\uE8D2";
-        public const string SubtitlesShift = "\uE121";
-        public const string AudioTransplant = "\uE8AB";
+        // Ишью 104: был дубль E121 (Clock, как у AudioShift) — у сдвига субтитров
+        // свой глиф CC (E7F0) из каталога Segoe MDL2 Assets, E9D2 (BitrateViewer) не занят.
+        public const string SubtitlesShift = "\uE7F0";
+        // Ишью 104: был дубль E8AB (Switch, как у StreamReplacement) — у пересадки аудио
+        // свой глиф RedEye (E7B3): пересадка идёт с визуальной синхронизацией по осциллограмме.
+        public const string AudioTransplant = "\uE7B3";
         public const string Calculator = "\uE1D0";
+        public const string BitrateViewer = "\uE9D2";
         public const string MediaDownloader = "\uE128";
         public const string SpeechRecognition = "\uE8D4";
     }
@@ -175,7 +180,15 @@ public static class AppConstants
     }
 
     /// <summary>
-    /// Текстовые метаданные (названия и описания) всех 12 скриптов приложения.
+    /// Общее число скриптов, зарегистрированных в реестре скриптов.
+    /// Используется как начальная ёмкость списка в реестре.
+    /// При регистрации нового скрипта обновить вместе со списком регистрации.
+    /// </summary>
+    public const int ScriptCount = 18;
+
+    /// <summary>
+    /// Текстовые метаданные (названия и описания) скриптов приложения.
+    /// Число записей соответствует <see cref="ScriptCount"/>.
     /// </summary>
     public static class ScriptMetadata
     {
@@ -233,6 +246,10 @@ public static class AppConstants
 
         public const string SpeechRecognitionName = "Распознавание речи";
         public const string SpeechRecognitionDesc = "Транскрибация речи в текст и субтитры (SRT/VTT/TXT) через Whisper AI с поддержкой GPU.";
+
+        // --- Сетевые скрипты ---
+        public const string MediaDownloaderName = "Загрузка медиа";
+        public const string MediaDownloaderDesc = "Загрузка видео- и аудиофайлов из сети по URL-адресам через yt-dlp";
     }
 
     /// <summary>

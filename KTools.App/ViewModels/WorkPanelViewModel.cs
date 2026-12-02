@@ -1,12 +1,12 @@
 // -*- coding: utf-8 -*-
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -27,50 +27,140 @@ namespace KTools_App.ViewModels;
 /// Модель представления универсальной рабочей панели для выполнения скриптов обработки медиа.
 /// Полностью изолирована от UI-элементов, управляет ходом асинхронного выполнения CLI-процессов.
 /// </summary>
-public partial class WorkPanelViewModel : ThreadSafeViewModel
+public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
 {
     private const string SourceName = nameof(WorkPanelViewModel);
+
+    /// <summary>
+    /// Группа настроек для запоминаемых выходных путей (ишью #42).
+    /// Хранение напрямую через ISettingsManager без типизированных свойств.
+    /// Пути лежат в общей группе: нормализация в SettingsManager удаляет
+    /// лишние ключи из групп Script_*, там хранить нельзя.
+    /// </summary>
+    public const string DefaultOutputPathSettingsGroup = "General";
+
+    /// <summary>
+    /// Legacy-ключ общего выходного пути по умолчанию в настройках.
+    /// Используется только для миграции существующих установок:
+    /// старое общее значение подхватывается каждым скриптом,
+    /// дальше пути живут независимо по ключам <see cref="GetScriptOutputPathKey"/>.
+    /// </summary>
+    public const string DefaultOutputPathSettingsKey = "DefaultOutputPath";
+
+    /// <summary>
+    /// Возвращает ключ запоминаемого выходного пути для скрипта.
+    /// Пустое имя — legacy-ключ (миграция); иначе "DefaultOutputPath_" + имя
+    /// с заменами "/", "\", " ", "→" на "_" (как в SettingsManager.GetSafeGroupName,
+    /// но без префикса Script_). Хранение — в группе General, см. выше.
+    /// </summary>
+    public static string GetScriptOutputPathKey(string? scriptName)
+    {
+        if (string.IsNullOrWhiteSpace(scriptName))
+        {
+            return DefaultOutputPathSettingsKey;
+        }
+
+        return "DefaultOutputPath_" + scriptName
+            .Replace("/", "_")
+            .Replace("\\", "_")
+            .Replace(" ", "_")
+            .Replace("→", "_");
+    }
+
+    /// <summary>
+    /// Ключ переключателя «Запоминать выходные пути» в настройках (ишью #42).
+    /// По умолчанию включён — путь сохраняется и восстанавливается;
+    /// при выключенном значении работают только внутрисессионные значения.
+    /// </summary>
+    public const string RememberOutputPathsSettingsKey = "RememberOutputPaths";
+
+    private bool _isRestoringOutputPath;
     private readonly INavigationService _navigationService;
     private readonly IDialogService _dialogService;
     private readonly ISettingsManager _settingsManager;
     private readonly ILogService _logService;
     private readonly IDependencyManager _dependencyManager;
     private readonly IMediaProbeService _mediaProbeService;
+    private readonly IQueueExecutionService _queueExecution;
 
     private ObservableCollection<FileQueueItem> _files = new();
-    private DateTime _startTime;
-    private readonly Dictionary<int, double> _filesProgress = new();
-    private double _progressSumTotal;
-    private int _finishedCountIndex;
-    private readonly Dictionary<int, (int Tick, double Percent, string Msg, double Fps, string Bitrate)> _lastProgressEmit = new();
-    private readonly HashSet<int> _finishedIndices = new();
-    private readonly Dictionary<int, double> _activeFps = new();
-    private readonly Dictionary<int, string> _activeBitrates = new();
+
+    /// <summary>
+    /// Источник отмены фоновых зондов очереди (ишью #122).
+    /// Пересоздаётся только при смене контекста панели (другой скрипт или другая
+    /// коллекция файлов): возврат на экран с другой вкладки анализ не прерывает.
+    /// </summary>
+    private CancellationTokenSource _probeCts = new();
+
+    /// <summary>
+    /// Защита <see cref="_probeCts"/> и <see cref="_pendingProbes"/>.
+    /// </summary>
+    private readonly object _probeLock = new();
+
+    /// <summary>
+    /// Зонды, которые уже идут: элемент → источник отмены их контекста.
+    /// Повторная инициализация панели не должна запускать второй зонд на тот же
+    /// файл, но зонд отменённого контекста не мешает новому: иначе файл,
+    /// переживший смену скрипта, остался бы без структуры навсегда.
+    /// </summary>
+    private readonly Dictionary<FileQueueItem, CancellationTokenSource> _pendingProbes = new();
+
+    /// <summary>
+    /// Элементы, чей зонд завершился без структуры (файл недоступен, утилита не ответила).
+    /// Повторный вход на экран пробует анализ снова: разовый сбой не должен навсегда
+    /// оставлять файл без дорожек. Защищается <see cref="_probeLock"/>.
+    /// </summary>
+    private readonly HashSet<FileQueueItem> _failedProbes = new();
+
+    private QueueExecutionSession? ActiveSession
+    {
+        get
+        {
+            AbstractScript? active = ActiveScript;
+            if (active is null)
+            {
+                return null;
+            }
+
+            return _queueExecution.TryGetSession(active, out QueueExecutionSession? session) ? session : null;
+        }
+    }
+
     private Dictionary<string, List<int>> _selectedTracks = new();
     private Dictionary<string, List<int>> _selectedAttachments = new();
-    private readonly object _resultLock = new();
-    private readonly Dictionary<string, ExecutionResult> _itemResults = new(StringComparer.Ordinal);
-    private List<ExecutionContext> _itemContexts = new();
-    private ExecutionContext? _batchContext;
-    private int _succeededCount;
-    private int _failedCount;
-    private int _cancelledCount;
-    private int _skippedCount;
-    private int _partiallySucceededCount;
-    private ExecutionResult? _lastQueueResult;
-    private AbstractScript? _executionScript;
 
-    public string? CurrentOperationId => _batchContext?.OperationId;
+    public string? CurrentOperationId => ActiveSession?.BatchContext.OperationId;
 
-    public ExecutionResult? LastQueueResult => _lastQueueResult;
+    public ExecutionResult? LastQueueResult
+    {
+        get
+        {
+            QueueExecutionSession? session = ActiveSession;
+            if (session is null)
+            {
+                return null;
+            }
+
+            lock (session.ResultLock)
+            {
+                return session.LastQueueResult;
+            }
+        }
+    }
 
     public IReadOnlyList<ExecutionResult> TypedItemResults
     {
         get
         {
-            lock (_resultLock)
+            QueueExecutionSession? session = ActiveSession;
+            if (session is null)
             {
-                return _itemResults.Values
+                return Array.Empty<ExecutionResult>();
+            }
+
+            lock (session.ResultLock)
+            {
+                return session.ItemResults.Values
                     .OrderBy(result => result.Context.ItemIndex)
                     .ToArray();
             }
@@ -81,9 +171,15 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
     {
         get
         {
-            lock (_resultLock)
+            QueueExecutionSession? session = ActiveSession;
+            if (session is null)
             {
-                return _succeededCount;
+                return 0;
+            }
+
+            lock (session.ResultLock)
+            {
+                return session.SucceededCount;
             }
         }
     }
@@ -92,9 +188,15 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
     {
         get
         {
-            lock (_resultLock)
+            QueueExecutionSession? session = ActiveSession;
+            if (session is null)
             {
-                return _failedCount;
+                return 0;
+            }
+
+            lock (session.ResultLock)
+            {
+                return session.FailedCount;
             }
         }
     }
@@ -103,9 +205,15 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
     {
         get
         {
-            lock (_resultLock)
+            QueueExecutionSession? session = ActiveSession;
+            if (session is null)
             {
-                return _cancelledCount;
+                return 0;
+            }
+
+            lock (session.ResultLock)
+            {
+                return session.CancelledCount;
             }
         }
     }
@@ -114,9 +222,15 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
     {
         get
         {
-            lock (_resultLock)
+            QueueExecutionSession? session = ActiveSession;
+            if (session is null)
             {
-                return _skippedCount;
+                return 0;
+            }
+
+            lock (session.ResultLock)
+            {
+                return session.SkippedCount;
             }
         }
     }
@@ -125,9 +239,15 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
     {
         get
         {
-            lock (_resultLock)
+            QueueExecutionSession? session = ActiveSession;
+            if (session is null)
             {
-                return _partiallySucceededCount;
+                return 0;
+            }
+
+            lock (session.ResultLock)
+            {
+                return session.PartiallySucceededCount;
             }
         }
     }
@@ -146,9 +266,60 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
 
     /// <summary>
     /// Пользовательский путь для сохранения обработанных файлов.
+    /// Смена значения (обзор, перетаскивание, ручной ввод) сохраняется в настройки,
+    /// очистка поля затирает сохранённое значение.
     /// </summary>
     [ObservableProperty]
     public partial string OutputPath { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Сохраняет смену выходного пути в настройки скрипта (ишью #42).
+    /// Во время восстановления из настроек запись пропускается, чтобы временная
+    /// недоступность папки (сеть, отключённый диск) не стирала сохранённое значение.
+    /// </summary>
+    partial void OnOutputPathChanged(string value)
+    {
+        string path = value ?? string.Empty;
+        if (ActiveScript != null)
+        {
+            ActiveScript.SavedOutputPath = path;
+        }
+
+        if (_isRestoringOutputPath)
+        {
+            return;
+        }
+
+        PersistOutputPath(path, ActiveScript?.Name);
+    }
+
+    /// <summary>
+    /// Записывает выходной путь скрипта в настройки напрямую через ISettingsManager.
+    /// Пустое значение затирает сохранённое. Несуществующие пути на записи не отбрасываются:
+    /// проверка существования выполняется только при восстановлении.
+    /// </summary>
+    private void PersistOutputPath(string? value, string? scriptName)
+    {
+        if (!IsOutputPathRememberingEnabled())
+        {
+            return;
+        }
+
+        string normalized = string.IsNullOrWhiteSpace(value) ? string.Empty : value.Trim();
+        _settingsManager.SetSetting(DefaultOutputPathSettingsGroup, GetScriptOutputPathKey(scriptName), normalized);
+    }
+
+    /// <summary>
+    /// Читает переключатель «Запоминать выходные пути» (ишью #42).
+    /// Отсутствие ключа означает включённое поведение: так работают существующие установки.
+    /// </summary>
+    private bool IsOutputPathRememberingEnabled()
+    {
+        return _settingsManager.GetSetting(
+            DefaultOutputPathSettingsGroup,
+            RememberOutputPathsSettingsKey,
+            true);
+    }
 
     /// <summary>
     /// Динамический текст плейсхолдера для поля выбора выходного пути.
@@ -222,6 +393,24 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
     private readonly ITaskbarProgressService? _taskbarProgress;
 
     /// <summary>
+    /// Владельцы индикатора панели задач по идентификаторам операций (ишью #123).
+    /// Параллельные сессии делят один значок окна: каждая регистрируется первым
+    /// отчётом о прогрессе и снимается при финише (счётчик по
+    /// BatchContext.OperationId). Индикатор ведёт самая ранняя живая сессия,
+    /// чужая сессия не сбрасывает и не перекрашивает чужой прогресс.
+    /// Доступ синхронизирован: отчёты идут из фоновых задач.
+    /// </summary>
+    private readonly Dictionary<string, int> _taskbarRefCounts = new(StringComparer.Ordinal);
+
+    private readonly Dictionary<string, double> _taskbarPercents = new(StringComparer.Ordinal);
+
+    private readonly List<string> _taskbarOrder = new();
+
+    private string? _taskbarOwnerId;
+
+    private readonly object _taskbarLock = new();
+
+    /// <summary>
     /// Инициализирует новый экземпляр WorkPanelViewModel с внедрением зависимостей.
     /// </summary>
     public WorkPanelViewModel(
@@ -231,6 +420,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
         ILogService logService,
         IDependencyManager dependencyManager,
         IMediaProbeService mediaProbeService,
+        IQueueExecutionService queueExecutionService,
         ITaskbarProgressService? taskbarProgressService = null)
     {
         _navigationService = navigationService ?? throw new ArgumentNullException(nameof(navigationService));
@@ -239,13 +429,36 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
         _logService = logService ?? throw new ArgumentNullException(nameof(logService));
         _dependencyManager = dependencyManager ?? throw new ArgumentNullException(nameof(dependencyManager));
         _mediaProbeService = mediaProbeService ?? throw new ArgumentNullException(nameof(mediaProbeService));
+        _queueExecution = queueExecutionService ?? throw new ArgumentNullException(nameof(queueExecutionService));
         _taskbarProgress = taskbarProgressService;
 
+        RegisterMessengerSubscriptions();
+    }
+
+    /// <summary>
+    /// Подписывает ViewModel на сообщения WeakReferenceMessenger (ишью #125).
+    /// Вызывается из конструктора и повторно из
+    /// <see cref="Initialize(KTools_App.Core.AbstractScript, System.Collections.ObjectModel.ObservableCollection{KTools_App.Core.FileQueueItem})"/> после
+    /// <see cref="Dispose()"/>: страница кэшируется фреймом, поэтому выгрузка
+    /// (Unloaded) снимает подписки, а следующий вход их восстанавливает.
+    /// </summary>
+    private void RegisterMessengerSubscriptions()
+    {
         // Регистрация подписки на сообщение изменения выбора дорожек
         CommunityToolkit.Mvvm.Messaging.WeakReferenceMessenger.Default.Register<Messages.TrackSelectedMessage>(this, (r, m) =>
         {
             _selectedTracks = m.SelectedTracks;
             _selectedAttachments = m.SelectedAttachments;
+        });
+
+        // Выключение запоминания путей возвращает поведение до внедрения сохранения:
+        // текущий путь сбрасывается, файлы идут в папки своих исходников.
+        CommunityToolkit.Mvvm.Messaging.WeakReferenceMessenger.Default.Register<OutputPathRememberingChangedMessage>(this, (r, m) =>
+        {
+            if (!m.IsEnabled && !string.IsNullOrEmpty(OutputPath))
+            {
+                OutputPath = string.Empty;
+            }
         });
     }
 
@@ -257,6 +470,14 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
         AbstractScript script,
         ObservableCollection<FileQueueItem> files)
     {
+        // Кэшированная страница входит повторно после Unloaded/Dispose:
+        // подписки мессенджера восстанавливаются, флаг снятия блокировки сброшен.
+        if (_disposed)
+        {
+            _disposed = false;
+            RegisterMessengerSubscriptions();
+        }
+
         if (ActiveScript != null)
         {
             ActiveScript.StateChanged -= OnScriptStateChanged;
@@ -267,8 +488,20 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
             Files.CollectionChanged -= OnFilesCollectionChanged;
         }
 
+        // Тот же скрипт и та же очередь означают возврат на экран с другой вкладки:
+        // уже идущие зонды продолжают работать, иначе отмена теряет их результаты.
+        bool isSameContext = ReferenceEquals(ActiveScript, script) && ReferenceEquals(Files, files);
+
         ActiveScript = script;
         Files = files;
+
+        // Возврат на экран снимает отметку отсоединения с живых элементов (ишью #121).
+        _queueExecution.PruneDetached(files);
+
+        if (!isSameContext)
+        {
+            ResetProbeCts();
+        }
 
         if (Files != null)
         {
@@ -339,29 +572,143 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
         // Поскольку файлы в FilesQueue (ссылающемся на Files)
         // сохраняются на протяжении всей жизни скрипта,
         // нам не нужно очищать и наполнять коллекцию заново.
-        // Мы просто запускаем анализ для файлов, у которых он
-        // по какой-то причине отсутствует (например, не завершился).
+        // Запускаем анализ для файлов, у которых он не выполнялся,
+        // не завершился или завершился без структуры (разовый сбой).
         foreach (var item in Files)
         {
-            if (item.MediaInfo == null)
+            if (item.MediaInfo == null || IsProbeFailed(item))
             {
                 StartAsyncAnalysis(item);
             }
         }
 
         LogText = ActiveScript.SavedLogText ?? string.Empty;
-        OutputPath = ActiveScript.SavedOutputPath ?? string.Empty;
+        RestoreScriptOutputPath(ActiveScript);
 
-        StatusText =
-            ActiveScript.SavedStatusText ?? "Ожидание запуска...";
-        GlobalProgressValue = ActiveScript.SavedGlobalProgress;
-        IsProcessing = ActiveScript.IsProcessing;
+        ProjectExecutionState(ActiveScript);
         IsStartButtonEnabled = !IsProcessing && CheckDependencies();
+    }
+
+    /// <summary>
+    /// Собирает текущие настройки активного скрипта из SettingsManager на основе схемы (ишью #121).
+    /// Единственная точка чтения настроек очереди: Code-Behind делегирует сюда,
+    /// чтобы знание о схеме настроек не дублировалось между View и ViewModel.
+    /// Возвращает пустой словарь, если активный скрипт не задан.
+    /// </summary>
+    public Dictionary<string, object> ReadCurrentSettings()
+    {
+        var settings = new Dictionary<string, object>();
+        AbstractScript? script = ActiveScript;
+        if (script is null)
+        {
+            return settings;
+        }
+
+        string settingsGroup = _settingsManager.GetSafeGroupName(script.Name);
+
+        // 1. Считываем все сохранённые на диске/в памяти настройки текущей группы скрипта.
+        var allGroupSettings = _settingsManager.GetAllSettingsInGroup(settingsGroup);
+        foreach (var kvp in allGroupSettings)
+        {
+            settings[kvp.Key] = kvp.Value;
+        }
+
+        // 2. Дополняем/уточняем значениями по умолчанию из схемы.
+        foreach (var field in script.GetFullSettingsSchema())
+        {
+            if (field.Type != SettingType.Subtitle && !settings.ContainsKey(field.Key))
+            {
+                object val = _settingsManager.GetSetting(settingsGroup, field.Key, field.DefaultValue);
+                settings[field.Key] = val;
+            }
+
+            if (field.ChildFields != null && field.ChildFields.Count > 0)
+            {
+                foreach (var child in field.ChildFields)
+                {
+                    if (child.Type != SettingType.Subtitle && !settings.ContainsKey(child.Key))
+                    {
+                        object childVal = _settingsManager.GetSetting(settingsGroup, child.Key, child.DefaultValue);
+                        settings[child.Key] = childVal;
+                    }
+                }
+            }
+        }
+
+        return settings;
+    }
+
+    /// <summary>
+    /// Восстанавливает запоминаемый выходной путь скрипта из настроек (ишью #42).
+    /// Сохранённой папки больше нет — молча откат к дефолту без подстановки битого пути.
+    /// Per-script запись отсутствует (первый запуск, новый скрипт) — откат к legacy-ключу
+    /// (миграция существующих установок); legacy тоже нет — прежнее поведение в памяти скрипта.
+    /// Явная очистка (пустая строка) — дефолт без воскрешения из памяти.
+    /// </summary>
+    private void RestoreScriptOutputPath(AbstractScript script)
+    {
+        string restored;
+        if (!IsOutputPathRememberingEnabled())
+        {
+            // Тогл выключен: поведение до внедрения сохранения — никакого
+            // запомненного пути нет, поле пустое, каждый файл пишется
+            // в свою папку исходников.
+            restored = string.Empty;
+        }
+        else
+        {
+            string? persisted = _settingsManager.GetSetting<string?>(
+                DefaultOutputPathSettingsGroup,
+                GetScriptOutputPathKey(script.Name),
+                null);
+
+            if (persisted is null)
+            {
+                // Per-script ключа нет: миграция — подхватить старое общее значение.
+                persisted = _settingsManager.GetSetting<string?>(
+                    DefaultOutputPathSettingsGroup,
+                    DefaultOutputPathSettingsKey,
+                    null);
+            }
+
+            if (!string.IsNullOrWhiteSpace(persisted))
+            {
+                restored = Directory.Exists(persisted) ? persisted : string.Empty;
+            }
+            else if (persisted is null)
+            {
+                restored = script.SavedOutputPath ?? string.Empty;
+            }
+            else
+            {
+                restored = string.Empty;
+            }
+        }
+
+        _isRestoringOutputPath = true;
+        try
+        {
+            OutputPath = restored;
+        }
+        finally
+        {
+            _isRestoringOutputPath = false;
+        }
+
+        script.SavedOutputPath = restored;
     }
 
     /// <summary>
     /// Сохраняет текущее состояние логов и прогресса скрипта
     /// перед уходом со страницы.
+    /// Прогресс и статус принадлежат живой сессии очереди (ишью #123):
+    /// их ведёт сессия по своему OperationId (UpdateProgressState/FinalizeExecution),
+    /// а общий ProgressValue панели — лишь проекция. Пока сессия жива
+    /// (нет терминального LastQueueResult), SaveState не перезаписывает Saved
+    /// чужим (устаревшим) значением UI — иначе фоновая сессия (например, окно
+    /// между отменой и финализацией) потеряла бы свой прогресс.
+    /// Завершённая сессия итог уже зафиксировала, панель отражает его же —
+    /// запись обратно безопасна. Путь сохраняется всегда.
     /// </summary>
     public void SaveState()
     {
@@ -372,16 +719,16 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
 
         try
         {
-            if (!script.IsProcessing)
+            QueueExecutionSession? session = ActiveSession;
+            bool liveSession = session is not null && session.LastQueueResult is null;
+            if (!script.IsProcessing && !liveSession)
             {
-                lock (_progressLock)
-                {
-                    script.SavedStatusText = StatusText;
-                    script.SavedGlobalProgress = GlobalProgressValue;
-                }
+                script.SavedStatusText = StatusText;
+                script.SavedGlobalProgress = GlobalProgressValue;
             }
 
             script.SavedOutputPath = OutputPath;
+            PersistOutputPath(OutputPath, script.Name);
         }
         finally
         {
@@ -391,12 +738,24 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
 
     /// <summary>
     /// Команда отмены выполнения активного скрипта.
+    /// Гасит батч-токен очереди (убийство процессов) и флаг скрипта.
     /// </summary>
     [RelayCommand]
     private void CancelExecution()
     {
         if (ActiveScript != null && IsProcessing)
         {
+            if (_queueExecution.TryGetSession(ActiveScript, out QueueExecutionSession? session) && session is not null)
+            {
+                try
+                {
+                    session.BatchCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+
             ActiveScript.SavedStatusText = "Отмена выполнения...";
             ActiveScript.RaiseStateChanged();
             ActiveScript.Cancel();
@@ -406,15 +765,20 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
     /// <summary>
     /// Асинхронная команда запуска обработки файлов.
     /// </summary>
-    [RelayCommand]
+    /// <summary>
+    /// Асинхронная команда запуска обработки файлов.
+    /// Параллельные запуски разрешены: каждый скрипт ведёт собственную сессию
+    /// очереди, повторный старт того же скрипта блокируется его флагом IsProcessing.
+    /// </summary>
+    [RelayCommand(AllowConcurrentExecutions = true)]
     private async Task StartExecutionAsync(
         Dictionary<string, object>? settings)
     {
         AbstractScript? script = ActiveScript;
-        if (script == null || IsProcessing) return;
+        if (script == null || script.IsProcessing) return;
 
         var filesList = new List<FileQueueItem>();
-        bool queueStarted = false;
+        QueueExecutionSession? session = null;
         try
         {
             filesList = script.GetProcessableFiles(Files.ToList());
@@ -424,8 +788,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
                 return;
             }
 
-            PrepareExecutionState(script, filesList);
-            queueStarted = true;
+            session = PrepareExecutionState(script, filesList);
 
             var activeSettings = settings ?? new Dictionary<string, object>();
             if (!activeSettings.ContainsKey("selected_tracks_per_file") && _selectedTracks.Count > 0)
@@ -444,17 +807,16 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
             await Task.Run(async () =>
             {
                 await ProcessQueueAsync(
-                    script,
-                    filesList,
+                    session,
                     activeSettings,
                     outPath);
             });
         }
         catch (Exception ex)
         {
-            if (queueStarted)
+            if (session is not null)
             {
-                HandleBatchException(script, filesList, ex);
+                HandleBatchException(session, ex);
             }
             else
             {
@@ -464,41 +826,18 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
     }
 
     /// <summary>
-    /// Инициализирует состояние скрипта перед началом обработки очереди.
+    /// Инициализирует изолированную сессию очереди перед началом обработки.
+    /// Сессия регистрируется по скрипту, поэтому параллельные запуски
+    /// разных скриптов не затирают прогресс и счётчики друг друга.
     /// </summary>
-    private void PrepareExecutionState(AbstractScript script, List<FileQueueItem> filesList)
+    private QueueExecutionSession PrepareExecutionState(AbstractScript script, List<FileQueueItem> filesList)
     {
-        _startTime = DateTime.UtcNow;
-        _filesProgress.Clear();
-        _progressSumTotal = 0.0;
-        _finishedCountIndex = 0;
-        _lastProgressEmit.Clear();
-        _finishedIndices.Clear();
-        _activeFps.Clear();
-        _activeBitrates.Clear();
-        lock (_resultLock)
+        QueueExecutionSession session = _queueExecution.CreateSession(script, filesList);
+
+        if (ReferenceEquals(ActiveScript, script))
         {
-            _itemResults.Clear();
-            _succeededCount = 0;
-            _failedCount = 0;
-            _cancelledCount = 0;
-            _skippedCount = 0;
-            _partiallySucceededCount = 0;
-            _lastQueueResult = null;
-        }
-
-        _executionScript = script;
-        _batchContext = ExecutionContext.CreateBatch(script.GetType().Name, filesList.Count);
-        _itemContexts = filesList
-            .Select((_, index) => _batchContext!.ForItem(index))
-            .ToList();
-
-        IsLogExpanded = false;
-        IsProcessing = true;
-
-        for (int i = 0; i < filesList.Count; i++)
-        {
-            _filesProgress[i] = 0.0;
+            IsLogExpanded = false;
+            IsProcessing = true;
         }
 
         foreach (var item in filesList)
@@ -515,117 +854,201 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
         script.PrepareBatch(filesList.Select(f => f.FilePath));
         script.ResetCancellation();
         script.RaiseStateChanged();
-        ReportTaskbarProgress(0.0);
+        ReportTaskbarProgress(0.0, session.BatchContext.OperationId);
 
         AppendJournalText(
+            script,
             $"Начало обработки: {filesList.Count} файлов.",
-            _batchContext);
+            session.BatchContext);
         AppendJournalText(
+            script,
             $"🚀 Запуск скрипта '{script.Name}' для {filesList.Count} файлов.",
-            _batchContext);
+            session.BatchContext);
         WriteQueueEvent(
             "exec.queue.started",
             LogLevel.Info,
             LogStatus.Running,
             "Очередь обработки запущена",
-            _batchContext,
+            session.BatchContext,
             new Dictionary<string, object?>
             {
                 ["Total"] = filesList.Count,
-                ["ScriptId"] = _batchContext.ScriptId
+                ["ScriptId"] = session.BatchContext.ScriptId
             });
+        return session;
     }
 
+    /// <summary>
+    /// Чистое планирование параллельности очереди: сколько файлов гнать одновременно.
+    /// Скрипты с лимитом разборки (разборка контейнера) читают свой тумблер,
+    /// остальные параллельные — общий. Возвращает 1 для последовательной обработки.
+    /// </summary>
+    public static int ResolveMaxParallelism(
+        bool supportsParallel,
+        bool usesDemuxLimit,
+        bool enableParallel,
+        int maxParallelTasks,
+        bool enableParallelDemux,
+        int maxParallelDemuxTasks)
+    {
+        if (!supportsParallel)
+        {
+            return 1;
+        }
+
+        if (usesDemuxLimit)
+        {
+            return enableParallelDemux ? Math.Max(1, maxParallelDemuxTasks) : 1;
+        }
+
+        return enableParallel ? Math.Max(1, maxParallelTasks) : 1;
+    }
+
+
     private async Task ProcessQueueAsync(
-        AbstractScript script,
-        List<FileQueueItem> filesList,
+        QueueExecutionSession session,
         Dictionary<string, object> settings,
         string? outPath)
     {
+        AbstractScript script = session.Script;
+        List<FileQueueItem> filesList = session.Files;
         int total = filesList.Count;
-        bool supportsParallel = script.SupportsParallel && _settingsManager.EnableParallel;
-        int maxParallel = supportsParallel ? Math.Max(1, _settingsManager.MaxParallelTasks) : 1;
+        int maxParallel = ResolveMaxParallelism(
+            script.SupportsParallel,
+            script.UsesDemuxParallelLimit,
+            _settingsManager.EnableParallel,
+            _settingsManager.MaxParallelTasks,
+            _settingsManager.EnableParallelDemux,
+            _settingsManager.MaxParallelDemuxTasks);
+        CancellationToken batchToken = session.BatchCts.Token;
 
-        if (supportsParallel && maxParallel > 1 && total > 1)
+        try
         {
-            using var semaphore = new System.Threading.SemaphoreSlim(maxParallel);
-            var tasks = new List<Task>(total);
-
-            for (int i = 0; i < total; i++)
+            if (maxParallel > 1 && total > 1)
             {
-                if (script.IsCancelled)
+                using var semaphore = new System.Threading.SemaphoreSlim(maxParallel);
+                var tasks = new List<Task>(total);
+
+                for (int i = 0; i < total; i++)
                 {
-                    break;
+                    batchToken.ThrowIfCancellationRequested();
+
+                    await semaphore.WaitAsync(batchToken).ConfigureAwait(false);
+
+                    if (script.IsCancelled || batchToken.IsCancellationRequested)
+                    {
+                        semaphore.Release();
+                        break;
+                    }
+
+                    int index = i;
+                    FileQueueItem fileItem = filesList[index];
+                    ExecutionContext context = session.ItemContexts[index];
+                    CancellationTokenSource itemCts = CancellationTokenSource.CreateLinkedTokenSource(batchToken);
+                    lock (session.ItemSources)
+                    {
+                        session.ItemSources[index] = itemCts;
+                    }
+                    tasks.Add(Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await ProcessQueueItemAsync(
+                                session,
+                                fileItem,
+                                settings,
+                                outPath,
+                                index,
+                                total,
+                                context,
+                                itemCts.Token).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            semaphore.Release();
+                            lock (session.ItemSources)
+                            {
+                                session.ItemSources.Remove(index);
+                            }
+                            itemCts.Dispose();
+                        }
+                    }));
                 }
 
-                await semaphore.WaitAsync();
-
-                if (script.IsCancelled)
+                await Task.WhenAll(tasks).ConfigureAwait(false);
+            }
+            else
+            {
+                for (int i = 0; i < total; i++)
                 {
-                    semaphore.Release();
-                    break;
-                }
+                    batchToken.ThrowIfCancellationRequested();
 
-                int index = i;
-                FileQueueItem fileItem = filesList[index];
-                ExecutionContext context = _itemContexts[index];
-                tasks.Add(Task.Run(async () =>
-                {
+                    using var itemCts = CancellationTokenSource.CreateLinkedTokenSource(batchToken);
+                    lock (session.ItemSources)
+                    {
+                        session.ItemSources[i] = itemCts;
+                    }
+
                     try
                     {
                         await ProcessQueueItemAsync(
-                            script,
-                            fileItem,
+                            session,
+                            filesList[i],
                             settings,
                             outPath,
-                            index,
+                            i,
                             total,
-                            context);
+                            session.ItemContexts[i],
+                            itemCts.Token).ConfigureAwait(false);
                     }
                     finally
                     {
-                        semaphore.Release();
+                        lock (session.ItemSources)
+                        {
+                            session.ItemSources.Remove(i);
+                        }
                     }
-                }));
-            }
-
-            await Task.WhenAll(tasks);
-        }
-        else
-        {
-            for (int i = 0; i < total; i++)
-            {
-                if (script.IsCancelled)
-                {
-                    break;
                 }
-
-                await ProcessQueueItemAsync(
-                    script,
-                    filesList[i],
-                    settings,
-                    outPath,
-                    i,
-                    total,
-                    _itemContexts[i]);
             }
         }
+        catch (OperationCanceledException)
+        {
+            // Батч отменён: незапущенные элементы помечаются отменой ниже.
+        }
 
-        MarkUnprocessedItems(script, filesList);
-        FinalizeExecution(script, filesList);
+        MarkUnprocessedItems(session);
+        FinalizeExecution(session);
     }
 
     private async Task ProcessQueueItemAsync(
-        AbstractScript script,
+        QueueExecutionSession session,
         FileQueueItem fileItem,
         Dictionary<string, object> settings,
         string? outPath,
         int index,
         int total,
-        ExecutionContext context)
+        ExecutionContext context,
+        CancellationToken itemToken)
     {
-        UpdateFileStatus(fileItem, "Обработка...", 0.0, FileProcessingState.Processing);
+        AbstractScript script = session.Script;
+
+        if (itemToken.IsCancellationRequested || script.IsCancelled)
+        {
+            ExecutionResult preCancelled = ExecutionResult.Cancelled(
+                context,
+                new[] { "Обработка отменена до запуска элемента." },
+                errorCode: "cancelled-before-start",
+                cleanupState: CleanupState.NotStarted);
+            RecordTerminalResult(session, fileItem, index, total, context, preCancelled);
+            return;
+        }
+
+        if (!IsItemDetached(fileItem))
+        {
+            UpdateFileStatus(fileItem, "Обработка...", 0.0, FileProcessingState.Processing, null);
+        }
         UpdateProgressState(
+            session,
             index,
             total,
             $"Обработка файла {index + 1} из {total}",
@@ -648,26 +1071,28 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
                 (currIdx, totCount, msg, percent, fps, bitrate) =>
                 {
                     double percentValue = percent ?? 0.0;
-                    if (percentValue < 100.0 && !ShouldEmitProgress(index, percentValue, msg, fps, bitrate))
+                    if (percentValue < 100.0 && !ShouldEmitProgress(session, index, percentValue, msg, fps, bitrate))
                     {
                         return;
                     }
 
-                    UpdateFileStatus(
-                        fileItem,
-                        msg,
-                        percentValue,
-                        FileProcessingState.Processing,
-                        syncScriptState: false);
+                    if (!IsItemDetached(fileItem))
+                    {
+                        UpdateFileStatus(
+                            fileItem,
+                            msg,
+                            percentValue,
+                            FileProcessingState.Processing,
+                            null);
+                    }
                     UpdateProgressState(
+                        session,
                         index,
                         total,
                         $"Файл {index + 1} из {total} ({percentValue:F0}%)",
                         percentValue,
                         fps,
-                        bitrate,
-                        syncScriptState: false);
-                    script.RaiseStateChanged();
+                        bitrate);
                 };
 
             ExecutionResult? result = await script.ExecuteSingleAsync(
@@ -677,12 +1102,22 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
                 progressCallback,
                 index,
                 total,
-                context);
+                context,
+                itemToken).ConfigureAwait(false);
 
             double measuredMs = System.Diagnostics.Stopwatch.GetElapsedTime(startedTimestamp).TotalMilliseconds;
             result = NormalizeResult(result, context, script);
             result = WithMeasuredDuration(result, context, measuredMs);
-            RecordTerminalResult(fileItem, index, total, context, result);
+            RecordTerminalResult(session, fileItem, index, total, context, result);
+        }
+        catch (OperationCanceledException)
+        {
+            ExecutionResult cancelled = ExecutionResult.Cancelled(
+                context,
+                new[] { "Обработка элемента отменена." },
+                errorCode: "cancelled",
+                cleanupState: CleanupState.Partial);
+            RecordTerminalResult(session, fileItem, index, total, context, cancelled);
         }
         catch (Exception ex)
         {
@@ -703,7 +1138,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
                 new[] { "Критическая ошибка выполнения." },
                 errorCode: "execution-exception",
                 cleanupState: CleanupState.Unknown);
-            RecordTerminalResult(fileItem, index, total, context, result);
+            RecordTerminalResult(session, fileItem, index, total, context, result);
         }
     }
 
@@ -739,15 +1174,16 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
         return ExecutionResult.FromItemResult(context, measured);
     }
 
-    private void MarkUnprocessedItems(AbstractScript script, List<FileQueueItem> filesList)
+    private void MarkUnprocessedItems(QueueExecutionSession session)
     {
+        List<FileQueueItem> filesList = session.Files;
         for (int index = 0; index < filesList.Count; index++)
         {
-            ExecutionContext context = _itemContexts[index];
+            ExecutionContext context = session.ItemContexts[index];
             bool hasResult;
-            lock (_resultLock)
+            lock (session.ResultLock)
             {
-                hasResult = _itemResults.ContainsKey(context.ItemId);
+                hasResult = session.ItemResults.ContainsKey(context.ItemId);
             }
 
             if (!hasResult)
@@ -757,12 +1193,13 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
                     new[] { "Обработка отменена до запуска элемента." },
                     errorCode: "cancelled-before-start",
                     cleanupState: CleanupState.NotStarted);
-                RecordTerminalResult(filesList[index], index, filesList.Count, context, result);
+                RecordTerminalResult(session, filesList[index], index, filesList.Count, context, result);
             }
         }
     }
 
     private void RecordTerminalResult(
+        QueueExecutionSession session,
         FileQueueItem fileItem,
         int index,
         int total,
@@ -770,27 +1207,27 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
         ExecutionResult result)
     {
         bool added;
-        lock (_resultLock)
+        lock (session.ResultLock)
         {
-            added = _itemResults.TryAdd(context.ItemId, result);
+            added = session.ItemResults.TryAdd(context.ItemId, result);
             if (added)
             {
                 switch (result.Status)
                 {
                     case ExecutionStatus.Succeeded:
-                        _succeededCount++;
+                        session.SucceededCount++;
                         break;
                     case ExecutionStatus.Failed:
-                        _failedCount++;
+                        session.FailedCount++;
                         break;
                     case ExecutionStatus.Cancelled:
-                        _cancelledCount++;
+                        session.CancelledCount++;
                         break;
                     case ExecutionStatus.Skipped:
-                        _skippedCount++;
+                        session.SkippedCount++;
                         break;
                     case ExecutionStatus.PartiallySucceeded:
-                        _partiallySucceededCount++;
+                        session.PartiallySucceededCount++;
                         break;
                 }
             }
@@ -801,16 +1238,24 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
             return;
         }
 
-        AppendJournalMessages(context, result);
+        AppendJournalMessages(session.Script, context, result);
         WriteItemEvent(fileItem, context, ItemEventId(result.Status), ItemLevel(result.Status), result.LogStatus, "Элемент очереди завершён", result, result.DurationMs);
-        RunOnUi(() => fileItem.ApplyExecutionResult(result));
+        if (!IsItemDetached(fileItem))
+        {
+            RunOnUi(() =>
+            {
+                if (!IsItemDetached(fileItem))
+                {
+                    fileItem.ApplyExecutionResult(result);
+                }
+            });
+        }
         UpdateProgressState(
+            session,
             index,
             total,
             $"Файл {index + 1} из {total} завершён",
-            100.0,
-            syncScriptState: false);
-        _executionScript?.RaiseStateChanged();
+            100.0);
     }
 
     private ExecutionResult NormalizeResult(
@@ -891,8 +1336,10 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
         return ExecutionResult.FromItemResult(context, recreated);
     }
 
-    private void FinalizeExecution(AbstractScript script, List<FileQueueItem> filesList)
+    private void FinalizeExecution(QueueExecutionSession session)
     {
+        AbstractScript script = session.Script;
+        List<FileQueueItem> filesList = session.Files;
         int total = filesList.Count;
         int succeeded;
         int failed;
@@ -900,14 +1347,14 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
         int skipped;
         int partial;
         int terminal;
-        lock (_resultLock)
+        lock (session.ResultLock)
         {
-            succeeded = _succeededCount;
-            failed = _failedCount;
-            cancelled = _cancelledCount;
-            skipped = _skippedCount;
-            partial = _partiallySucceededCount;
-            terminal = _itemResults.Count;
+            succeeded = session.SucceededCount;
+            failed = session.FailedCount;
+            cancelled = session.CancelledCount;
+            skipped = session.SkippedCount;
+            partial = session.PartiallySucceededCount;
+            terminal = session.ItemResults.Count;
         }
 
         bool allTerminal = total > 0 && terminal == total;
@@ -953,8 +1400,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
         script.SavedStatusText = finalStatus;
         script.IsProcessing = false;
 
-        ExecutionContext? batch = _batchContext;
-        if (batch is not null)
+        ExecutionContext batch = session.BatchContext;
         {
             // При Succeeded ErrorCode обязан быть пустым: потребитель, ищущий отказы
             // по errorCode != null, иначе получал бы ложное срабатывание на успехе.
@@ -977,15 +1423,15 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
                 new[] { finalStatus },
                 errorCode: queueErrorCode,
                 cleanupState: queueCleanupState,
-                durationMs: (DateTime.UtcNow - _startTime).TotalMilliseconds);
-            lock (_resultLock)
+                durationMs: (DateTime.UtcNow - session.StartTime).TotalMilliseconds);
+            lock (session.ResultLock)
             {
-                _lastQueueResult = queueResult;
+                session.LastQueueResult = queueResult;
             }
-            AppendJournalText(finalStatus, batch);
+            AppendJournalText(script, finalStatus, batch);
             if (aggregateStatus == ExecutionStatus.Succeeded)
             {
-                AppendJournalText("🎉 Все файлы успешно обработаны.", batch);
+                AppendJournalText(script, "🎉 Все файлы успешно обработаны.", batch);
             }
             WriteQueueEvent(
                 "exec.queue.ended",
@@ -1008,19 +1454,48 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
                 queueErrorCode);
         }
 
+        bool isActive = ReferenceEquals(ActiveScript, script);
         RunOnUi(() =>
         {
             foreach (FileQueueItem item in filesList)
             {
                 item.IsProcessing = false;
             }
-            IsProcessing = false;
-            IsLogExpanded = hasProblems || aggregateStatus != ExecutionStatus.Succeeded;
-            StatusText = finalStatus;
-            GlobalProgressValue = allTerminal ? 100 : 0;
+            if (isActive)
+            {
+                IsProcessing = false;
+                IsLogExpanded = hasProblems || aggregateStatus != ExecutionStatus.Succeeded;
+                ProjectExecutionState(script);
+            }
         });
-        ReportTaskbarFinished(failed > 0 || partial > 0, allTerminal ? 100.0 : 0.0);
+        ReportTaskbarFinished(failed > 0 || partial > 0, allTerminal ? 100.0 : 0.0, session.BatchContext.OperationId);
         script.RaiseStateChanged();
+
+        lock (session.ItemSources)
+        {
+            foreach (CancellationTokenSource source in session.ItemSources.Values)
+            {
+                try
+                {
+                    source.Dispose();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+
+            session.ItemSources.Clear();
+        }
+
+        try
+        {
+            session.BatchCts.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        _queueExecution.ClearSessionDetached(session);
     }
 
     private static LogLevel QueueEventLevel(ExecutionStatus status)
@@ -1036,37 +1511,26 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
 
     private void HandleEmptyQueue(AbstractScript script)
     {
-        _executionScript = script;
-        _batchContext = ExecutionContext.CreateBatch(script.GetType().Name, 0);
-        _itemContexts = new List<ExecutionContext>();
-        lock (_resultLock)
-        {
-            _itemResults.Clear();
-            _succeededCount = 0;
-            _failedCount = 0;
-            _cancelledCount = 0;
-            _skippedCount = 0;
-            _partiallySucceededCount = 0;
-        }
+        QueueExecutionSession session = _queueExecution.CreateSession(script, new List<FileQueueItem>());
 
         ExecutionResult queueResult = ExecutionResult.Create(
-            _batchContext,
+            session.BatchContext,
             ExecutionStatus.Failed,
             new[] { "Очередь не содержит файлов для обработки." },
             errorCode: "queue-empty",
             cleanupState: CleanupState.Completed);
-        lock (_resultLock)
+        lock (session.ResultLock)
         {
-            _lastQueueResult = queueResult;
+            session.LastQueueResult = queueResult;
         }
 
-        AppendJournalText(queueResult.Messages[0], _batchContext);
+        AppendJournalText(script, queueResult.Messages[0], session.BatchContext);
         WriteQueueEvent(
             "exec.queue.empty",
             LogLevel.Error,
             LogStatus.Failed,
             "Очередь не содержит файлов для обработки",
-            _batchContext,
+            session.BatchContext,
             new Dictionary<string, object?>
             {
                 ["Total"] = 0,
@@ -1078,25 +1542,23 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
         script.IsProcessing = false;
         script.SavedStatusText = "Очередь пуста";
         script.SavedGlobalProgress = 0;
-        _taskbarProgress?.Clear();
+        ReportTaskbarFinished(hasErrors: false, finalPercent: 0.0, session.BatchContext.OperationId);
         script.RaiseStateChanged();
-        RunOnUi(() =>
+        if (ReferenceEquals(ActiveScript, script))
         {
-            IsProcessing = false;
-            IsLogExpanded = true;
-            StatusText = "Очередь пуста";
-            GlobalProgressValue = 0;
-        });
+            RunOnUi(() =>
+            {
+                IsProcessing = false;
+                IsLogExpanded = true;
+                ProjectExecutionState(script);
+            });
+        }
     }
 
-    private void HandleBatchException(AbstractScript script, List<FileQueueItem> filesList, Exception exception)
+    private void HandleBatchException(QueueExecutionSession session, Exception exception)
     {
-        if (_batchContext is null)
-        {
-            _executionScript = script;
-            _batchContext = ExecutionContext.CreateBatch(script.GetType().Name, 0);
-        }
-
+        AbstractScript script = session.Script;
+        List<FileQueueItem> filesList = session.Files;
         _logService.Write(
             "exec.queue.failed",
             LogLevel.Error,
@@ -1104,19 +1566,19 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
             "Очередь обработки прервана непредвиденной ошибкой",
             exception,
             SourceName,
-            context: _batchContext.ToLogContext(),
+            context: session.BatchContext.ToLogContext(),
             properties: LogProps
                 .Create("ErrorCode", "QUEUE_EXECUTION_FAILED")
                 .With("Retryable", true));
 
         int total = filesList.Count;
-        for (int index = 0; index < _itemContexts.Count; index++)
+        for (int index = 0; index < session.ItemContexts.Count; index++)
         {
-            ExecutionContext context = _itemContexts[index];
+            ExecutionContext context = session.ItemContexts[index];
             bool hasResult;
-            lock (_resultLock)
+            lock (session.ResultLock)
             {
-                hasResult = _itemResults.ContainsKey(context.ItemId);
+                hasResult = session.ItemResults.ContainsKey(context.ItemId);
             }
 
             if (!hasResult && index < total)
@@ -1127,11 +1589,11 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
                     new[] { "Критическая ошибка выполнения очереди." },
                     errorCode: "queue-exception",
                     cleanupState: CleanupState.Unknown);
-                RecordTerminalResult(filesList[index], index, total, context, result);
+                RecordTerminalResult(session, filesList[index], index, total, context, result);
             }
         }
 
-        FinalizeExecution(script, filesList);
+        FinalizeExecution(session);
     }
 
     private void HandleQueueStartFailure(
@@ -1140,10 +1602,9 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
         Exception exception)
     {
         List<FileQueueItem> items = filesList.Count > 0 ? filesList : Files.ToList();
-        int total = items.Count;
-        EnsureQueueContexts(script, total);
+        QueueExecutionSession session = EnsureQueueSession(script, items);
 
-        ExecutionContext batch = _batchContext!;
+        ExecutionContext batch = session.BatchContext;
         _logService.Write(
             "exec.queue.start_failed",
             LogLevel.Error,
@@ -1155,15 +1616,16 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
             properties: LogProps
                 .Create("ErrorCode", "QUEUE_START_FAILED")
                 .With("Retryable", true)
-                .With("Total", total));
+                .With("Total", items.Count));
 
+        int total = items.Count;
         for (int index = 0; index < total; index++)
         {
-            ExecutionContext context = _itemContexts[index];
+            ExecutionContext context = session.ItemContexts[index];
             bool hasResult;
-            lock (_resultLock)
+            lock (session.ResultLock)
             {
-                hasResult = _itemResults.ContainsKey(context.ItemId);
+                hasResult = session.ItemResults.ContainsKey(context.ItemId);
             }
 
             if (!hasResult)
@@ -1174,61 +1636,36 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
                     errorCode: "queue-start-failed",
                     retryable: true,
                     cleanupState: CleanupState.NotStarted);
-                RecordTerminalResult(items[index], index, total, context, result);
+                RecordTerminalResult(session, items[index], index, total, context, result);
             }
         }
 
-        FinalizeExecution(script, items);
+        FinalizeExecution(session);
         script.SavedGlobalProgress = 0;
-        RunOnUi(() => GlobalProgressValue = 0);
+        RunOnUi(() => ProjectExecutionState(script));
     }
 
     /// <summary>
-    /// Гарантирует наличие контекста очереди и элементов для отчётности о сбое запуска,
+    /// Гарантирует наличие изолированной сессии для отчётности о сбое запуска,
     /// чтобы терминальные события не потеряли корреляцию.
     /// </summary>
-    private void EnsureQueueContexts(AbstractScript script, int total)
+    private QueueExecutionSession EnsureQueueSession(AbstractScript script, List<FileQueueItem> items)
     {
-        if (_batchContext is not null && _executionScript == script && _itemContexts.Count == total)
-        {
-            return;
-        }
-
-        _executionScript = script;
-        _batchContext = ExecutionContext.CreateBatch(script.GetType().Name, total);
-        _itemContexts = Enumerable
-            .Range(0, total)
-            .Select(index => _batchContext!.ForItem(index))
-            .ToList();
-        lock (_resultLock)
-        {
-            _itemResults.Clear();
-            _succeededCount = 0;
-            _failedCount = 0;
-            _cancelledCount = 0;
-            _skippedCount = 0;
-            _partiallySucceededCount = 0;
-            _lastQueueResult = null;
-        }
+        return _queueExecution.EnsureSession(script, items);
     }
 
-    private void AppendJournalText(string message, ExecutionContext? context)
+    private void AppendJournalText(AbstractScript script, string message, ExecutionContext? context)
     {
-        AbstractScript? script = _executionScript;
-        if (script is null)
-        {
-            return;
-        }
-
         script.AppendToLog($"{message}{Environment.NewLine}");
         script.RaiseStateChanged();
     }
 
-    private void AppendJournalMessages(ExecutionContext context, ExecutionResult result)
+    private void AppendJournalMessages(AbstractScript script, ExecutionContext context, ExecutionResult result)
     {
         if (result.Messages.Count == 0)
         {
             AppendJournalText(
+                script,
                 result.Status == ExecutionStatus.Succeeded ? "Элемент завершён." : "Элемент не завершён.",
                 context);
             return;
@@ -1236,7 +1673,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
 
         foreach (string message in result.Messages)
         {
-            AppendJournalText(message, context);
+            AppendJournalText(script, message, context);
         }
     }
 
@@ -1390,6 +1827,26 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
         }
     }
 
+    /// <summary>
+    /// Проецирует сохранённое состояние прогресса скрипта на свойства ViewModel (ишью #121).
+    /// Единственная точка записи StatusText/GlobalProgressValue/IsProcessing из состояния
+    /// скрипта: завершения очереди, восстановление и обработчик StateChanged идут через неё,
+    /// поэтому переключение вкладок и параллельные сессии не рассинхронизируют UI.
+    /// Вызывать только в UI-потоке (внутри RunOnUi или синхронных обработчиков).
+    /// Для чужого (неактивного) скрипта ничего не делает.
+    /// </summary>
+    private void ProjectExecutionState(AbstractScript script)
+    {
+        if (!ReferenceEquals(ActiveScript, script))
+        {
+            return;
+        }
+
+        StatusText = script.SavedStatusText;
+        GlobalProgressValue = script.SavedGlobalProgress;
+        IsProcessing = script.IsProcessing;
+    }
+
     private void OnScriptStateChanged(object? sender, EventArgs e)
     {
         RunOnUi(() =>
@@ -1402,9 +1859,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
             {
                 LogText = savedLogText;
             }
-            StatusText = ActiveScript.SavedStatusText;
-            GlobalProgressValue = ActiveScript.SavedGlobalProgress;
-            IsProcessing = ActiveScript.IsProcessing;
+            ProjectExecutionState(ActiveScript);
             IsStartButtonEnabled = !IsProcessing && CheckDependencies();
         });
     }
@@ -1415,16 +1870,17 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
     /// Метрики (FPS, битрейт) тоже участвуют в решении, иначе их обновления терялись бы.
     /// </summary>
     private bool ShouldEmitProgress(
+        QueueExecutionSession session,
         int fileIndex,
         double percent,
         string msg,
         double? fps = null,
         string? bitrate = null)
     {
-        lock (_progressLock)
+        lock (session.ProgressLock)
         {
             int now = Environment.TickCount;
-            bool isFirst = !_lastProgressEmit.TryGetValue(fileIndex, out var last);
+            bool isFirst = !session.LastProgressEmit.TryGetValue(fileIndex, out var last);
             bool changed = isFirst ||
                 Math.Abs(percent - last.Percent) > 0.0001 ||
                 !string.Equals(last.Msg, msg ?? "", StringComparison.Ordinal) ||
@@ -1435,7 +1891,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
 
             if ((changed && (isFirst || elapsed)) || heartbeat)
             {
-                _lastProgressEmit[fileIndex] = (now, percent, msg ?? "", fps ?? 0.0, bitrate ?? "");
+                session.LastProgressEmit[fileIndex] = (now, percent, msg ?? "", fps ?? 0.0, bitrate ?? "");
                 return true;
             }
 
@@ -1448,10 +1904,20 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
         string status,
         double progress,
         FileProcessingState? state = null,
-        bool syncScriptState = true)
+        AbstractScript? notifyScript = null)
     {
+        if (IsItemDetached(fileItem))
+        {
+            return;
+        }
+
         RunOnUi(() =>
         {
+            if (IsItemDetached(fileItem))
+            {
+                return;
+            }
+
             fileItem.Status = status;
             fileItem.Progress = progress;
             if (state.HasValue)
@@ -1460,30 +1926,30 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
             }
         });
 
-        if (syncScriptState)
-        {
-            (_executionScript ?? ActiveScript)?.RaiseStateChanged();
-        }
+        notifyScript?.RaiseStateChanged();
     }
 
-    private readonly object _progressLock = new();
-
+    /// <summary>
+    /// Обновляет инкрементальный прогресс сессии, публикует итог в сохранённое
+    /// состояние скрипта и оповещает подписчиков единственным вызовом RaiseStateChanged,
+    /// через который ViewModel проецирует прогресс в UI (ишью #121).
+    /// </summary>
     private void UpdateProgressState(
+        QueueExecutionSession session,
         int fileIndex,
         int totalCount,
         string status,
         double filePercent,
         double? fps = null,
-        string? bitrate = null,
-        bool syncScriptState = true)
+        string? bitrate = null)
     {
-        AbstractScript? script = _executionScript ?? ActiveScript;
-        if (script == null || totalCount <= 0) return;
-        if (fileIndex >= 0 && fileIndex < _itemContexts.Count)
+        AbstractScript script = session.Script;
+        if (totalCount <= 0) return;
+        if (fileIndex >= 0 && fileIndex < session.ItemContexts.Count)
         {
-            lock (_resultLock)
+            lock (session.ResultLock)
             {
-                if (_itemResults.ContainsKey(_itemContexts[fileIndex].ItemId))
+                if (session.ItemResults.ContainsKey(session.ItemContexts[fileIndex].ItemId))
                 {
                     return;
                 }
@@ -1497,40 +1963,40 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
         string? displayBitrate = null;
         string metricsText;
 
-        lock (_progressLock)
+        lock (session.ProgressLock)
         {
             // 1. Обновляем индивидуальный прогресс файла в словаре (инкрементально)
-            double oldPercent = _filesProgress.TryGetValue(fileIndex, out var oldVal) ? oldVal : 0.0;
-            _filesProgress[fileIndex] = filePercent;
-            _progressSumTotal += filePercent - oldPercent;
+            double oldPercent = session.FilesProgress.TryGetValue(fileIndex, out var oldVal) ? oldVal : 0.0;
+            session.FilesProgress[fileIndex] = filePercent;
+            session.ProgressSumTotal += filePercent - oldPercent;
 
             if (filePercent >= 100.0)
             {
-                if (_finishedIndices.Add(fileIndex))
+                if (session.FinishedIndices.Add(fileIndex))
                 {
-                    _finishedCountIndex++;
+                    session.FinishedCountIndex++;
                 }
-                _activeFps.Remove(fileIndex);
-                _activeBitrates.Remove(fileIndex);
+                session.ActiveFps.Remove(fileIndex);
+                session.ActiveBitrates.Remove(fileIndex);
             }
             else
             {
                 if (fps.HasValue)
                 {
-                    _activeFps[fileIndex] = fps.Value;
+                    session.ActiveFps[fileIndex] = fps.Value;
                 }
                 if (!string.IsNullOrEmpty(bitrate))
                 {
-                    _activeBitrates[fileIndex] = bitrate;
+                    session.ActiveBitrates[fileIndex] = bitrate;
                 }
             }
 
             // 2. Рассчитываем общий процент очереди (0-100%)
-            overallPercent = (_progressSumTotal / (totalCount * 100.0)) * 100.0;
+            overallPercent = (session.ProgressSumTotal / (totalCount * 100.0)) * 100.0;
             overallPercent = Math.Min(Math.Max(overallPercent, 0.0), 100.0);
 
             // 3. Рассчитываем общее оставшееся время (ETA) для очереди
-            double elapsedSeconds = (DateTime.UtcNow - _startTime).TotalSeconds;
+            double elapsedSeconds = (DateTime.UtcNow - session.StartTime).TotalSeconds;
 
             if (overallPercent > 1.0) // Начинаем расчет после 1% для стабильности
             {
@@ -1553,13 +2019,13 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
                 }
             }
 
-            finishedCount = _finishedCountIndex;
+            finishedCount = session.FinishedCountIndex;
 
             // Находим первый активный файл для отображения его метрик
             int? targetIndex = null;
-            foreach (var idx in _filesProgress.Keys)
+            foreach (var idx in session.FilesProgress.Keys)
             {
-                if (!_finishedIndices.Contains(idx) && _filesProgress[idx] < 100.0)
+                if (!session.FinishedIndices.Contains(idx) && session.FilesProgress[idx] < 100.0)
                 {
                     if (targetIndex == null || idx < targetIndex.Value)
                     {
@@ -1570,8 +2036,8 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
 
             if (targetIndex.HasValue)
             {
-                if (_activeFps.TryGetValue(targetIndex.Value, out double f)) displayFps = f;
-                if (_activeBitrates.TryGetValue(targetIndex.Value, out string? b)) displayBitrate = b;
+                if (session.ActiveFps.TryGetValue(targetIndex.Value, out double f)) displayFps = f;
+                if (session.ActiveBitrates.TryGetValue(targetIndex.Value, out string? b)) displayBitrate = b;
             }
 
             metricsText = "";
@@ -1591,75 +2057,368 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
             script.SavedGlobalProgress = overallPercent;
         }
 
-        ReportTaskbarProgress(overallPercent);
+        ReportTaskbarProgress(overallPercent, session.BatchContext.OperationId);
 
-        if (syncScriptState)
-        {
-            script.RaiseStateChanged();
-        }
+        script.RaiseStateChanged();
     }
 
     /// <summary>
     /// Дублирует общий прогресс очереди в иконку панели задач (зелёное состояние).
     /// Служба сама троттлит вызовы и молча пропускает их без окна.
+    /// При параллельных сессиях индикатор ведёт самая ранняя живая сессия
+    /// (ишью #123): отчёты чужой операции запоминаются, но значок не трогают.
     /// </summary>
-    private void ReportTaskbarProgress(double overallPercent)
+    private void ReportTaskbarProgress(double overallPercent, string operationId)
     {
-        _taskbarProgress?.SetProgress(overallPercent);
+        bool forward;
+        lock (_taskbarLock)
+        {
+            if (!_taskbarRefCounts.ContainsKey(operationId))
+            {
+                _taskbarRefCounts[operationId] = 1;
+                _taskbarOrder.Add(operationId);
+            }
+
+            _taskbarPercents[operationId] = overallPercent;
+            if (_taskbarOwnerId is null || !_taskbarRefCounts.ContainsKey(_taskbarOwnerId))
+            {
+                _taskbarOwnerId = operationId;
+            }
+
+            forward = string.Equals(_taskbarOwnerId, operationId, StringComparison.Ordinal);
+        }
+
+        if (forward)
+        {
+            _taskbarProgress?.SetProgress(overallPercent);
+        }
     }
 
     /// <summary>
     /// Синхронизирует иконку панели задач с итогом очереди:
     /// красное состояние только при ошибках элементов, иначе сброс индикатора
     /// (успех, отмена и пропуск без отказов не являются ошибкой).
+    /// Снятие владельца по идентификатору операции (ишью #123): пока жива хоть
+    /// одна сессия, индикатор не сбрасывается — владение переходит следующей
+    /// сессии с повторной публикацией её последнего процента.
     /// </summary>
-    private void ReportTaskbarFinished(bool hasErrors, double finalPercent)
+    private void ReportTaskbarFinished(bool hasErrors, double finalPercent, string operationId)
     {
-        if (_taskbarProgress is null)
+        double? adoptedPercent = null;
+        bool forwardError = false;
+        bool forwardClear = false;
+        lock (_taskbarLock)
         {
-            return;
+            if (_taskbarRefCounts.TryGetValue(operationId, out int refs))
+            {
+                refs--;
+                if (refs > 0)
+                {
+                    _taskbarRefCounts[operationId] = refs;
+                    return;
+                }
+
+                _taskbarRefCounts.Remove(operationId);
+                _taskbarPercents.Remove(operationId);
+                _taskbarOrder.Remove(operationId);
+            }
+            else if (_taskbarOrder.Count > 0)
+            {
+                // Чужой финиш без регистрации при живых владельцах: значок не трогаем.
+                return;
+            }
+
+            if (_taskbarOrder.Count == 0)
+            {
+                _taskbarOwnerId = null;
+                if (hasErrors)
+                {
+                    forwardError = true;
+                }
+                else
+                {
+                    forwardClear = true;
+                }
+            }
+            else if (string.Equals(_taskbarOwnerId, operationId, StringComparison.Ordinal))
+            {
+                _taskbarOwnerId = _taskbarOrder[0];
+                adoptedPercent = _taskbarPercents.TryGetValue(_taskbarOwnerId, out double percent)
+                    ? percent
+                    : 0.0;
+            }
         }
 
-        if (hasErrors)
+        if (adoptedPercent.HasValue)
         {
+            _taskbarProgress?.SetProgress(adoptedPercent.Value);
+        }
+        else if (forwardError)
+        {
+            if (_taskbarProgress is null)
+            {
+                return;
+            }
+
             _taskbarProgress.SetError(finalPercent);
         }
-        else
+        else if (forwardClear)
         {
-            _taskbarProgress.Clear();
+            _taskbarProgress?.Clear();
         }
     }
 
     /// <summary>
+    /// Проверяет, отсоединён ли элемент от очереди (удалён во время обработки).
+    /// </summary>
+    private bool IsItemDetached(FileQueueItem item) => _queueExecution.IsDetached(item);
+
+    /// <summary>
+    /// Проверяет, завершился ли зонд элемента без структуры (разовый сбой).
+    /// </summary>
+    private bool IsProbeFailed(FileQueueItem item)
+    {
+        lock (_probeLock)
+        {
+            return _failedProbes.Contains(item);
+        }
+    }
+
+    /// <summary>
+    /// Запоминает или снимает признак «зонд завершился без структуры».
+    /// </summary>
+    private void SetProbeFailed(FileQueueItem item, bool failed)
+    {
+        lock (_probeLock)
+        {
+            if (failed)
+            {
+                _failedProbes.Add(item);
+            }
+            else
+            {
+                _failedProbes.Remove(item);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Пересоздаёт источник отмены фоновых зондов, гася зонды прежнего контекста.
+    /// Вызывается только при смене скрипта или коллекции файлов.
+    /// </summary>
+    private void ResetProbeCts()
+    {
+        CancellationTokenSource previous;
+        lock (_probeLock)
+        {
+            previous = _probeCts;
+            _probeCts = new CancellationTokenSource();
+        }
+
+        try
+        {
+            previous.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        try
+        {
+            previous.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    /// <summary>
+    /// Помечает элемент отсоединённым через сервис очереди (ишью #121):
+    /// гасится per-item токен (ишью #122), отменяется активный зонд (ишью #124).
+    /// </summary>
+    private void DetachQueueItem(FileQueueItem item)
+    {
+        _queueExecution.DetachItem(item);
+    }
+
+    /// <summary>
     /// Запускает фоновый асинхронный технический анализ медиафайла,
-    /// если он не был восстановлен из кэшированного состояния.
+    /// если он ещё не выполнен и не выполняется.
+    /// Результат не записывается в отсоединённые элементы.
     /// </summary>
     private void StartAsyncAnalysis(FileQueueItem item)
     {
+        // Ссылки скачивания зондировать нечем: локального файла ещё нет.
+        if (item.FilePath.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            item.FilePath.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        CancellationTokenSource source;
+        CancellationToken token;
+        lock (_probeLock)
+        {
+            if (_pendingProbes.TryGetValue(item, out CancellationTokenSource? started) &&
+                ReferenceEquals(started, _probeCts))
+            {
+                return;
+            }
+
+            source = _probeCts;
+            token = source.Token;
+            _pendingProbes[item] = source;
+        }
+
         _ = Task.Run(async () =>
         {
+            MediaStructure? structure = null;
             try
             {
-                var structure = await _mediaProbeService
-                    .ProbeAsync(item.FilePath);
-                if (structure != null)
-                {
-                    RunOnUi(() =>
-                    {
-                        item.MediaInfo = structure;
-                    });
-                }
+                structure = await _mediaProbeService
+                    .ProbeAsync(item.FilePath, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                // Отмена при смене скрипта или очереди: неполный результат не нужен.
             }
             catch (Exception ex)
             {
-                _logService.Write("media.probe.restore_failed", LogLevel.Warning, LogStatus.Failed, $"Фоновый анализ файла '{LogProps.FileName(item.FilePath)}' при восстановлении не выполнен", ex, SourceName, properties: LogProps.Create("FileName", LogProps.FileName(item.FilePath)).With("ErrorCode", "RESTORE_PROBE_FAILED"));
+                _logService.Write("media.probe.background_failed", LogLevel.Warning, LogStatus.Failed, $"Фоновый анализ файла '{LogProps.FileName(item.FilePath)}' не выполнен", ex, SourceName, properties: LogProps.Create("FileName", LogProps.FileName(item.FilePath)).With("ErrorCode", "BACKGROUND_PROBE_FAILED"));
             }
+            finally
+            {
+                lock (_probeLock)
+                {
+                    if (_pendingProbes.TryGetValue(item, out CancellationTokenSource? current) &&
+                        ReferenceEquals(current, source))
+                    {
+                        _pendingProbes.Remove(item);
+                    }
+                }
+            }
+
+            if (token.IsCancellationRequested)
+            {
+                // Зонд прерван сменой контекста: неполный результат в очередь не пишем.
+                return;
+            }
+
+            if (structure != null)
+            {
+                SetProbeFailed(item, false);
+                RunOnUi(() =>
+                {
+                    if (!IsItemDetached(item))
+                    {
+                        item.MediaInfo = structure;
+                    }
+                });
+                return;
+            }
+
+            // Пустой результат (файл недоступен, утилита не ответила) тоже завершает
+            // анализ, иначе панель «Дорожки» ждёт структуру бесконечно. Уже полученную
+            // чужим зондом структуру заглушка не затирает, а признак сбоя остаётся:
+            // следующий вход на экран пробует анализ снова, пока он не удастся.
+            SetProbeFailed(item, true);
+            RunOnUi(() =>
+            {
+                if (!IsItemDetached(item) && item.MediaInfo == null)
+                {
+                    item.MediaInfo = new MediaStructure { FilePath = item.FilePath };
+                }
+            });
         });
     }
 
     private void OnFilesCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
+        if (e.Action == NotifyCollectionChangedAction.Remove && e.OldItems != null)
+        {
+            foreach (FileQueueItem item in e.OldItems)
+            {
+                DetachQueueItem(item);
+                SetProbeFailed(item, false);
+            }
+        }
+        else if (e.Action == NotifyCollectionChangedAction.Replace)
+        {
+            if (e.OldItems != null)
+            {
+                foreach (FileQueueItem item in e.OldItems)
+                {
+                    DetachQueueItem(item);
+                    SetProbeFailed(item, false);
+                }
+            }
+
+            if (e.NewItems != null)
+            {
+                foreach (FileQueueItem item in e.NewItems)
+                {
+                    _queueExecution.Reattach(item);
+                }
+            }
+        }
+        else if (e.Action == NotifyCollectionChangedAction.Reset)
+        {
+            CancelActiveBatchOnClear();
+
+            // Очередь очищена: признаки сбоев зондов её элементов больше не нужны.
+            lock (_probeLock)
+            {
+                _failedProbes.Clear();
+            }
+        }
+        else if (e.Action == NotifyCollectionChangedAction.Add && e.NewItems != null)
+        {
+            foreach (FileQueueItem item in e.NewItems)
+            {
+                _queueExecution.Reattach(item);
+            }
+
+            // Добавленный файл сразу уходит в анализ: панель «Дорожки» ждёт MediaInfo,
+            // а список файлов может быть скрыт переключением вкладки в этот момент.
+            foreach (FileQueueItem item in e.NewItems)
+            {
+                if (item.MediaInfo == null)
+                {
+                    StartAsyncAnalysis(item);
+                }
+            }
+        }
+
         UpdateOutputPathPlaceholder();
+    }
+
+    /// <summary>
+    /// Гасит батч активной очереди при очистке списка файлов:
+    /// нечему дописывать результаты, процессы останавливаются сразу.
+    /// </summary>
+    private void CancelActiveBatchOnClear()
+    {
+        AbstractScript? active = ActiveScript;
+        if (active is null)
+        {
+            return;
+        }
+
+        if (_queueExecution.TryGetSession(active, out QueueExecutionSession? session) && session is not null)
+        {
+            foreach (FileQueueItem item in session.Files)
+            {
+                _queueExecution.DetachItem(item);
+            }
+
+            try
+            {
+                session.BatchCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
     }
 
     public void UpdateOutputPathPlaceholder()
@@ -1716,6 +2475,39 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel
         }
 
         OutputPathPlaceholder = $"По умолчанию: {baseDir}";
+    }
+
+    private bool _disposed;
+
+    /// <summary>
+    /// Детерминированно снимает подписки WeakReferenceMessenger (ишью #125).
+    /// Без вызова Transient-VM оставалась получателем сообщений до сборки мусора.
+    /// Повторный вход кэшированной страницы восстанавливает подписки через
+    /// <see cref="Initialize(KTools_App.Core.AbstractScript, System.Collections.ObjectModel.ObservableCollection{KTools_App.Core.FileQueueItem})"/>, поэтому вызов из Unloaded безопасен.
+    /// </summary>
+    public void Dispose()
+    {
+        Dispose(true);
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>
+    /// Освобождает подписки мессенджера. Повторные вызовы безопасны.
+    /// </summary>
+    /// <param name="disposing">Признак явного освобождения управляемых ресурсов.</param>
+    protected virtual void Dispose(bool disposing)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (disposing)
+        {
+            WeakReferenceMessenger.Default.UnregisterAll(this);
+        }
+
+        _disposed = true;
     }
 }
 

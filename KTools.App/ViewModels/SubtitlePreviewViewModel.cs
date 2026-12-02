@@ -928,14 +928,16 @@ public sealed partial class SubtitlePreviewViewModel : ThreadSafeViewModel
     /// </summary>
     public SubtitlePreviewViewModel(
         SubtitleFilterState filterState,
-        string? settingsGroupName = null,
-        IAssParser? assParser = null,
-        ISettingsManager? settingsManager = null,
-        ILogService? logService = null)
+        string? settingsGroupName,
+        IAssParser assParser,
+        ISettingsManager settingsManager,
+        ILogService logService)
     {
-        _assParser = assParser ?? App.Services.GetRequiredService<IAssParser>();
-        _settingsManager = settingsManager ?? App.Services.GetRequiredService<ISettingsManager>();
-        _logService = logService ?? App.Services.GetRequiredService<ILogService>();
+        // Ишью 139: ViewModel не обращается к корню композиции напрямую.
+        // Зависимости поступают только через конструктор от вызывающего кода.
+        _assParser = assParser ?? throw new ArgumentNullException(nameof(assParser));
+        _settingsManager = settingsManager ?? throw new ArgumentNullException(nameof(settingsManager));
+        _logService = logService ?? throw new ArgumentNullException(nameof(logService));
         _filterState = filterState;
         _settingsGroupName = settingsGroupName;
         StripFormatting = _filterState.StripFormatting;

@@ -490,7 +490,8 @@ public sealed class TypedExecutionReviewTests : IsolatedMessengerTestBase
             _settings.Object,
             _recorder,
             _dependencies.Object,
-            _probe.Object);
+            _probe.Object,
+            MockBuilders.CreateQueueExecutionService());
         MessengerIsolation.Track(vm);
         return vm;
     }

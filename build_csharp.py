@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Скрипт сборки C#-версии K-Tools.
+"""Скрипт сборки C#-версии KTools.
 
 Выполняет компиляцию приложения на C# (.NET 10 / WinUI 3) в режиме self-contained
 и генерирует скрипт Inno Setup для создания автономного установщика.
@@ -39,7 +39,8 @@ def get_current_version() -> str:
     """Получить текущую версию из файла."""
     if VERSION_FILE.exists():
         return VERSION_FILE.read_text().strip()
-    return "2.0.0"
+    # Резервное значение обязано совпадать с <Version> в KTools.App.csproj (ишью #93).
+    return "2.3.1"
 
 
 def save_version(version: str) -> None:
@@ -298,7 +299,7 @@ UsePreviousAppDir=yes
 ; (см. ишью #60) и удалённый пользователем ярлык пересоздаётся.
 UsePreviousTasks=no
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+; Только per-user (ишью 46, RULES §10): установка всегда в %LocalAppData%\Programs без прав администратора и без вопросов. Директива выбора режима отсутствует намеренно: дефолт Inno Setup запрещает любые оверрайды. Обновления всегда тихие. Старые per-machine-копии удаляет код PrepareToInstall ниже (один запрос прав).
 DefaultGroupName=KTools
 OutputDir={output_dir}
 OutputBaseFilename=KTools_v{version}_Setup
@@ -380,6 +381,16 @@ begin
             FileExists(ExpandConstant('{{commondesktop}}\\KTools.lnk'));
 end;
 
+function LegacyDesktopIconExists: Boolean;
+begin
+  // Старые ярлыки с дефисом (до переименования в KTools): их наличие означает,
+  // что пользователь ярлыком пользуется, — при интерактивном обновлении задачу
+  // desktopicon отмечаем, чтобы новый ярлык создался взамен удаляемого старого.
+  Result := FileExists(ExpandConstant('{{autodesktop}}\\K-Tools.lnk')) or
+            FileExists(ExpandConstant('{{userdesktop}}\\K-Tools.lnk')) or
+            FileExists(ExpandConstant('{{commondesktop}}\\K-Tools.lnk'));
+end;
+
 function ShouldCreateDesktopIcon: Boolean;
 begin
   // Если установка выполняется в тихом режиме (автоматическое обновление из программы):
@@ -399,11 +410,13 @@ begin
   begin
     // При интерактивном обновлении поверх уже установленной версии:
     // Автоматически синхронизируем выбор задачи desktopicon с реальным наличием ярлыка.
+    // Учитываем и старые ярлыки с дефисом: их наличие означает, что пользователь
+    // ярлыком пользуется, и новый ярлык должен создаться взамен удаляемого старого.
     // Если ярлык на рабочем столе отсутствует (пользователь его удалил), снимаем отметку,
     // чтобы ярлык не пересоздавался повторно при обычном нажатии "Далее".
     if IsAppInstalled then
     begin
-      if DesktopIconExists then
+      if DesktopIconExists or LegacyDesktopIconExists then
         WizardSelectTasks('desktopicon')
       else
         WizardSelectTasks('!desktopicon');
@@ -440,6 +453,26 @@ begin
     IsPerMachineEntryPresent('krnzhnr.ktools'));
 end;
 
+// Защита от зачистки целевого каталога (ишью 46, инцидент обновления):
+// sInstallDir из чужой/старой записи может совпасть с текущим каталогом
+// (UsePreviousAppDir переиспользует каталог), и удаление остатков снесло бы
+// живую установку. Поэтому каталоги сравниваем нормализованно.
+function TrimRightBackslash(const S: String): String;
+var
+  sTmp: String;
+begin
+  sTmp := S;
+  while (Length(sTmp) > 0) and ((sTmp[Length(sTmp)] = '\\') or (sTmp[Length(sTmp)] = ' ')) do
+    Delete(sTmp, Length(sTmp), 1);
+  Result := sTmp;
+end;
+
+function SameDir(const A, B: String): Boolean;
+begin
+  // Сравнение без учёта регистра и концевых слэшей.
+  Result := LowerCase(TrimRightBackslash(A)) = LowerCase(TrimRightBackslash(B));
+end;
+
 function RemoveUninstallEntry(const AppIdStr: String; RootKey: Integer): Boolean;
 var
   sUnKey, sUnInstallString, sInstallDir, sLogFile, sParams, sExecState: String;
@@ -474,7 +507,14 @@ begin
     else
       Log('Миграция: запуск с повышением отклонён, код=' + IntToStr(iExecError));
   end;
-  if (sInstallDir <> '') and DirExists(sInstallDir) then
+  // Защитный гейт (ишью 46): текущий целевой каталог не трогаем никогда.
+  // При совпадении пропускаем ТОЛЬКО удаление каталога, запись деинсталлятора
+  // из реестра ниже удаляется как раньше.
+  if SameDir(sInstallDir, ExpandConstant('{{app}}')) then
+  begin
+    Log('Миграция: пропуск DelTree (пропуск удаления каталога): ' + sInstallDir + ' совпадает с целевым каталогом ' + ExpandConstant('{{app}}'));
+  end
+  else if (sInstallDir <> '') and DirExists(sInstallDir) then
   begin
     Log('Миграция: удаление остатков каталога ' + sInstallDir);
     if DelTree(sInstallDir, True, True, True) then
@@ -489,7 +529,8 @@ begin
     Result := False;
     Exit;
   end;
-  if (sInstallDir <> '') and DirExists(sInstallDir) then
+  // Совпавший с целевым каталог остатком не считаем: его удаление пропущено гейтом выше.
+  if (not SameDir(sInstallDir, ExpandConstant('{{app}}'))) and (sInstallDir <> '') and DirExists(sInstallDir) then
   begin
     Log('Миграция: каталог ' + sInstallDir + ' остался на диске (возможно, старая версия запущена)');
     Result := False;
@@ -575,8 +616,115 @@ begin
   begin
     // Удаление старых версий выполняется в PrepareToInstall до старта установки.
     // Здесь только чистка устаревших ярлыков с дефисом.
-    DeleteFile(ExpandConstant('{{autodesktop}}\\K-Tools.lnk'));
-    DeleteFile(ExpandConstant('{{userdesktop}}\\K-Tools.lnk'));
+    // Защита от потери ярлыка (ишью 46): старые имена трём только если новый ярлык
+    // будет создан (задача desktopicon выбрана и разрешена) или новый ярлык уже есть
+    // (чистка дубля). Иначе оставляем единственный рабочий ярлык пользователя.
+    if (WizardIsTaskSelected('desktopicon') and ShouldCreateDesktopIcon()) or DesktopIconExists() then
+    begin
+      DeleteFile(ExpandConstant('{{autodesktop}}\\K-Tools.lnk'));
+      DeleteFile(ExpandConstant('{{userdesktop}}\\K-Tools.lnk'));
+      DeleteFile(ExpandConstant('{{commondesktop}}\\K-Tools.lnk'));
+    end;
+  end;
+end;
+// === Удаление пользовательских данных только по явной отметке (ишью 46) ===
+// Два предохранителя от потери данных при тихом обновлении:
+// 1) отметка по умолчанию снята; 2) тихий режим (/VERYSILENT) данные не трогает никогда.
+// В деинсталляторе нет страниц мастера: CreateCustomPage работает только в установке
+// (в исходниках Inno Setup помечена sfNoUninstall), поэтому вопрос задаётся
+// отдельным окном через CreateCustomForm в InitializeUninstall.
+var
+  DeleteUserDataChecked: Boolean;
+
+function InitializeUninstall: Boolean;
+var
+  DataForm: TSetupForm;
+  PromptLabel: TNewStaticText;
+  DeleteUserDataCheckBox: TNewCheckBox;
+  OKButton, CancelButton: TNewButton;
+begin
+  Result := True;
+  // По умолчанию данные сохраняются: отметка появляется только из окна ниже.
+  DeleteUserDataChecked := False;
+  // Тихий режим (/VERYSILENT при обновлении через RemoveUninstallEntry)
+  // НИКОГДА не удаляет данные: вопрос не задаётся, отметку взять негде.
+  if UninstallSilent() then
+  begin
+    Log('Деинсталлятор: тихий режим, пользовательские данные сохранены');
+    Exit;
+  end;
+  DataForm := CreateCustomForm(480, 210, False, True);
+  try
+    DataForm.Caption := 'Удаление KTools';
+    PromptLabel := TNewStaticText.Create(DataForm);
+    PromptLabel.Parent := DataForm;
+    PromptLabel.Left := ScaleX(12);
+    PromptLabel.Top := ScaleY(12);
+    PromptLabel.Width := DataForm.ClientWidth - ScaleX(24);
+    PromptLabel.Caption := 'Настройки, загруженные компоненты и журналы хранятся в:' + #13#10 + '%LocalAppData%\\KTools' + #13#10 + 'Удалить их вместе с программой?';
+    PromptLabel.AutoSize := False;
+    PromptLabel.WordWrap := True;
+    PromptLabel.AdjustHeight;
+    DeleteUserDataCheckBox := TNewCheckBox.Create(DataForm);
+    DeleteUserDataCheckBox.Parent := DataForm;
+    DeleteUserDataCheckBox.Left := ScaleX(12);
+    DeleteUserDataCheckBox.Top := PromptLabel.Top + PromptLabel.Height + ScaleY(8);
+    DeleteUserDataCheckBox.Width := DataForm.ClientWidth - ScaleX(24);
+    DeleteUserDataCheckBox.Caption := 'Удалить пользовательские данные';
+    // По умолчанию НЕ отмечен: обычное нажатие «ОК» данные сохраняет.
+    DeleteUserDataCheckBox.Checked := False;
+    OKButton := TNewButton.Create(DataForm);
+    OKButton.Parent := DataForm;
+    OKButton.Caption := 'ОК';
+    OKButton.ModalResult := mrOk;
+    OKButton.Default := True;
+    OKButton.Left := DataForm.ClientWidth - ScaleX(75 + 6 + 75 + 10);
+    OKButton.Top := DataForm.ClientHeight - ScaleY(23 + 10);
+    OKButton.Width := ScaleX(75);
+    OKButton.Height := ScaleY(23);
+    CancelButton := TNewButton.Create(DataForm);
+    CancelButton.Parent := DataForm;
+    CancelButton.Caption := 'Отмена';
+    CancelButton.ModalResult := mrCancel;
+    CancelButton.Cancel := True;
+    CancelButton.Left := DataForm.ClientWidth - ScaleX(75 + 10);
+    CancelButton.Top := OKButton.Top;
+    CancelButton.Width := ScaleX(75);
+    CancelButton.Height := ScaleY(23);
+    if DataForm.ShowModal() = mrOk then
+      DeleteUserDataChecked := DeleteUserDataCheckBox.Checked
+    else
+      // Отмена в окне выбора означает отмену всей деинсталляции.
+      Result := False;
+  finally
+    DataForm.Free();
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  sUserDataDir: String;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    // Тихий режим (/VERYSILENT при обновлении через RemoveUninstallEntry)
+    // НИКОГДА не удаляет данные: окна с выбором там нет, отметку взять негде.
+    if UninstallSilent() then
+    begin
+      Log('Деинсталлятор: тихий режим, пользовательские данные сохранены');
+      Exit;
+    end;
+    if DeleteUserDataChecked then
+    begin
+      sUserDataDir := ExpandConstant('{{localappdata}}\\KTools');
+      Log('Деинсталлятор: удаляем пользовательские данные ' + sUserDataDir);
+      if DelTree(sUserDataDir, True, True, True) then
+        Log('Деинсталлятор: пользовательские данные удалены ' + sUserDataDir)
+      else
+        Log('Деинсталлятор: DelTree не смог удалить ' + sUserDataDir);
+    end
+    else
+      Log('Деинсталлятор: пользовательские данные сохранены (отметка снята)');
   end;
 end;
 """
@@ -651,7 +799,7 @@ def build_inno_installer(version: str, publish_dir: Path):
 
 def main():
     print("=" * 60)
-    print("      K-Tools (C# / WinUI 3) - Автоматическая сборка")
+    print("      KTools (C# / WinUI 3) - Автоматическая сборка")
     print("=" * 60)
 
     version = prompt_version_update()
@@ -671,7 +819,7 @@ def main():
     build_inno_installer(version, publish_dir)
 
     print("=" * 60)
-    print(f"[🎉] Сборка C# версии K-Tools v{version} успешно завершена!")
+    print(f"[🎉] Сборка C# версии KTools v{version} успешно завершена!")
     print("=" * 60)
 
 

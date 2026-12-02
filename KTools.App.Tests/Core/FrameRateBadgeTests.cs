@@ -1,9 +1,11 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using KTools_App.Core;
+using KTools_App.Infrastructure;
 using KTools_App.Services.Contracts;
 using KTools_App.Tests.TestHelpers;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -59,7 +61,7 @@ public class FrameRateBadgeTests
             var log = new Mock<ILogService>();
             var mkv = new Mock<IMkvmergeRunner>();
             var ffprobe = new Mock<IFFmpegRunner>();
-            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath)).ReturnsAsync(System.Text.Json.JsonDocument.Parse(json));
+            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath, It.IsAny<ProcessExecutionContext>(), It.IsAny<CancellationToken>())).ReturnsAsync(System.Text.Json.JsonDocument.Parse(json));
             var service = CreateService(log, mkv, ffprobe);
 
             // Act
@@ -107,7 +109,7 @@ public class FrameRateBadgeTests
             var log = new Mock<ILogService>();
             var mkv = new Mock<IMkvmergeRunner>();
             var ffprobe = new Mock<IFFmpegRunner>();
-            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath)).ReturnsAsync(System.Text.Json.JsonDocument.Parse(json));
+            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath, It.IsAny<ProcessExecutionContext>(), It.IsAny<CancellationToken>())).ReturnsAsync(System.Text.Json.JsonDocument.Parse(json));
             var service = CreateService(log, mkv, ffprobe);
 
             // Act
@@ -156,7 +158,7 @@ public class FrameRateBadgeTests
             var log = new Mock<ILogService>();
             var mkv = new Mock<IMkvmergeRunner>();
             var ffprobe = new Mock<IFFmpegRunner>();
-            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath)).ReturnsAsync(System.Text.Json.JsonDocument.Parse(json));
+            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath, It.IsAny<ProcessExecutionContext>(), It.IsAny<CancellationToken>())).ReturnsAsync(System.Text.Json.JsonDocument.Parse(json));
             var service = CreateService(log, mkv, ffprobe);
 
             // Act
@@ -204,7 +206,7 @@ public class FrameRateBadgeTests
             var log = new Mock<ILogService>();
             var mkv = new Mock<IMkvmergeRunner>();
             var ffprobe = new Mock<IFFmpegRunner>();
-            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath)).ReturnsAsync(System.Text.Json.JsonDocument.Parse(json));
+            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath, It.IsAny<ProcessExecutionContext>(), It.IsAny<CancellationToken>())).ReturnsAsync(System.Text.Json.JsonDocument.Parse(json));
             var service = CreateService(log, mkv, ffprobe);
 
             // Act
@@ -250,8 +252,8 @@ public class FrameRateBadgeTests
             var log = new Mock<ILogService>();
             var mkv = new Mock<IMkvmergeRunner>();
             var ffprobe = new Mock<IFFmpegRunner>();
-            mkv.Setup(f => f.IdentifyAsync(testPath)).ReturnsAsync(System.Text.Json.JsonDocument.Parse(mkvJson));
-            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath)).ReturnsAsync((System.Text.Json.JsonDocument?)null);
+            mkv.Setup(f => f.IdentifyAsync(testPath, It.IsAny<ProcessExecutionContext>(), It.IsAny<CancellationToken>())).ReturnsAsync(System.Text.Json.JsonDocument.Parse(mkvJson));
+            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath, It.IsAny<ProcessExecutionContext>(), It.IsAny<CancellationToken>())).ReturnsAsync((System.Text.Json.JsonDocument?)null);
             var service = CreateService(log, mkv, ffprobe);
 
             // Act
@@ -425,6 +427,195 @@ public class FrameRateBadgeTests
         recorder.GetEventsFor(nameof(FileQueueItem.HasFrameRateBadge)).Should().HaveCount(1);
         recorder.GetEventsFor(nameof(FileQueueItem.HasFrameModeBadge)).Should().HaveCount(1);
         recorder.GetEventsFor(nameof(FileQueueItem.IsVariableFrameRate)).Should().HaveCount(1);
+        recorder.Detach();
+    }
+
+    /// <summary>
+    /// Замер около стандарта пишется как есть, без подмены номиналом: 24,0006 даёт 24,001 FPS.
+    /// </summary>
+    [TestMethod]
+    public void FormatFrameRateBadge_NearStandardCfr_ShowsMeasuredValue()
+    {
+        // Arrange
+        var track = new MediaTrack { TrackType = "video", FrameRate = 24.0006, IsVariableFrameRate = false };
+
+        // Act
+        string? fpsText = FileQueueItem.FormatFrameRateBadge(track);
+
+        // Assert
+        fpsText.Should().Be("24,001 FPS");
+    }
+
+    /// <summary>
+    /// Дробный CFR пишется как есть: 23,97648 даёт 23,976 FPS.
+    /// </summary>
+    [TestMethod]
+    public void FormatFrameRateBadge_FractionalCfr_ShowsMeasuredValue()
+    {
+        // Arrange
+        var track = new MediaTrack { TrackType = "video", FrameRate = 23.97648, IsVariableFrameRate = false };
+
+        // Act
+        string? fpsText = FileQueueItem.FormatFrameRateBadge(track);
+
+        // Assert
+        fpsText.Should().Be("23,976 FPS");
+    }
+
+    /// <summary>
+    /// Нестандартный CFR пишется как есть, без замены на похожий стандарт.
+    /// </summary>
+    [TestMethod]
+    public void FormatFrameRateBadge_NonStandardCfr_KeepsAsIs()
+    {
+        // Arrange
+        var track = new MediaTrack { TrackType = "video", FrameRate = 24.01, IsVariableFrameRate = false };
+
+        // Act
+        string? fpsText = FileQueueItem.FormatFrameRateBadge(track);
+
+        // Assert
+        fpsText.Should().Be("24,01 FPS");
+    }
+
+    /// <summary>
+    /// Околостандартный VFR не снапится: показывает среднее как есть с тильдой.
+    /// </summary>
+    [TestMethod]
+    public void FormatFrameRateBadge_NearStandardVfr_KeepsRawWithTilde()
+    {
+        // Arrange
+        var track = new MediaTrack { TrackType = "video", FrameRate = 932832.0 / 38867.0, IsVariableFrameRate = true };
+
+        // Act
+        string? fpsText = FileQueueItem.FormatFrameRateBadge(track);
+
+        // Assert
+        fpsText.Should().Be("~24,001 FPS");
+    }
+
+    /// <summary>
+    /// Строка размера объединяет размер, FPS и режим разделителем « • ».
+    /// </summary>
+    [TestMethod]
+    public void FormatFileSizeDetails_BothSegments_JoinsWithBullets()
+    {
+        // Arrange
+        var track = new MediaTrack { TrackType = "video", FrameRate = 24000.0 / 1001.0, IsVariableFrameRate = false };
+
+        // Act
+        string line = FileQueueItem.FormatFileSizeDetails("12,4 МБ", track, showFps: true, showMode: true);
+
+        // Assert
+        line.Should().Be("12,4 МБ • 23,976 FPS • CFR");
+    }
+
+    /// <summary>
+    /// Строка размера с одним включённым сегментом показывает только его, без лишнего разделителя.
+    /// </summary>
+    [TestMethod]
+    public void FormatFileSizeDetails_OnlyFps_ReturnsSingleSegment()
+    {
+        // Arrange
+        var track = new MediaTrack { TrackType = "video", FrameRate = 25.0, IsVariableFrameRate = false };
+
+        // Act
+        string line = FileQueueItem.FormatFileSizeDetails("12,4 МБ", track, showFps: true, showMode: false);
+
+        // Assert
+        line.Should().Be("12,4 МБ • 25 FPS");
+    }
+
+    /// <summary>
+    /// Строка размера с одним включённым сегментом режима показывает только его.
+    /// </summary>
+    [TestMethod]
+    public void FormatFileSizeDetails_OnlyMode_ReturnsSingleSegment()
+    {
+        // Arrange
+        var track = new MediaTrack { TrackType = "video", FrameRate = 25.0, IsVariableFrameRate = true };
+
+        // Act
+        string line = FileQueueItem.FormatFileSizeDetails("12,4 МБ", track, showFps: false, showMode: true);
+
+        // Assert
+        line.Should().Be("12,4 МБ • VFR");
+    }
+
+    /// <summary>
+    /// Строка размера без данных зонда или сегментов возвращает чистый размер, ничего не выдумывает.
+    /// </summary>
+    [TestMethod]
+    public void FormatFileSizeDetails_Unknown_ReturnsSizeOnly()
+    {
+        // Arrange
+        var track = new MediaTrack { TrackType = "video" };
+
+        // Act & Assert
+        FileQueueItem.FormatFileSizeDetails("12,4 МБ", track, showFps: true, showMode: true).Should().Be("12,4 МБ");
+        FileQueueItem.FormatFileSizeDetails("12,4 МБ", null, showFps: true, showMode: true).Should().Be("12,4 МБ");
+        FileQueueItem.FormatFileSizeDetails(
+            "12,4 МБ",
+            new MediaTrack { TrackType = "video", FrameRate = 25.0, IsVariableFrameRate = false },
+            showFps: false,
+            showMode: false).Should().Be("12,4 МБ");
+    }
+
+    /// <summary>
+    /// Без зарегистрированных сервисов строка размера — чистый размер (режим «Скрыто»).
+    /// </summary>
+    [TestMethod]
+    public void FileSizeDetailsText_WithoutServices_ReturnsSizeOnly()
+    {
+        // Arrange
+        var item = new FileQueueItem("C:\\video.mkv");
+        var structure = new MediaStructure { FilePath = "C:\\video.mkv" };
+        structure.Tracks.Add(new MediaTrack { TrackType = "video", FrameRate = 24000.0 / 1001.0, IsVariableFrameRate = false });
+
+        // Act
+        item.MediaInfo = structure;
+
+        // Assert
+        item.QueueBadgeMode.Should().Be(0);
+        item.FileSizeDetailsText.Should().Be(item.FileSizeStr);
+    }
+
+    /// <summary>
+    /// Оповещение о смене настроек поднимает событие строки размера для XAML.
+    /// </summary>
+    [TestMethod]
+    public void NotifyBadgeSettingsChanged_RaisesDetailsTextEvent()
+    {
+        // Arrange
+        var item = new FileQueueItem("C:\\video.mkv");
+        var recorder = new PropertyChangedRecorder(item);
+
+        // Act
+        item.NotifyBadgeSettingsChanged();
+
+        // Assert
+        recorder.GetEventsFor(nameof(FileQueueItem.FileSizeDetailsText)).Should().HaveCount(1,
+            "XAML строки размера привязан именно к FileSizeDetailsText");
+        recorder.Detach();
+    }
+
+    /// <summary>
+    /// Установка MediaInfo уведомляет и о строке размера, а не только о пилюлях.
+    /// </summary>
+    [TestMethod]
+    public void MediaInfo_SetValue_NotifiesFileSizeDetailsText()
+    {
+        // Arrange
+        var item = new FileQueueItem("C:\\video.mkv");
+        var recorder = new PropertyChangedRecorder(item);
+        var structure = new MediaStructure { FilePath = "C:\\video.mkv" };
+        structure.Tracks.Add(new MediaTrack { TrackType = "video", FrameRate = 25.0, IsVariableFrameRate = false });
+
+        // Act
+        item.MediaInfo = structure;
+
+        // Assert
+        recorder.GetEventsFor(nameof(FileQueueItem.FileSizeDetailsText)).Should().HaveCount(1);
         recorder.Detach();
     }
 }

@@ -337,11 +337,11 @@ public class ServicesIntegrationTests
         logService.InitializeLogFile(Path.Combine(scope.RootPath, "logs"));
 
         // Act
-        logService.Info("информационное сообщение", "TestSource");
-        logService.Warn("предупреждение", "TestSource");
-        logService.Error("ошибка", "TestSource");
-        logService.Fatal("фатальная ошибка", "TestSource");
-        logService.DebugLog("отладка", "TestSource");
+        logService.Write("test.event.recorded", LogLevel.Info, LogStatus.None, "информационное сообщение", source: "TestSource");
+        logService.Write("test.event.recorded", LogLevel.Warning, LogStatus.None, "предупреждение", source: "TestSource");
+        logService.Write("test.event.failed", LogLevel.Error, LogStatus.Failed, "ошибка", source: "TestSource");
+        logService.Write("test.event.failed", LogLevel.Fatal, LogStatus.Failed, "фатальная ошибка", source: "TestSource");
+        logService.Write("test.event.recorded", LogLevel.Debug, LogStatus.None, "отладка", source: "TestSource");
 
         // Assert
         string content = logService.ReadCurrentLog();
@@ -374,7 +374,7 @@ public class ServicesIntegrationTests
         }
 
         // Act
-        logService.Exception(ex, "Контекст сбоя", "Integration");
+        logService.Write("test.event.failed", LogLevel.Error, LogStatus.Failed, "Контекст сбоя", ex, source: "Integration");
 
         // Assert
         string content = logService.ReadCurrentLog();
@@ -393,14 +393,14 @@ public class ServicesIntegrationTests
         using var scope = new TempDirectoryScope();
         var logService = new LogService();
         logService.InitializeLogFile(Path.Combine(scope.RootPath, "logs"));
-        logService.Info("запись до очистки", "Test");
+        logService.Write("test.event.recorded", LogLevel.Info, LogStatus.None, "запись до очистки", source: "Test");
 
         // Act
         logService.ClearCurrentLog();
 
         // Assert
         logService.ReadCurrentLog().Should().BeEmpty("файл должен быть очищен");
-        logService.Info("запись после очистки", "Test");
+        logService.Write("test.event.recorded", LogLevel.Info, LogStatus.None, "запись после очистки", source: "Test");
         logService.ReadCurrentLog().Should().Contain("запись после очистки", "файл остаётся рабочим после очистки");
     }
 
@@ -414,7 +414,7 @@ public class ServicesIntegrationTests
 
         // Act
         logService.InitializeLogFile(customDir);
-        logService.Info("запись в кастомную директорию", "Test");
+        logService.Write("test.event.recorded", LogLevel.Info, LogStatus.None, "запись в кастомную директорию", source: "Test");
         logService.Flush(TimeSpan.FromSeconds(10)).Should().BeTrue("буфер журнала должен быть сброшен на диск");
 
         // Assert
@@ -449,7 +449,7 @@ public class ServicesIntegrationTests
             {
                 for (int i = 0; i < writesPerThread; i++)
                 {
-                    logService.Info($"поток-{t} запись-{i}", "Parallel");
+                    logService.Write("test.event.recorded", LogLevel.Info, LogStatus.None, $"поток-{t} запись-{i}", source: "Parallel");
                 }
             }))
             .ToArray();
@@ -508,49 +508,65 @@ public class ServicesIntegrationTests
     }
 
     [TestMethod]
-    public void PathManager_GetBinDirectory_ReturnsWritableDirectory()
+    public void PathManager_GetBinDirectory_DefaultMode_ReturnsManagedBin()
     {
-        // Arrange
+        // Arrange — без маркера portable: канонический каталог, проб в базовой директории нет.
         var pathManager = new PathManager(MockBuilders.CreateLogServiceMock().Object);
 
         // Act
         string binDir = pathManager.GetBinDirectory();
 
-        // Assert — тестовая директория доступна для записи → bin рядом с базовой
-        binDir.Should().Be(Path.Combine(AppContext.BaseDirectory, "bin"));
+        // Assert — управляемый каталог, а не bin рядом с базовой директорией.
+        string expected = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "KTools",
+            "bin");
+        binDir.Should().Be(expected);
+        Directory.GetFiles(AppContext.BaseDirectory, ".write_test*", SearchOption.TopDirectoryOnly).Should().BeEmpty();
     }
 
     [TestMethod]
-    public void PathManager_GetSettingsDirectory_ReturnsBaseDirectoryInPortableMode()
+    public void PathManager_GetSettingsDirectory_PortableMarker_ReturnsBaseDir()
     {
-        // Arrange — тестовый запуск эквивалентен portable-режиму (есть права записи)
-        var pathManager = new PathManager(MockBuilders.CreateLogServiceMock().Object);
+        // Arrange — явный portable-режим через маркер (изолированная временная директория,
+        // чтобы не засорять каталог тестовой сборки).
+        using var scope = new TempDirectoryScope();
+        File.WriteAllText(Path.Combine(scope.RootPath, "portable.txt"), string.Empty);
+        var pathManager = new PathManager(MockBuilders.CreateLogServiceMock().Object, scope.RootPath);
 
         // Act
         string settingsDir = pathManager.GetSettingsDirectory();
 
         // Assert
-        settingsDir.Should().Be(AppContext.BaseDirectory);
+        settingsDir.Should().Be(scope.RootPath);
     }
 
     [TestMethod]
     public void PathManager_GetBinaryPath_RenamesFfmpegToKtFfmpegWithExeSuffix()
     {
-        // Arrange
-        var pathManager = new PathManager(MockBuilders.CreateLogServiceMock().Object);
+        // Arrange — portable-режим: изолированный temp\bin проверяется первым,
+        // настоящий LocalAppData\bin не влияет на результат.
+        using var scope = new TempDirectoryScope();
+        File.WriteAllText(Path.Combine(scope.RootPath, "portable.txt"), string.Empty);
+        var pathManager = new PathManager(MockBuilders.CreateLogServiceMock().Object, scope.RootPath);
+        string ffmpegDir = Path.Combine(scope.RootPath, "bin", "ffmpeg");
+        string ffmpegExe = Path.Combine(ffmpegDir, "kt-ffmpeg.exe");
+        Directory.CreateDirectory(ffmpegDir);
+        File.WriteAllText(ffmpegExe, "stub");
 
-        // Act — договор об именовании K-Tools: ffmpeg → kt-ffmpeg, подпапка ffmpeg
+        // Act — договор об именовании KTools: ffmpeg → kt-ffmpeg, подпапка ffmpeg
         string ffmpegPath = pathManager.GetBinaryPath("ffmpeg");
 
-        // Assert — файла нет в bin → возвращено короткое имя для поиска в PATH
-        ffmpegPath.Should().Be("kt-ffmpeg.exe", "несуществующая утилита возвращается именем для PATH");
+        // Assert — правило переименования ffmpeg→kt-ffmpeg + маппинг в подпапку ffmpeg
+        ffmpegPath.Should().Be(ffmpegExe);
     }
 
     [TestMethod]
     public void PathManager_GetBinaryPath_MkvmergeMappedToMkvtoolnixSubfolder()
     {
-        // Arrange
+        // Arrange — portable-режим: изолированный temp\bin проверяется первым
         using var scope = new TempDirectoryScope();
+        File.WriteAllText(Path.Combine(scope.RootPath, "portable.txt"), string.Empty);
         var pathManager = new PathManager(MockBuilders.CreateLogServiceMock().Object, scope.RootPath);
         string mkvDir = Path.Combine(scope.RootPath, "bin", "mkvtoolnix");
         string mkvExe = Path.Combine(mkvDir, "mkvmerge.exe");
@@ -567,8 +583,9 @@ public class ServicesIntegrationTests
     [TestMethod]
     public void PathManager_GetBinaryPath_FindsFileInBinRoot()
     {
-        // Arrange
+        // Arrange — portable-режим: изолированный temp\bin проверяется первым
         using var scope = new TempDirectoryScope();
+        File.WriteAllText(Path.Combine(scope.RootPath, "portable.txt"), string.Empty);
         var pathManager = new PathManager(MockBuilders.CreateLogServiceMock().Object, scope.RootPath);
         string binDir = Path.Combine(scope.RootPath, "bin");
         Directory.CreateDirectory(binDir);
@@ -580,6 +597,23 @@ public class ServicesIntegrationTests
 
         // Assert
         path.Should().Be(eacPath);
+    }
+
+    [TestMethod]
+    public void PathManager_GetBinaryPath_MissingBinary_ReturnsExeNameForPathSearch()
+    {
+        // Arrange — portable-режим: бинарник с уникальным именем нигде не существует,
+        // настоящий LocalAppData\bin не влияет на результат.
+        using var scope = new TempDirectoryScope();
+        File.WriteAllText(Path.Combine(scope.RootPath, "portable.txt"), string.Empty);
+        var pathManager = new PathManager(MockBuilders.CreateLogServiceMock().Object, scope.RootPath);
+        string missingName = $"missing-{Guid.NewGuid():N}.exe";
+
+        // Act
+        string path = pathManager.GetBinaryPath(missingName);
+
+        // Assert — контракт fallback в PATH: возвращается имя как есть
+        path.Should().Be(missingName);
     }
 
     [TestMethod]

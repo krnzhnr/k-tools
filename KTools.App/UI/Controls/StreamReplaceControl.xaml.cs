@@ -151,8 +151,10 @@ public sealed partial class StreamReplaceControl : UserControl
             _files.CollectionChanged -= OnFilesCollectionChanged;
             _files.CollectionChanged += OnFilesCollectionChanged;
             SubscribeToItems();
-            // Вызов RebuildUI() намеренно исключен, так как Populate() уже строит интерфейс,
-            // а повторный вызов при Loaded (например, при переключении вкладок) сбрасывает выбор в ComboBox.
+            // Очередь могла измениться, пока панель была отсоединена от дерева (например, на вкладке «Файлы»):
+            // перестраиваем интерфейс по актуальному составу очереди. Выбранные замены сохраняются
+            // и восстанавливаются внутри RebuildUI(), поэтому повторный вызов при Loaded их не сбрасывает.
+            RebuildUI();
         }
     }
 
@@ -498,6 +500,7 @@ public sealed partial class StreamReplaceControl : UserControl
                 combo.Items.Add(defaultOpt);
 
                 // 2. Опции из добавленных файлов-замен
+                var autoCandidates = new List<(ReplacementOption Option, StreamReplacementCandidate Candidate)>();
                 foreach (var repFile in _replacementFiles)
                 {
                     string ext = Path.GetExtension(repFile.FilePath).ToLowerInvariant();
@@ -520,15 +523,26 @@ public sealed partial class StreamReplaceControl : UserControl
                             {
                                 disp += $", {subLang}";
                             }
+                            if (!string.IsNullOrEmpty(subTrack.Name))
+                            {
+                                disp += $", \"{subTrack.Name}\"";
+                            }
                             disp += "]";
 
-                            combo.Items.Add(new ReplacementOption
+                            var option = new ReplacementOption
                             {
                                 DisplayText = disp,
                                 FilePath = repFile.FilePath,
                                 SourceTrackId = subTrack.TrackId,
                                 TrackType = originalTrack.TrackType
-                            });
+                            };
+                            combo.Items.Add(option);
+                            autoCandidates.Add((option, new StreamReplacementCandidate
+                            {
+                                FilePath = repFile.FilePath,
+                                SourceTrackId = subTrack.TrackId,
+                                Track = subTrack
+                            }));
                         }
                     }
                     else
@@ -536,13 +550,20 @@ public sealed partial class StreamReplaceControl : UserControl
                         // Простые файлы: проверяем совместимость по расширению
                         if (IsExtensionCompatibleWithTrackType(ext, originalTrack.TrackType))
                         {
-                            combo.Items.Add(new ReplacementOption
+                            var option = new ReplacementOption
                             {
                                 DisplayText = repFile.FileName,
                                 FilePath = repFile.FilePath,
                                 SourceTrackId = 0,
                                 TrackType = originalTrack.TrackType
-                            });
+                            };
+                            combo.Items.Add(option);
+                            autoCandidates.Add((option, new StreamReplacementCandidate
+                            {
+                                FilePath = repFile.FilePath,
+                                SourceTrackId = 0,
+                                Track = null
+                            }));
                         }
                     }
                 }
@@ -558,6 +579,27 @@ public sealed partial class StreamReplaceControl : UserControl
                     {
                         combo.SelectedItem = found;
                         continue;
+                    }
+                }
+
+                // Ручного выбора нет: для нового списка пробуем автоопределение по названию и языку дорожки.
+                // Явный выбор «Не заменять» здесь не трогаем: он хранится в currentSelected и остаётся как есть.
+                if (currentSelected == null)
+                {
+                    var best = StreamReplacementMatcher.FindBestMatch(
+                        originalTrack,
+                        autoCandidates.Select(p => p.Candidate));
+                    if (best != null)
+                    {
+                        var autoOpt = autoCandidates.Select(p => p.Option).FirstOrDefault(o =>
+                            o.FilePath.Equals(best.FilePath, StringComparison.OrdinalIgnoreCase) &&
+                            o.SourceTrackId == best.SourceTrackId);
+                        if (autoOpt != null)
+                        {
+                            combo.SelectedItem = autoOpt;
+                            _logService.Write("ui.stream_replace.auto_matched", LogLevel.Debug, LogStatus.Succeeded, $"Дорожка #{originalTrack.TrackId} автоматически сопоставлена с вариантом '{autoOpt.DisplayText}'", source: SourceName, properties: LogProps.Create("Index", originalTrack.TrackId).With("FileName", Path.GetFileName(best.FilePath)));
+                            continue;
+                        }
                     }
                 }
 
@@ -662,28 +704,6 @@ public sealed partial class StreamReplaceControl : UserControl
         {
             _logService.Write("ui.stream_replace.files_added", LogLevel.Debug, LogStatus.Succeeded, $"Добавлено внешних файлов-замен: {addedCount}", source: SourceName, properties: LogProps.Create("Count", addedCount));
         }
-    }
-
-    private void StartFileAnalysis(FileQueueItem item)
-    {
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                var structure = await _mediaProbeService.ProbeAsync(item.FilePath);
-                if (structure != null)
-                {
-                    _dispatcherQueue.TryEnqueue(() =>
-                    {
-                        item.MediaInfo = structure;
-                    });
-                }
-            }
-            catch (Exception ex)
-            {
-                _logService.Write("media.probe.failed", LogLevel.Warning, LogStatus.Failed, $"Анализ исходного файла '{item.FileName}' не выполнен", ex, SourceName, properties: LogProps.Create("ErrorCode", "SOURCE_PROBE_FAILED").With("FileName", item.FileName));
-            }
-        });
     }
 
     private void StartReplacementFileAnalysis(ReplacementFileItem item)
@@ -918,9 +938,8 @@ public sealed partial class StreamReplaceControl : UserControl
                     {
                         if (!_files.Any(f => f.FilePath.Equals(path, StringComparison.OrdinalIgnoreCase)))
                         {
-                            var item = new FileQueueItem(path);
+                            var item = new FileQueueItem(path, App.Services.GetService<ISettingsManager>());
                             _files.Add(item);
-                            StartFileAnalysis(item);
                         }
                     }
                     _logService.Write("ui.files.dropped", LogLevel.Debug, LogStatus.Succeeded, $"Перетаскиванием добавлено исходных файлов: {paths.Count}", source: SourceName, properties: LogProps.Create("Count", paths.Count));

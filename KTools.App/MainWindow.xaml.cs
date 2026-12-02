@@ -1167,7 +1167,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private static string? ResolveIconPath(string baseDirectory, string fileName)
     {
-        // Установленная версия: иконка в корне (H:\K-Tools\AppIcon.ico)
+        // Установленная версия: иконка в корне (H:\KTools\AppIcon.ico)
         string rootPath = System.IO.Path.Combine(baseDirectory, fileName);
         if (System.IO.File.Exists(rootPath))
         {

@@ -90,6 +90,7 @@ public class SettingsManagerTests
         manager.BackdropType.Should().Be("Mica");
         manager.EnableParallel.Should().BeTrue();
         manager.ClearListOnAdd.Should().BeFalse();
+        manager.RememberOutputPaths.Should().BeTrue();
         manager.AutoCheckUpdates.Should().BeTrue();
         manager.IncludePreReleases.Should().Be(SettingsManager.IsPreviewBuild);
         manager.DebugSimulateOldVersion.Should().BeFalse();
@@ -154,6 +155,105 @@ public class SettingsManagerTests
         // Проверяем перезагрузку
         var newManager = CreateManager();
         newManager.MaxParallelTasks.Should().Be(8);
+    }
+
+    /// <summary>
+    /// Проверяет, что режим отображения очереди по умолчанию скрыт (как сейчас — всё выкл).
+    /// </summary>
+    [TestMethod]
+    public void QueueBadgeMode_WhenNoFileExists_DefaultsToHidden()
+    {
+        // Act
+        var manager = CreateManager();
+
+        // Assert
+        manager.QueueBadgeMode.Should().Be(0);
+    }
+
+    /// <summary>
+    /// Проверяет чтение и запись режима отображения очереди с перезагрузкой с диска.
+    /// </summary>
+    [TestMethod]
+    public void QueueBadgeMode_SetValue_SavesAndReadsCorrectly()
+    {
+        // Arrange
+        var manager = CreateManager();
+
+        // Act
+        manager.QueueBadgeMode = 2;
+
+        // Assert
+        manager.QueueBadgeMode.Should().Be(2);
+
+        // Проверяем перезагрузку
+        var newManager = CreateManager();
+        newManager.QueueBadgeMode.Should().Be(2);
+    }
+
+    /// <summary>
+    /// Проверяет, что параллельная разборка контейнера по умолчанию выключена.
+    /// </summary>
+    [TestMethod]
+    public void EnableParallelDemux_WhenNoFileExists_DefaultsToFalse()
+    {
+        // Act
+        var manager = CreateManager();
+
+        // Assert
+        manager.EnableParallelDemux.Should().BeFalse();
+    }
+
+    /// <summary>
+    /// Проверяет, что лимит потоков разборки по умолчанию в пределах числа процессоров.
+    /// </summary>
+    [TestMethod]
+    public void MaxParallelDemuxTasks_WhenNoFileExists_DefaultsToProcessorBound()
+    {
+        // Act
+        var manager = CreateManager();
+
+        // Assert
+        manager.MaxParallelDemuxTasks.Should().BeInRange(1, Environment.ProcessorCount);
+    }
+
+    /// <summary>
+    /// Проверяет чтение и запись флага параллельной разборки с перезагрузкой с диска.
+    /// </summary>
+    [TestMethod]
+    public void EnableParallelDemux_SetValue_SavesAndReadsCorrectly()
+    {
+        // Arrange
+        var manager = CreateManager();
+
+        // Act
+        manager.EnableParallelDemux = true;
+
+        // Assert
+        manager.EnableParallelDemux.Should().BeTrue();
+
+        // Проверяем перезагрузку
+        var newManager = CreateManager();
+        newManager.EnableParallelDemux.Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Проверяет чтение и запись лимита потоков разборки с перезагрузкой с диска.
+    /// </summary>
+    [TestMethod]
+    public void MaxParallelDemuxTasks_SetValue_SavesAndReadsCorrectly()
+    {
+        // Arrange
+        var manager = CreateManager();
+
+        // Act
+        manager.MaxParallelDemuxTasks = 3;
+
+        // Assert
+        manager.MaxParallelDemuxTasks.Should().Be(3);
+
+        // Проверяем перезагрузку
+        var newManager = CreateManager();
+        newManager.MaxParallelDemuxTasks.Should().Be(3);
     }
 
     /// <summary>
@@ -498,7 +598,7 @@ public class SettingsManagerTests
         var manager = CreateManager();
 
         // Act
-        PersistenceResult result = manager.InitializeDefaults(new List<AbstractScript>());
+        PersistenceResult result = manager.InitializeDefaults(StubSettingsDefaultsProvider.Empty);
 
         // Assert
         result.IsSuccess.Should().BeTrue();
@@ -527,7 +627,7 @@ public class SettingsManagerTests
         using (new FileStream(_tempSettingsFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
             // Act
-            PersistenceResult result = manager.InitializeDefaults(new List<AbstractScript>());
+            PersistenceResult result = manager.InitializeDefaults(StubSettingsDefaultsProvider.Empty);
 
             // Assert
             result.IsFailure.Should().BeTrue();
@@ -798,9 +898,46 @@ public class SettingsManagerTests
         lowered.Should().Be("Acrylic");
     }
 
+    /// <summary>
+    /// Проверяет, что кэш настроек нечувствителен к регистру ключей:
+    /// значение, сохранённое в легаси-регистре, читается каноническим ключом схемы.
+    /// </summary>
+    [TestMethod]
+    public void GetSetting_LegacyKeyCasing_ReturnsValue()
+    {
+        // Arrange: в файле ключ в легаси-регистре, схема использует нижний регистр
+        File.WriteAllText(_tempSettingsFile, "{ \"Script_Test\": { \"CRF\": 18 } }");
+        var manager = CreateManager();
+
+        // Act & Assert: оба регистра находят одно и то же значение
+        manager.GetSetting("Script_Test", "crf", 23).Should().Be(18);
+        manager.GetSetting("Script_Test", "CRF", 23).Should().Be(18);
+    }
+
+    /// <summary>
+    /// Проверяет, что запись каноническим ключом не плодит дубликат легаси-ключа:
+    /// «CRF» и «crf» обязаны быть одним слотом кэша.
+    /// </summary>
+    [TestMethod]
+    public void SetSetting_LegacyKeyCasing_DoesNotDuplicateKey()
+    {
+        // Arrange
+        File.WriteAllText(_tempSettingsFile, "{ \"Script_Test\": { \"CRF\": 18 } }");
+        var manager = CreateManager();
+
+        // Act
+        manager.SetSetting("Script_Test", "crf", 20);
+
+        // Assert: дубликата нет, значение обновлено в том же слоте
+        Dictionary<string, object> group = manager.GetAllSettingsInGroup("Script_Test");
+        group.Should().HaveCount(1);
+        manager.GetSetting("Script_Test", "CRF", 23).Should().Be(20);
+    }
+
     private SettingsManager CreateManager()
     {
         var manager = new SettingsManager(_logService, _pathManagerMock.Object);
+        manager.InitializeAsync().GetAwaiter().GetResult();
         _managers.Add(manager);
         return manager;
     }

@@ -21,6 +21,16 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
     protected static readonly List<string> RateControlOptions = new() { "cbr", "vbr", "constqp" };
     protected static readonly List<string> MultipassOptions = new() { "disabled", "qres", "fullres" };
 
+    /// <summary>
+    /// Единый дефолтный пресет NVENC: одно значение для схемы настроек и командной строки.
+    /// </summary>
+    protected const string DefaultPreset = "p4";
+
+    /// <summary>
+    /// Единый дефолтный пресет NVENC в режиме Lossless: одно значение для схемы настроек и командной строки.
+    /// </summary>
+    protected const string DefaultLosslessPreset = "p1";
+
     public abstract string CodecName { get; }
     public abstract string FfmpegCodecName { get; }
     public abstract bool Supports10Bit { get; }
@@ -71,7 +81,7 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
 
         args.AddRange(new[] { "-c:v", FfmpegCodecName, "-pix_fmt", pixFmt });
 
-        string preset = GetSettingValue(settings, "nvenc_preset", "p7");
+        string preset = GetSettingValue(settings, "nvenc_preset", context.IsLossless ? DefaultLosslessPreset : DefaultPreset);
         args.AddRange(new[] { "-preset", preset });
 
         if (context.IsLossless)
@@ -102,31 +112,37 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
                 int vBr = GetSettingValue(settings, "v_bitrate", 4000);
                 bool autoBitrate = GetSettingValue(settings, "auto_bitrate", true);
 
-                int minBr = autoBitrate ? vBr : GetSettingValue(settings, "min_bitrate", 4000);
-                int maxBr = autoBitrate ? vBr * 2 : GetSettingValue(settings, "max_bitrate", 8000);
-                int bufSize = autoBitrate ? maxBr * 2 : GetSettingValue(settings, "bufsize", 16000);
+                int minBr;
+                int maxBr;
+                int bufSize;
+                if (autoBitrate)
+                {
+                    EncoderBitrateHelper.ResolveAutoBounds(
+                        vBr,
+                        collapseForCbr: rc.Equals("cbr", StringComparison.OrdinalIgnoreCase),
+                        out minBr,
+                        out maxBr,
+                        out bufSize);
+                }
+                else
+                {
+                    minBr = GetSettingValue(settings, "min_bitrate", 4000);
+                    maxBr = GetSettingValue(settings, "max_bitrate", 8000);
+                    bufSize = GetSettingValue(settings, "bufsize", 16000);
+                }
 
-                args.AddRange(new[] { "-b:v", $"{vBr}k" });
-                if (minBr > 0)
-                {
-                    args.AddRange(new[] { "-minrate", $"{minBr}k" });
-                }
-                if (maxBr > 0)
-                {
-                    args.AddRange(new[] { "-maxrate", $"{maxBr}k" });
-                }
-                if (bufSize > 0)
-                {
-                    args.AddRange(new[] { "-bufsize", $"{bufSize}k" });
-                }
+                EncoderBitrateHelper.AppendBitrateArguments(args, vBr, minBr, maxBr, bufSize);
             }
         }
 
         // Lookahead и multipass обслуживают rate control, которого в lossless нет
         // (фиксированный constqp с qp 0), поэтому в нём они только замедляют кодирование.
+        // Дефолты сознательно умеренные (8/qres): lookahead 32 и fullres на старых
+        // и малопамятных GPU приводят к нехватке видеопамяти; владельцы новых карт
+        // при желании поднимают значения вручную, флаговая схема их поддерживает.
         if (!context.IsLossless)
         {
-            int lookahead = GetSettingValue(settings, "nv_lookahead", 32);
+            int lookahead = GetSettingValue(settings, "nv_lookahead", 8);
             if (lookahead > 0)
             {
                 args.AddRange(new[] { "-rc-lookahead", Math.Clamp(lookahead, 0, 32).ToString() });
@@ -154,7 +170,7 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
                 args.AddRange(new[] { "-temporal-aq", "0" });
             }
 
-            string multipass = GetSettingValue(settings, "nv_multipass", "fullres");
+            string multipass = GetSettingValue(settings, "nv_multipass", "qres");
             if (!string.IsNullOrEmpty(multipass))
             {
                 args.AddRange(new[] { "-multipass", multipass });
@@ -181,6 +197,14 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
     protected List<SettingField> GetCommonNvencSettings(IHardwareCapabilityCache? hardwareCache = null, Dictionary<string, object>? currentSettings = null)
     {
         bool temporalAqSupported = hardwareCache?.IsNvencTemporalAqSupported ?? true;
+
+        // Caps-гейт по поколению (ишью #115): отсутствие Temporal AQ — признак старого
+        // поколения NVENC/low-VRAM, где тяжёлые lookahead/multipass валят кодирование.
+        // Таким картам предлагаются минимальные дефолты (выключено), новым — умеренные
+        // (8/qres): полный 32/fullres доступен вручную и флагово не ограничен.
+        bool legacyGpu = !temporalAqSupported;
+        int lookaheadDefault = legacyGpu ? 0 : 8;
+        string multipassDefault = legacyGpu ? MultipassOptions[0] : "qres";
 
         var temporalAqDisableConditions = new List<SettingDisableCondition>
         {
@@ -214,7 +238,7 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
                 "nvenc_preset",
                 "Пресет скорости",
                 SettingType.Combo,
-                isLossless ? "p1" : "p4",
+                isLossless ? DefaultLosslessPreset : DefaultPreset,
                 "Видео:Кодирование",
                 options: PresetOptions,
                 comment: "Баланс между скоростью кодирования и сжатием/качеством (p1 - самый быстрый, p7 - максимальное сжатие)",
@@ -400,6 +424,37 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
                 column: 1,
                 colSpan: 1,
                 disableConditions: temporalAqDisableConditions
+            ),
+            new SettingField(
+                "nv_lookahead",
+                "Глубина lookahead",
+                SettingType.Int,
+                lookaheadDefault,
+                "Видео:Расширенные параметры",
+                comment: "Число кадров предпросмотра для rate control (0 — выключено; большие значения требуют больше видеопамяти, на старых GPU оставляйте 0–8)",
+                column: 0,
+                colSpan: 1,
+                disableConditions: new List<SettingDisableCondition>
+                {
+                    new("lossless", "True")
+                },
+                minimum: 0,
+                maximum: 32
+            ),
+            new SettingField(
+                "nv_multipass",
+                "Двухпроходный режим",
+                SettingType.Combo,
+                multipassDefault,
+                "Видео:Расширенные параметры",
+                options: MultipassOptions,
+                comment: "Двухпроходный rate control (qres — четверть разрешения, fullres — полное; fullres требует новое поколение GPU и больше видеопамяти)",
+                column: 1,
+                colSpan: 1,
+                disableConditions: new List<SettingDisableCondition>
+                {
+                    new("lossless", "True")
+                }
             )
         };
     }

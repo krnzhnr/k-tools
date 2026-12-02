@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 
 using KTools_App.Diagnostics;
@@ -33,9 +34,22 @@ public sealed class MediaProbeService : IMediaProbeService
     private readonly ConcurrentDictionary<string, (DateTime LastWriteUtc, long Length, MediaStructure Structure)> _probeCache = new();
 
     /// <summary>
+    /// Активные зонды по файлам: элемент → его per-item источник отмены (ишью #124).
+    /// Удаление элемента из очереди отменяет только его зонд через <see cref="CancelProbe"/>,
+    /// остальные зонды продолжают работу. Все обращения потокобезопасны.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeProbeSources = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Ограничение числа одновременных анализов файлов (следует настройке параллельной обработки).
     /// </summary>
     private const int MaxProbeCacheEntries = 512;
+
+    /// <summary>
+    /// Выделенный лимит одновременно живых проб: зондирование ограничивается
+    /// единицами процессов, а не общей параллельностью кодирования.
+    /// </summary>
+    private const int MaxProbeParallelism = 4;
 
     /// <summary>
     /// Инициализирует новый экземпляр класса MediaProbeService с внедрением зависимостей.
@@ -64,6 +78,10 @@ public sealed class MediaProbeService : IMediaProbeService
             targetParallel = Math.Max(1, _settingsManager.MaxParallelTasks);
         }
 
+        // Пробы ограничиваем выделенным лимитом: дроп сотни файлов не должен
+        // плодить столько же живых процессов ffprobe/mkvmerge.
+        targetParallel = Math.Min(targetParallel, MaxProbeParallelism);
+
         lock (_semaphoreLock)
         {
             if (_probeSemaphore == null || _currentMaxParallel != targetParallel)
@@ -79,11 +97,30 @@ public sealed class MediaProbeService : IMediaProbeService
     /// <summary>
     /// Асинхронно анализирует медиафайл и возвращает его полную структуру.
     /// Автоматически выбирает оптимальную стратегию в зависимости от контейнера.
+    /// Отмена через токен возвращает null: новые процессы не запускаются,
+    /// уже запущенные получают шанс завершиться на ближайшей контрольной точке.
     /// </summary>
     /// <param name="filePath">Абсолютный путь к файлу.</param>
-    /// <returns>Объект MediaStructure с дорожками и вложениями, или null при сбоях.</returns>
-    public async Task<MediaStructure?> ProbeAsync(string filePath)
+    /// <param name="cancellationToken">Токен отмены анализа.</param>
+    /// <returns>Объект MediaStructure с дорожками и вложениями, или null при сбоях и отмене.</returns>
+    public async Task<MediaStructure?> ProbeAsync(string filePath, CancellationToken cancellationToken = default)
     {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            _logService.Write(
+                "media.probe.cancelled",
+                LogLevel.Debug,
+                LogStatus.Cancelled,
+                "Анализ структуры файла отменён до запуска",
+                null,
+                "MediaProbeService",
+                properties: new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["InputName"] = SafeFileName(filePath)
+                });
+            return null;
+        }
+
         if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
         {
             _logService.Write(
@@ -121,7 +158,7 @@ public sealed class MediaProbeService : IMediaProbeService
                 return null;
             }
 
-            var fresh = await ProbeInternalAsync(cacheKey);
+            var fresh = await ProbeInternalAsync(cacheKey, cancellationToken).ConfigureAwait(false);
 
             // Кэшируем только если файл не изменился во время анализа,
             // иначе результат соответствовал бы устаревшей версии файла.
@@ -164,13 +201,66 @@ public sealed class MediaProbeService : IMediaProbeService
     }
 
     /// <summary>
+    /// Отменяет активный зонд указанного файла, не затрагивая остальные (ишью #124).
+    /// Вызывается при удалении элемента из очереди: зонд не добегает до конца,
+    /// а слот семафора освобождается в finally метода ProbeInternalAsync.
+    /// Если активного зонда нет, метод ничего не делает.
+    /// </summary>
+    /// <param name="filePath">Абсолютный путь к файлу, чей зонд нужно отменить.</param>
+    public void CancelProbe(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return;
+        }
+
+        string key = NormalizeProbeKey(filePath);
+        if (_activeProbeSources.TryRemove(key, out CancellationTokenSource? source))
+        {
+            try
+            {
+                source.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Зонд уже завершился и освободил свой источник: отмена не требуется.
+            }
+
+            source.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Нормализует путь файла в ключ реестра активных зондов.
+    /// Некорректные пути не роняют отмену: используется обрезанная исходная строка.
+    /// </summary>
+    private static string NormalizeProbeKey(string filePath)
+    {
+        try
+        {
+            return Path.GetFullPath(filePath.Trim());
+        }
+        catch (Exception)
+        {
+            return filePath.Trim();
+        }
+    }
+
+    /// <summary>
     /// Асинхронно анализирует медиафайл и возвращает его полную структуру.
     /// Автоматически выбирает оптимальную стратегию в зависимости от контейнера.
+    /// Отмена через токен возвращает null без выброса исключений.
     /// </summary>
     /// <param name="filePath">Абсолютный путь к файлу.</param>
-    /// <returns>Объект MediaStructure с дорожками и вложениями, или null при сбоях.</returns>
-    private async Task<MediaStructure?> ProbeInternalAsync(string filePath)
+    /// <param name="cancellationToken">Токен отмены анализа.</param>
+    /// <returns>Объект MediaStructure с дорожками и вложениями, или null при сбоях и отмене.</returns>
+    private async Task<MediaStructure?> ProbeInternalAsync(string filePath, CancellationToken cancellationToken)
     {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+
         if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
         {
             _logService.Write(
@@ -189,76 +279,121 @@ public sealed class MediaProbeService : IMediaProbeService
         }
 
         var semaphore = GetProbeSemaphore();
-        await semaphore.WaitAsync();
+
+        // Per-item связанный источник (ишью #124): отмена отдельного элемента
+        // через CancelProbe гасит его ожидание и зонд, остальные продолжают работу.
+        CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        string probeKey = NormalizeProbeKey(filePath);
+        _activeProbeSources[probeKey] = linkedCts;
+        CancellationToken probeToken = linkedCts.Token;
 
         try
         {
-            string extension = Path.GetExtension(filePath).ToLowerInvariant();
-            _logService.Write("media.probe.started", LogLevel.Debug, LogStatus.Running, $"Начат фоновый анализ структуры файла '{LogProps.FileName(filePath)}'", source: SourceName, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
-
-            // Определяем, является ли файл MKV-контейнером
-            bool isMkv = extension == ".mkv" || extension == ".mka";
-            MediaStructure? result = isMkv
-                ? await ProbeMkvAsync(filePath)
-                : await ProbeGenericAsync(filePath);
-
-            // Если первичный метод анализа не смог извлечь длительность (например, сырые потоки DTS/AC3 в ffprobe),
-            // выполняем перекрестную проверку через mkvmerge --identify (и наоборот), так как mkvmerge считывает длительность сырых потоков
-            if (result != null && result.Duration <= 0)
+            try
             {
-                var altResult = isMkv
-                    ? await ProbeGenericAsync(filePath)
-                    : await ProbeMkvAsync(filePath);
-
-                if (altResult != null && altResult.Duration > 0)
-                {
-                    result.Duration = altResult.Duration;
-                    _logService.Write("media.duration.alternate_probe", LogLevel.Debug, LogStatus.Succeeded, $"Длительность для '{LogProps.FileName(filePath)}' уточнена альтернативным зондом", source: SourceName, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("DurationMs", result.Duration * 1000d).With("Tool", "ffprobe"));
-                }
+                await semaphore.WaitAsync(probeToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
             }
 
-            // Дополнительный ультранадежный фоллбэк: если длительность всё ещё не определена (сырые потоки AC3, EAC3, DTS, MP3 VBR без Xing),
-            // запускаем быстрый анализ через заголовочный вывод FFmpeg (Duration: HH:MM:SS.ms)
-            if (result != null && result.Duration <= 0)
+            try
             {
-                double ffmpegHeaderDuration = await _ffmpegRunner.ProbeDurationViaFfmpegAsync(filePath);
-                if (ffmpegHeaderDuration > 0)
+                if (probeToken.IsCancellationRequested)
                 {
-                    result.Duration = ffmpegHeaderDuration;
-                    _logService.Write("media.duration.header_probe", LogLevel.Debug, LogStatus.Succeeded, $"Длительность для '{LogProps.FileName(filePath)}' определена заголовочным зондом FFmpeg", source: SourceName, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("DurationMs", result.Duration * 1000d).With("Tool", "ffmpeg"));
+                    return null;
                 }
-            }
 
-            return result;
-        }
-        catch (Exception ex)
-        {
-            _logService.Write(
-                "media_probe.unexpected_failure",
-                LogLevel.Error,
-                LogStatus.Failed,
-                "Непредвиденная ошибка при зондировании структуры файла",
-                ex,
-                "MediaProbeService",
-                properties: new Dictionary<string, object?>(StringComparer.Ordinal)
+                string extension = Path.GetExtension(filePath).ToLowerInvariant();
+                _logService.Write("media.probe.started", LogLevel.Debug, LogStatus.Running, $"Начат фоновый анализ структуры файла '{LogProps.FileName(filePath)}'", source: SourceName, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
+
+                // Определяем, является ли файл MKV-контейнером
+                bool isMkv = extension == ".mkv" || extension == ".mka";
+                MediaStructure? result = isMkv
+                    ? await ProbeMkvAsync(filePath, probeToken).ConfigureAwait(false)
+                    : await ProbeGenericAsync(filePath, probeToken).ConfigureAwait(false);
+
+                // Если первичный метод анализа не смог извлечь длительность (например, сырые потоки DTS/AC3 в ffprobe),
+                // выполняем перекрестную проверку через mkvmerge --identify (и наоборот), так как mkvmerge считывает длительность сырых потоков
+                if (!probeToken.IsCancellationRequested && result != null && result.Duration <= 0)
                 {
-                    ["ErrorCode"] = "probe-failed",
-                    ["InputName"] = SafeFileName(filePath)
-                });
-            return null;
+                    var altResult = isMkv
+                        ? await ProbeGenericAsync(filePath, probeToken).ConfigureAwait(false)
+                        : await ProbeMkvAsync(filePath, probeToken).ConfigureAwait(false);
+
+                    if (altResult != null && altResult.Duration > 0)
+                    {
+                        result.Duration = altResult.Duration;
+                        _logService.Write("media.duration.alternate_probe", LogLevel.Debug, LogStatus.Succeeded, $"Длительность для '{LogProps.FileName(filePath)}' уточнена альтернативным зондом", source: SourceName, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("DurationMs", result.Duration * 1000d).With("Tool", "ffprobe"));
+                    }
+                }
+
+                // Дополнительный ультранадежный фоллбэк: если длительность всё ещё не определена (сырые потоки AC3, EAC3, DTS, MP3 VBR без Xing),
+                // запускаем быстрый анализ через заголовочный вывод FFmpeg (Duration: HH:MM:SS.ms)
+                if (!probeToken.IsCancellationRequested && result != null && result.Duration <= 0)
+                {
+                    double ffmpegHeaderDuration = await _ffmpegRunner.ProbeDurationViaFfmpegAsync(filePath, probeToken).ConfigureAwait(false);
+                    if (ffmpegHeaderDuration > 0)
+                    {
+                        result.Duration = ffmpegHeaderDuration;
+                        _logService.Write("media.duration.header_probe", LogLevel.Debug, LogStatus.Succeeded, $"Длительность для '{LogProps.FileName(filePath)}' определена заголовочным зондом FFmpeg", source: SourceName, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("DurationMs", result.Duration * 1000d).With("Tool", "ffmpeg"));
+                    }
+                }
+
+                return probeToken.IsCancellationRequested ? null : result;
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch (Exception ex)
+            {
+                _logService.Write(
+                    "media_probe.unexpected_failure",
+                    LogLevel.Error,
+                    LogStatus.Failed,
+                    "Непредвиденная ошибка при зондировании структуры файла",
+                    ex,
+                    "MediaProbeService",
+                    properties: new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["ErrorCode"] = "probe-failed",
+                        ["InputName"] = SafeFileName(filePath)
+                    });
+                return null;
+            }
+            finally
+            {
+                // Слот семафора освобождается при любом исходе, включая отмену (ишью #124).
+                semaphore.Release();
+            }
         }
         finally
         {
-            semaphore.Release();
+            // Снимаем регистрацию только своего источника: чужой зонд того же файла не трогаем.
+            ((System.Collections.Generic.ICollection<System.Collections.Generic.KeyValuePair<string, CancellationTokenSource>>)_activeProbeSources).Remove(new System.Collections.Generic.KeyValuePair<string, CancellationTokenSource>(probeKey, linkedCts));
+            linkedCts.Dispose();
         }
     }
 
     /// <summary>
     /// Анализирует MKV/MKA-контейнеры через mkvmerge --identify с обогащением пустых заголовков через ffprobe.
+    /// Токен проверяется до запуска процесса, после него и перед обогащением (ишью #122):
+    /// отменённый зонд не запускает новые процессы и возвращает null.
     /// </summary>
-    private async Task<MediaStructure?> ProbeMkvAsync(string filePath)
+    private async Task<MediaStructure?> ProbeMkvAsync(string filePath, CancellationToken cancellationToken)
     {
-        using var jsonDoc = await _mkvmergeRunner.IdentifyAsync(filePath);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+
+        using var jsonDoc = await _mkvmergeRunner.IdentifyAsync(filePath, cancellationToken: cancellationToken);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
         if (jsonDoc == null)
         {
             _logService.Write(
@@ -460,7 +595,11 @@ public sealed class MediaProbeService : IMediaProbeService
         }
 
         // Обогащение частоты кадров MKV через ffprobe: avg/r/nb уточняют фолбэк из default_duration.
-        await EnrichFrameRateFromFfprobeAsync(structure);
+        // При отмене пропускаем: лишний процесс ffprobe отменённому зонду не нужен (ишью #122).
+        if (!cancellationToken.IsCancellationRequested)
+        {
+            await EnrichFrameRateFromFfprobeAsync(structure, cancellationToken);
+        }
 
         LogFrameRate(structure, "mkvmerge");
 
@@ -482,10 +621,21 @@ public sealed class MediaProbeService : IMediaProbeService
 
     /// <summary>
     /// Анализирует MP4/M2TS/TS/другие контейнеры через ffprobe.
+    /// Токен проверяется до запуска процесса и после него (ишью #122):
+    /// отменённый зонд не запускает новые процессы и возвращает null.
     /// </summary>
-    private async Task<MediaStructure?> ProbeGenericAsync(string filePath)
+    private async Task<MediaStructure?> ProbeGenericAsync(string filePath, CancellationToken cancellationToken)
     {
-        using var jsonDoc = await _ffmpegRunner.GetVideoInfoAsync(filePath);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+
+        using var jsonDoc = await _ffmpegRunner.GetVideoInfoAsync(filePath, cancellationToken: cancellationToken);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
         if (jsonDoc == null)
         {
             _logService.Write(
@@ -729,12 +879,18 @@ public sealed class MediaProbeService : IMediaProbeService
     /// <summary>
     /// Обогащает пустые заголовки дорожек MKV данными из ffprobe.
     /// Сопоставление дорожек производится по типу и относительному индексу.
+    /// Токен отмены пробрасывается в ffprobe (ишью #122).
     /// </summary>
-    public async Task EnrichTrackNamesAsync(MediaStructure structure)
+    public async Task EnrichTrackNamesAsync(MediaStructure structure, CancellationToken cancellationToken = default)
     {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
         try
         {
-            using var probeDoc = await _ffmpegRunner.GetVideoInfoAsync(structure.FilePath);
+            using var probeDoc = await _ffmpegRunner.GetVideoInfoAsync(structure.FilePath, cancellationToken: cancellationToken);
             if (probeDoc == null) return;
 
             var streams = probeDoc.RootElement.GetProperty("streams");
@@ -967,9 +1123,15 @@ public sealed class MediaProbeService : IMediaProbeService
     /// <summary>
     /// Уточняет частоту кадров видеодорожек MKV данными ffprobe (avg/r/nb).
     /// Фолбэк из default_duration сохраняется, если ffprobe данных не дал.
+    /// При отмене до запуска возвращается сразу, новых процессов нет (ишью #122).
     /// </summary>
-    private async Task EnrichFrameRateFromFfprobeAsync(MediaStructure structure)
+    private async Task EnrichFrameRateFromFfprobeAsync(MediaStructure structure, CancellationToken cancellationToken = default)
     {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
         try
         {
             var videoTracks = structure.Tracks.Where(t => t.TrackType.Equals("video", StringComparison.OrdinalIgnoreCase)).ToList();
@@ -978,7 +1140,7 @@ public sealed class MediaProbeService : IMediaProbeService
                 return;
             }
 
-            using var probeDoc = await _ffmpegRunner.GetVideoInfoAsync(structure.FilePath);
+            using var probeDoc = await _ffmpegRunner.GetVideoInfoAsync(structure.FilePath, cancellationToken: cancellationToken);
             if (probeDoc == null)
             {
                 return;

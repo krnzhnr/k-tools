@@ -1,18 +1,26 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 
 using KTools_App.Core;
 
 namespace KTools_App.Services.Contracts;
 
 /// <summary>
-/// Интерфейс менеджера настроек приложения K-Tools.
+/// Интерфейс менеджера настроек приложения KTools.
 /// Все операции записи возвращают типизированный <see cref="PersistenceResult"/>,
 /// поэтому вызывающий код может отличить «изменено в памяти» от «записано на диск».
 /// </summary>
 public interface ISettingsManager : IDisposable
 {
+    /// <summary>
+    /// Явная инициализация после миграции данных (ишью 142): читает settings.json
+    /// из актуального каталога, настраивает каталог журнала и сообщает итоги загрузки.
+    /// Конструктор побочек не имеет; вызывается один раз после EnsureMigrated.
+    /// </summary>
+    Task InitializeAsync();
+
     /// <summary>
     /// Перезаписывать ли существующие выходные файлы.
     /// </summary>
@@ -49,9 +57,27 @@ public interface ISettingsManager : IDisposable
     bool EnableParallel { get; set; }
 
     /// <summary>
+    /// Максимальное количество одновременных потоков разборки контейнера.
+    /// </summary>
+    int MaxParallelDemuxTasks { get; set; }
+
+    /// <summary>
+    /// Разрешить ли параллельную разборку контейнеров очереди.
+    /// По умолчанию выключена: параллельный demux — опция для быстрых дисков.
+    /// </summary>
+    bool EnableParallelDemux { get; set; }
+
+    /// <summary>
     /// Очищать ли очередь перед добавлением новых файлов.
     /// </summary>
     bool ClearListOnAdd { get; set; }
+
+    /// <summary>
+    /// Запоминать ли выходной путь между перезапусками приложения.
+    /// По умолчанию включено: путь пишется в настройки и восстанавливается при активации скрипта.
+    /// При выключенном значении путь не сохраняется и не восстанавливается из настроек.
+    /// </summary>
+    bool RememberOutputPaths { get; set; }
 
     /// <summary>
     /// Показывать ли в очереди пилюлю частоты кадров.
@@ -62,6 +88,12 @@ public interface ISettingsManager : IDisposable
     /// Показывать ли в очереди пилюлю типа развёртки (CFR/VFR).
     /// </summary>
     bool ShowFrameModeBadge { get; set; }
+
+    /// <summary>
+    /// Режим отображения FPS и CFR/VFR в строке очереди:
+    /// 0 — скрыто, 1 — пилюли, 2 — текстовой строкой.
+    /// </summary>
+    int QueueBadgeMode { get; set; }
 
     /// <summary>
     /// Отображать ли монитор логов (вкладку).
@@ -178,26 +210,30 @@ public interface ISettingsManager : IDisposable
 
     /// <summary>
     /// Инициализировать настройки по умолчанию на основе схемы скриптов.
-    /// Успех возвращается только после подтверждённой записи на диск.
+    /// Схемы поступают через поставщика поверх реестра скриптов, поэтому уровень
+    /// настроек не зависит от конкретных скриптов. Успех возвращается только после
+    /// подтверждённой записи на диск.
     /// Если предыдущая загрузка была деградированной (повреждённый settings.json),
     /// значения по умолчанию применяются только в памяти и не записываются поверх
     /// повреждённого файла: для этого существует <see cref="ResetToDefaults"/>.
+    /// Секции, не связанные с зарегистрированными скриптами, не удаляются,
+    /// а фиксируются в журнале событием mismatch.
     /// </summary>
-    /// <param name="scripts">Скрипты, для которых создаются значения по умолчанию.</param>
+    /// <param name="defaultsProvider">Поставщик значений по умолчанию зарегистрированных скриптов.</param>
     /// <returns>Результат операции сохранения.</returns>
-    PersistenceResult InitializeDefaults(List<AbstractScript> scripts);
+    PersistenceResult InitializeDefaults(ISettingsDefaultsProvider defaultsProvider);
 
     /// <summary>
     /// Явный сброс настроек к значениям по умолчанию, инициированный пользователем.
     /// Единственный сценарий, который разрешает запись поверх деградированной загрузки.
     /// </summary>
-    /// <param name="scripts">Скрипты, для которых восстанавливаются значения по умолчанию.</param>
+    /// <param name="defaultsProvider">Поставщик значений по умолчанию зарегистрированных скриптов.</param>
     /// <param name="applicationDefaults">
     /// Явные значения в формате «группа/ключ» — «значение». Записи без разделителя игнорируются.
     /// </param>
     /// <returns>Результат операции сохранения.</returns>
     PersistenceResult ResetToDefaults(
-        List<AbstractScript> scripts,
+        ISettingsDefaultsProvider defaultsProvider,
         IReadOnlyList<KeyValuePair<string, object?>>? applicationDefaults);
 
     /// <summary>

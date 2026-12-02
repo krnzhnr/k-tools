@@ -29,5 +29,8 @@ public interface IMkvmergeRunner
     /// <summary>
     /// Получить техническую информацию о MKV-файле в формате JSON через mkvmerge --identify.
     /// </summary>
-    Task<JsonDocument?> IdentifyAsync(string filePath, ProcessExecutionContext? context = null);
+    /// <param name="filePath">Абсолютный путь к исследуемому медиафайлу.</param>
+    /// <param name="context">Контекст выполнения для сквозного логирования процессов.</param>
+    /// <param name="cancellationToken">Токен отмены зонда (ишью #122): прерванный зонд не ждёт процесс.</param>
+    Task<JsonDocument?> IdentifyAsync(string filePath, ProcessExecutionContext? context = null, CancellationToken cancellationToken = default);
 }

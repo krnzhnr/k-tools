@@ -9,7 +9,6 @@ using System.Runtime.CompilerServices;
 using KTools_App.Models;
 using KTools_App.Services.Contracts;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -58,8 +57,9 @@ public sealed class FileQueueItem : INotifyPropertyChanged
     private string? _cropBadgeText;
     private string? _executionItemId;
     private ExecutionResult? _executionResult;
+    private readonly ISettingsManager? _settingsManager;
 
-    public FileQueueItem(string filePath)
+    public FileQueueItem(string filePath, ISettingsManager? settingsManager = null)
     {
         try
         {
@@ -72,6 +72,7 @@ public sealed class FileQueueItem : INotifyPropertyChanged
         }
         FilePath = filePath;
         FileName = Diagnostics.LogProps.FileName(filePath);
+        _settingsManager = settingsManager;
 
         bool isUrl = !string.IsNullOrEmpty(filePath) && (
             filePath.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
@@ -117,6 +118,7 @@ public sealed class FileQueueItem : INotifyPropertyChanged
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(FrameRateBadgeText));
                 OnPropertyChanged(nameof(FrameModeBadgeText));
+                OnPropertyChanged(nameof(FileSizeDetailsText));
                 OnPropertyChanged(nameof(HasFrameRateBadge));
                 OnPropertyChanged(nameof(HasFrameModeBadge));
                 OnPropertyChanged(nameof(IsVariableFrameRate));
@@ -154,10 +156,12 @@ public sealed class FileQueueItem : INotifyPropertyChanged
 
     /// <summary>
     /// Текст бейджика частоты кадров (например, "23,976 FPS", для VFR — "~23,976 FPS").
-    /// Формат ru-RU с запятой, до трёх знаков. Null — данных нет или пилюля отключена
-    /// в персонализации, бейдж скрыт.
+    /// Формат ru-RU с запятой, до трёх знаков. Null — данных нет, пилюли выключены
+    /// тумблером или режим отображения очереди не «Пилюли», бейдж скрыт.
     /// </summary>
-    public string? FrameRateBadgeText => ShowFrameRateBadge ? FormatFrameRateBadge(FirstVideoTrack) : null;
+    public string? FrameRateBadgeText => QueueBadgeMode == (int)QueueBadgeDisplayMode.Badges && ShowFrameRateBadge
+        ? FormatFrameRateBadge(FirstVideoTrack)
+        : null;
 
     /// <summary>
     /// Чистое форматирование бейджика частоты кадров по дорожке, без чтения настроек.
@@ -177,10 +181,13 @@ public sealed class FileQueueItem : INotifyPropertyChanged
 
     /// <summary>
     /// Текст бейджика режима частоты кадров ("CFR" или "VFR").
-    /// Null — режим неизвестен или пилюля отключена в персонализации, бейдж скрыт.
+    /// Null — режим неизвестен, пилюля выключена тумблером или режим отображения
+    /// очереди не «Пилюли», бейдж скрыт.
     /// VFR визуально отличим текстом и префиксом ~ у FPS.
     /// </summary>
-    public string? FrameModeBadgeText => ShowFrameModeBadge ? FormatFrameModeBadge(FirstVideoTrack) : null;
+    public string? FrameModeBadgeText => QueueBadgeMode == (int)QueueBadgeDisplayMode.Badges && ShowFrameModeBadge
+        ? FormatFrameModeBadge(FirstVideoTrack)
+        : null;
 
     /// <summary>
     /// Чистое форматирование бейджика режима частоты кадров по дорожке, без чтения настроек.
@@ -202,6 +209,63 @@ public sealed class FileQueueItem : INotifyPropertyChanged
     }
 
     /// <summary>
+    /// Режим отображения FPS и CFR/VFR в строке очереди
+    /// (0 — скрыто, 1 — пилюли, 2 — текстовой строкой).
+    /// По умолчанию скрыто; без сервисов тоже скрыто.
+    /// </summary>
+    public int QueueBadgeMode
+    {
+        get
+        {
+            // Настройки приходят только через конструктор (ишью 139).
+            // Без внедрённого менеджера — скрыто, как в юнит-тестах без приложения.
+            if (_settingsManager != null)
+            {
+                return _settingsManager.QueueBadgeMode;
+            }
+            return (int)QueueBadgeDisplayMode.Hidden;
+        }
+    }
+
+    /// <summary>
+    /// Строка размера файла с деталями видео в одну строку
+    /// (например, "12,4 МБ • 23,976 FPS • CFR").
+    /// В режиме «Текстовой строкой» дописывает FPS и режим через « • »,
+    /// неизвестные значения пропускаются; в остальных режимах — чистый размер.
+    /// </summary>
+    public string FileSizeDetailsText => QueueBadgeMode == (int)QueueBadgeDisplayMode.Text
+        ? FormatFileSizeDetails(FileSizeStr, FirstVideoTrack, ShowFrameRateBadge, ShowFrameModeBadge)
+        : FileSizeStr;
+
+    /// <summary>
+    /// Чистое форматирование строки «размер • FPS • режим» по размеру и дорожке.
+    /// Сегменты объединяются разделителем « • », неизвестные пропускаются.
+    /// Всегда возвращает хотя бы размер файла.
+    /// </summary>
+    public static string FormatFileSizeDetails(string fileSizeStr, MediaTrack? track, bool showFps, bool showMode)
+    {
+        string? fpsText = showFps ? FormatFrameRateBadge(track) : null;
+        string? modeText = showMode ? FormatFrameModeBadge(track) : null;
+
+        if (fpsText != null && modeText != null)
+        {
+            return fileSizeStr + " • " + fpsText + " • " + modeText;
+        }
+
+        if (fpsText != null)
+        {
+            return fileSizeStr + " • " + fpsText;
+        }
+
+        if (modeText != null)
+        {
+            return fileSizeStr + " • " + modeText;
+        }
+
+        return fileSizeStr;
+    }
+
+    /// <summary>
     /// Разрешён ли показ пилюли частоты кадров в настройках отображения очереди.
     /// По умолчанию false (пилюли выкл); без сервисов тоже false.
     /// </summary>
@@ -209,15 +273,10 @@ public sealed class FileQueueItem : INotifyPropertyChanged
     {
         get
         {
-            // Провайдер пуст в юнит-тестах без инициализации приложения.
-            IServiceProvider? provider = App.Services;
-            if (provider != null)
+            // Настройки приходят только через конструктор (ишью 139).
+            if (_settingsManager != null)
             {
-                var settingsManager = provider.GetService<ISettingsManager>();
-                if (settingsManager != null)
-                {
-                    return settingsManager.ShowFrameRateBadge;
-                }
+                return _settingsManager.ShowFrameRateBadge;
             }
             return false;
         }
@@ -231,15 +290,10 @@ public sealed class FileQueueItem : INotifyPropertyChanged
     {
         get
         {
-            // Провайдер пуст в юнит-тестах без инициализации приложения.
-            IServiceProvider? provider = App.Services;
-            if (provider != null)
+            // Настройки приходят только через конструктор (ишью 139).
+            if (_settingsManager != null)
             {
-                var settingsManager = provider.GetService<ISettingsManager>();
-                if (settingsManager != null)
-                {
-                    return settingsManager.ShowFrameModeBadge;
-                }
+                return _settingsManager.ShowFrameModeBadge;
             }
             return false;
         }
@@ -588,10 +642,10 @@ public sealed class FileQueueItem : INotifyPropertyChanged
     {
         get
         {
-            var settingsManager = App.Services.GetService<ISettingsManager>();
-            if (settingsManager != null)
+            // Настройки приходят только через конструктор (ишью 139).
+            if (_settingsManager != null)
             {
-                return settingsManager.GetSetting<bool>("Script_Загрузка_медиа", "DownloadSubtitles", false);
+                return _settingsManager.GetSetting<bool>("Script_Загрузка_медиа", "DownloadSubtitles", false);
             }
             return false;
         }
@@ -606,16 +660,19 @@ public sealed class FileQueueItem : INotifyPropertyChanged
     }
 
     /// <summary>
-    /// Оповещает UI о возможном изменении настроек отображения пилюль FPS и CFR/VFR.
-    /// Тексты пилюль тоже оповещаются: именно к ним привязан XAML, а AccentBadge
-    /// автоматически скрывается при пустом тексте.
+    /// Оповещает UI о возможном изменении настроек отображения очереди:
+    /// режима (скрыто/пилюли/текст) и тумблеров FPS и CFR/VFR.
+    /// Тексты пилюль и строка размера тоже оповещаются: именно к ним привязан XAML,
+    /// а AccentBadge автоматически скрывается при пустом тексте.
     /// </summary>
     public void NotifyBadgeSettingsChanged()
     {
+        OnPropertyChanged(nameof(QueueBadgeMode));
         OnPropertyChanged(nameof(ShowFrameRateBadge));
         OnPropertyChanged(nameof(ShowFrameModeBadge));
         OnPropertyChanged(nameof(FrameRateBadgeText));
         OnPropertyChanged(nameof(FrameModeBadgeText));
+        OnPropertyChanged(nameof(FileSizeDetailsText));
         OnPropertyChanged(nameof(HasFrameRateBadge));
         OnPropertyChanged(nameof(HasFrameModeBadge));
     }

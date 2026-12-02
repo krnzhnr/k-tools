@@ -7,11 +7,13 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Moq;
 using KTools_App.Core;
+using KTools_App.Diagnostics;
 using KTools_App.Infrastructure;
 using KTools_App.Models;
 using KTools_App.Services.Contracts;
@@ -68,7 +70,8 @@ public class PerformanceGuardTests
             settingsMock.Object,
             logMock.Object,
             MockBuilders.CreateDependencyManagerMock().Object,
-            MockBuilders.CreateMediaProbeMock().Object);
+            MockBuilders.CreateMediaProbeMock().Object,
+            MockBuilders.CreateQueueExecutionService());
 
         var files = new ObservableCollection<FileQueueItem>
         {
@@ -108,7 +111,8 @@ public class PerformanceGuardTests
             MockBuilders.CreateSettingsManagerMock().Object,
             MockBuilders.CreateLogServiceMock().Object,
             MockBuilders.CreateDependencyManagerMock().Object,
-            MockBuilders.CreateMediaProbeMock().Object);
+            MockBuilders.CreateMediaProbeMock().Object,
+            MockBuilders.CreateQueueExecutionService());
 
         vm.Initialize(script, new ObservableCollection<FileQueueItem>
         {
@@ -121,15 +125,26 @@ public class PerformanceGuardTests
             BindingFlags.NonPublic | BindingFlags.Instance);
         method.Should().NotBeNull();
 
+        var prepare = typeof(WorkPanelViewModel).GetMethod(
+            "PrepareExecutionState",
+            BindingFlags.NonPublic | BindingFlags.Instance);
+        prepare.Should().NotBeNull();
+        var filesList = new List<FileQueueItem>
+        {
+            new FileQueueItem(@"C:\media\a.mkv"),
+            new FileQueueItem(@"C:\media\b.mkv")
+        };
+        object session = prepare!.Invoke(vm, new object[] { script, filesList })!;
+
         // Act: два файла по 25% и 75% => средний прогресс очереди 50%
-        method!.Invoke(vm, new object[] { 0, 2, "тест", 25.0, 0.0, "", false });
-        method.Invoke(vm, new object[] { 1, 2, "тест", 75.0, 0.0, "", false });
+        method!.Invoke(vm, new object[] { session, 0, 2, "тест", 25.0, 0.0, "" });
+        method.Invoke(vm, new object[] { session, 1, 2, "тест", 75.0, 0.0, "" });
 
         // Assert
         script.SavedGlobalProgress.Should().BeApproximately(50.0, 0.001);
 
         // Act: обновление значения одного файла не должно «размножать» сумму
-        method.Invoke(vm, new object[] { 0, 2, "тест", 40.0, 0.0, "", false });
+        method.Invoke(vm, new object[] { session, 0, 2, "тест", 40.0, 0.0, "" });
 
         // Assert: (40 + 75) / 2 = 57.5
         script.SavedGlobalProgress.Should().BeApproximately(57.5, 0.001);
@@ -260,7 +275,7 @@ public class PerformanceGuardTests
         const int lines = 500;
         for (int i = 0; i < lines; i++)
         {
-            service.Info($"Запись номер {i}", "GuardTest");
+            service.Write("test.event.recorded", LogLevel.Info, LogStatus.None, $"Запись номер {i}", source: "GuardTest");
         }
 
         // До Flush часть данных может быть в буфере — после Flush обязана быть в файле
@@ -292,7 +307,7 @@ public class PerformanceGuardTests
 
         var ffmpegMock = new Mock<IFFmpegRunner>();
         var calls = 0;
-        ffmpegMock.Setup(f => f.GetVideoInfoAsync(filePath))
+        ffmpegMock.Setup(f => f.GetVideoInfoAsync(filePath, It.IsAny<ProcessExecutionContext>(), It.IsAny<CancellationToken>()))
             .Returns(() =>
             {
                 calls++;
@@ -511,6 +526,37 @@ public class PerformanceGuardTests
     }
 
     /// <summary>
+    /// Синхронные обёртки GetInstalledVersion()/RemoveDependency() блокировали
+    /// вызывающий поток через GetAwaiter().GetResult() поверх async-кода с запуском
+    /// внешних процессов (ишью 97, нарушение RULES п.5): с UI-потока это deadlock.
+    /// Остаются только Async-версии.
+    /// </summary>
+    [TestMethod]
+    public void SourceGuard_DependencyManager_ContainsNoSyncWrappers()
+    {
+        // Синхронных методов не должно быть ни в контракте, ни в реализации.
+        typeof(IDependencyManager).GetMethod("GetInstalledVersion").Should().BeNull(
+            "синхронная обёртка GetInstalledVersion блокирует вызывающий поток, используйте GetInstalledVersionAsync");
+        typeof(IDependencyManager).GetMethod("RemoveDependency").Should().BeNull(
+            "синхронная обёртка RemoveDependency блокирует вызывающий поток, используйте RemoveDependencyAsync");
+        typeof(DependencyManager).GetMethod("GetInstalledVersion").Should().BeNull(
+            "синхронная обёртка GetInstalledVersion блокирует вызывающий поток, используйте GetInstalledVersionAsync");
+        typeof(DependencyManager).GetMethod("RemoveDependency").Should().BeNull(
+            "синхронная обёртка RemoveDependency блокирует вызывающий поток, используйте RemoveDependencyAsync");
+
+        // Асинхронные версии обязаны остаться на месте.
+        typeof(IDependencyManager).GetMethod("GetInstalledVersionAsync").Should().NotBeNull();
+        typeof(IDependencyManager).GetMethod("RemoveDependencyAsync").Should().NotBeNull();
+
+        // В исходнике реализации не должно быть блокирующих ожиданий.
+        string source = File.ReadAllText(GetRepositoryFile("KTools.App", "Core", "DependencyManager.cs"));
+        source.Should().NotContain("GetAwaiter().GetResult",
+            "в DependencyManager нельзя синхронно ждать async-код: это вешает UI-поток");
+        source.Should().NotContain("Thread.Sleep",
+            "в DependencyManager нельзя блокировать поток сном");
+    }
+
+    /// <summary>
     /// Запрещает возврат посимвольной синхронной записи в сервис логирования:
     /// это главный источник тормозов интерфейса при потоковом логировании.
     /// </summary>
@@ -533,7 +579,7 @@ public class PerformanceGuardTests
         string source = File.ReadAllText(GetRepositoryFile("KTools.App", "ViewModels", "WorkPanelViewModel.cs"));
 
         source.Should().Contain("ShouldEmitProgress");
-        source.Should().Contain("_lastProgressEmit");
+        source.Should().Contain("LastProgressEmit");
     }
 
     /// <summary>
@@ -562,7 +608,7 @@ public class PerformanceGuardTests
             var dir = new DirectoryInfo(start);
             while (dir != null)
             {
-                if (File.Exists(Path.Combine(dir.FullName, "KTools.sln")))
+                if (File.Exists(Path.Combine(dir.FullName, "KTools.slnx")) || File.Exists(Path.Combine(dir.FullName, "KTools.sln")))
                 {
                     return dir.FullName;
                 }
@@ -577,7 +623,7 @@ public class PerformanceGuardTests
     private static string GetRepositoryRoot()
     {
         return TryGetRepositoryRoot()
-            ?? throw new DirectoryNotFoundException("Не удалось найти корень репозитория с файлом KTools.sln.");
+            ?? throw new DirectoryNotFoundException("Не удалось найти корень репозитория с файлом KTools.slnx.");
     }
 
     private static string GetRepositoryFile(params string[] relativeParts)

@@ -28,7 +28,7 @@ def event_data(event):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Сводка ETW-трейса старта K-Tools.")
+    parser = argparse.ArgumentParser(description="Сводка ETW-трейса старта KTools.")
     parser.add_argument("xml", help="XML от tracerpt.exe")
     parser.add_argument("--root-pid", type=int, default=0,
                         help="PID корневого KTools.App.exe (подсветить его дерево)")

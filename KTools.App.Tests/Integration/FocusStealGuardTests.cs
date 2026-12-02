@@ -22,7 +22,7 @@ public class FocusStealGuardTests
         string? dir = AppContext.BaseDirectory;
         for (int i = 0; i < 10 && dir != null; i++)
         {
-            if (File.Exists(Path.Combine(dir, "KTools.sln")))
+            if (File.Exists(Path.Combine(dir, "KTools.slnx")) || File.Exists(Path.Combine(dir, "KTools.sln")))
             {
                 return dir;
             }
@@ -30,7 +30,7 @@ public class FocusStealGuardTests
             dir = Path.GetDirectoryName(dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         }
 
-        Assert.Fail("Корень репозитория с KTools.sln не найден от каталога запуска тестов");
+        Assert.Fail("Корень репозитория с KTools.slnx не найден от каталога запуска тестов");
         throw new InvalidOperationException("Unreachable");
     }
 

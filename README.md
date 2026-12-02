@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="assets-icon.png" width="128" height="128" alt="K-Tools icon" />
+  <img src="assets-icon.png" width="128" height="128" alt="KTools icon" />
 </p>
 
-# K-Tools
+# KTools
 
-**K-Tools (v2.0.0)** — настольное Windows-приложение для пакетной обработки, транскодирования, ремуксинга медиафайлов и работы с метаданными. Построено на C#, .NET 10 и WinUI 3.
+**KTools (v2.3.1)** — настольное Windows-приложение для пакетной обработки, транскодирования, ремуксинга медиафайлов и работы с метаданными. Построено на C#, .NET 10 и WinUI 3.
 
 Приложение предоставляет графический интерфейс над консольными утилитными бинарниками (FFmpeg, mkvmerge, eac3to, QAAC, DEE, yt-dlp), изолированными от системного `PATH`.
 
@@ -77,7 +77,7 @@
 
 2. Скомпилировать решение в Debug:
    ```bash
-   dotnet build KTools.sln -c Debug -p:Platform=x64
+   dotnet build KTools.slnx -c Debug -p:Platform=x64
    ```
 
 3. Запустить юнит-тесты:

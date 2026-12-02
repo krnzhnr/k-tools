@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Разбор сессионного лога K-Tools: фазы старта и шторм дочерних процессов.
+"""Разбор сессионного лога KTools: фазы старта и шторм дочерних процессов.
 
 Читает как JSON Lines, так и текстовый формат (LogFileFormat.Text).
 Печатает таблицу фаз (время от первого события) и сводку process.started
@@ -105,7 +105,7 @@ def iter_events(path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Фазы старта и процессы из лога K-Tools.")
+    parser = argparse.ArgumentParser(description="Фазы старта и процессы из лога KTools.")
     parser.add_argument("log", help="Путь к сессионному ktools_*.log")
     parser.add_argument("--markers", nargs="*", default=DEFAULT_MARKERS,
                         help="Маркеры фаз (eventId или подстроки).")
