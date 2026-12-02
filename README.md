@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets-icon.png" width="128" height="128" alt="KTools icon" />
+</p>
+
 # KTools
 
 **KTools (v2.3.1)** — настольное Windows-приложение для пакетной обработки, транскодирования, ремуксинга медиафайлов и работы с метаданными. Построено на C#, .NET 10 и WinUI 3.
