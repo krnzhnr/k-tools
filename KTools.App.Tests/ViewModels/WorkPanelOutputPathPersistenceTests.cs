@@ -81,7 +81,8 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
             settings,
             log,
             MockBuilders.CreateDependencyManagerMock(allInstalled: true).Object,
-            MockBuilders.CreateMediaProbeMock().Object);
+            MockBuilders.CreateMediaProbeMock().Object,
+            MockBuilders.CreateQueueExecutionService());
         MessengerIsolation.Track(vm);
         return vm;
     }

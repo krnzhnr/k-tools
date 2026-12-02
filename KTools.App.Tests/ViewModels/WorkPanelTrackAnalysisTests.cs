@@ -53,7 +53,8 @@ public sealed class WorkPanelTrackAnalysisTests : IsolatedMessengerTestBase
             _settingsMock.Object,
             _logMock.Object,
             _dependencyMock.Object,
-            _probeMock.Object);
+            _probeMock.Object,
+            MockBuilders.CreateQueueExecutionService());
         MessengerIsolation.Track(viewModel);
         return viewModel;
     }

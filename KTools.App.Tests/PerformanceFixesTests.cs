@@ -123,14 +123,14 @@ public class PerformanceFixesTests
             MockBuilders.CreateSettingsManagerMock().Object,
             MockBuilders.CreateLogServiceMock().Object,
             new Mock<IDependencyManager>().Object,
-            new Mock<IMediaProbeService>().Object);
+            new Mock<IMediaProbeService>().Object,
+            MockBuilders.CreateQueueExecutionService());
 
         var method = typeof(WorkPanelViewModel)
             .GetMethod("ShouldEmitProgress", BindingFlags.NonPublic | BindingFlags.Instance);
         method.Should().NotBeNull("метод троттлинга прогресса должен существовать");
 
-        var sessionType = typeof(WorkPanelViewModel)
-            .GetNestedType("QueueExecutionSession", BindingFlags.NonPublic);
+        var sessionType = typeof(QueueExecutionSession);
         sessionType.Should().NotBeNull("изолированная сессия очереди должна существовать для параллельных запусков");
 
         var script = new StubScript(

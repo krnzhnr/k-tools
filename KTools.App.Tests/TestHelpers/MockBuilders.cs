@@ -8,6 +8,7 @@ using Moq;
 using KTools_App.Core;
 using KTools_App.Infrastructure;
 using KTools_App.Services.Contracts;
+using KTools_App.Services.Implementations;
 
 namespace KTools_App.Tests.TestHelpers;
 
@@ -220,6 +221,17 @@ public static class MockBuilders
         mock.Setup(p => p.EnrichTrackNamesAsync(It.IsAny<MediaStructure>()))
             .Returns(Task.CompletedTask);
         return mock;
+    }
+
+    /// <summary>
+    /// Создает сервис очереди с моком проб (ишью #121).
+    /// Для конструктора WorkPanelViewModel в тестах: состояние сессий
+    /// изолировано на экземпляр, зонд дергается на отдельном моке.
+    /// </summary>
+    /// <returns>Готовый IQueueExecutionService для тестов.</returns>
+    public static IQueueExecutionService CreateQueueExecutionService()
+    {
+        return new QueueExecutionService(CreateMediaProbeMock().Object);
     }
 
     /// <summary>

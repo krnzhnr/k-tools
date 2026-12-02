@@ -9,6 +9,7 @@ using Moq;
 using KTools_App.ViewModels;
 using KTools_App.Core;
 using KTools_App.Services.Contracts;
+using KTools_App.Tests.TestHelpers;
 
 namespace KTools_App.Tests;
 
@@ -53,7 +54,8 @@ public class WorkPanelViewModelTests
             _settingsManagerMock.Object,
             _logServiceMock.Object,
             _dependencyManagerMock.Object,
-            _mediaProbeServiceMock.Object
+            _mediaProbeServiceMock.Object,
+            MockBuilders.CreateQueueExecutionService()
         );
 
         // Assert

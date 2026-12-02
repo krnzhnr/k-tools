@@ -835,6 +835,8 @@ public partial class App : Application
         services.AddSingleton<QaacRunner>();
         services.AddSingleton<DeeRunner>();
         services.AddSingleton<IMediaProbeService, MediaProbeService>();
+        // Единственный источник правды о сессиях очередей (ишью #121).
+        services.AddSingleton<IQueueExecutionService, QueueExecutionService>();
         services.AddSingleton<IBitrateAnalyzerService, BitrateAnalyzerService>();
         services.AddSingleton<IDiskTypeDetectorService, DiskTypeDetectorService>();
         services.AddSingleton<IAudioWaveformService, AudioWaveformService>();

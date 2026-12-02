@@ -51,7 +51,8 @@ public class WorkPanelQueueProjectionTests : IsolatedMessengerTestBase
             _settingsMock.Object,
             _logMock.Object,
             _dependencyMock.Object,
-            _probeMock.Object);
+            _probeMock.Object,
+            MockBuilders.CreateQueueExecutionService());
         MessengerIsolation.Track(vm);
         return vm;
     }

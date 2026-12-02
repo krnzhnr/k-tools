@@ -152,7 +152,8 @@ public sealed class LocalizationTests
             settingsMock.Object,
             MockBuilders.CreateLogServiceMock().Object,
             MockBuilders.CreateDependencyManagerMock().Object,
-            MockBuilders.CreateMediaProbeMock().Object);
+            MockBuilders.CreateMediaProbeMock().Object,
+            MockBuilders.CreateQueueExecutionService());
         var script = new StubScript(
             MockBuilders.CreateLogServiceMock().Object,
             settingsMock.Object,
@@ -184,7 +185,8 @@ public sealed class LocalizationTests
             settingsMock.Object,
             MockBuilders.CreateLogServiceMock().Object,
             MockBuilders.CreateDependencyManagerMock().Object,
-            MockBuilders.CreateMediaProbeMock().Object);
+            MockBuilders.CreateMediaProbeMock().Object,
+            MockBuilders.CreateQueueExecutionService());
         var script = new StubScript(
             MockBuilders.CreateLogServiceMock().Object,
             settingsMock.Object,
@@ -224,7 +226,8 @@ public sealed class LocalizationTests
             settingsMock.Object,
             MockBuilders.CreateLogServiceMock().Object,
             MockBuilders.CreateDependencyManagerMock().Object,
-            MockBuilders.CreateMediaProbeMock().Object);
+            MockBuilders.CreateMediaProbeMock().Object,
+            MockBuilders.CreateQueueExecutionService());
         var script = new StubScript(
             MockBuilders.CreateLogServiceMock().Object,
             settingsMock.Object,

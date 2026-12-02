@@ -1,6 +1,5 @@
 // -*- coding: utf-8 -*-
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
@@ -82,114 +81,9 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
     private readonly ILogService _logService;
     private readonly IDependencyManager _dependencyManager;
     private readonly IMediaProbeService _mediaProbeService;
+    private readonly IQueueExecutionService _queueExecution;
 
     private ObservableCollection<FileQueueItem> _files = new();
-    /// <summary>
-    /// Изолированное состояние одной запущенной очереди.
-    /// Позволяет выполнять несколько скриптов параллельно: каждый запуск
-    /// держит собственные прогресс, счётчики и контексты, а не общие поля модели.
-    /// </summary>
-    private sealed class QueueExecutionSession
-    {
-        public QueueExecutionSession(AbstractScript script, List<FileQueueItem> files)
-        {
-            Script = script;
-            Files = files;
-            BatchContext = ExecutionContext.CreateBatch(script.GetType().Name, files.Count);
-            ItemContexts = files
-                .Select((_, index) => BatchContext.ForItem(index))
-                .ToList();
-            BatchCts = new CancellationTokenSource();
-        }
-
-        /// <summary>
-        /// Источник отмены всего батча очереди (ишью #122).
-        /// Отменяется командой отмены; per-item токены связаны с ним.
-        /// </summary>
-        public CancellationTokenSource BatchCts { get; }
-
-        /// <summary>
-        /// Источники отмены отдельных элементов очереди по индексу (ишью #122).
-        /// Создаются при старте элемента и связаны с <see cref="BatchCts"/>.
-        /// </summary>
-        public Dictionary<int, CancellationTokenSource> ItemSources { get; } = new();
-
-        /// <summary>
-        /// Отменяет выполнение отдельного элемента очереди, если он ещё работает.
-        /// </summary>
-        public void TryCancelItem(int index)
-        {
-            CancellationTokenSource? source;
-            lock (ItemSources)
-            {
-                ItemSources.TryGetValue(index, out source);
-            }
-
-            if (source is not null)
-            {
-                try
-                {
-                    source.Cancel();
-                }
-                catch (ObjectDisposedException)
-                {
-                }
-            }
-        }
-
-        public AbstractScript Script { get; }
-
-        public List<FileQueueItem> Files { get; }
-
-        public DateTime StartTime { get; set; } = DateTime.UtcNow;
-
-        public Dictionary<int, double> FilesProgress { get; } = new();
-
-        public double ProgressSumTotal { get; set; }
-
-        public int FinishedCountIndex { get; set; }
-
-        public Dictionary<int, (int Tick, double Percent, string Msg, double Fps, string Bitrate)> LastProgressEmit { get; } = new();
-
-        public HashSet<int> FinishedIndices { get; } = new();
-
-        public Dictionary<int, double> ActiveFps { get; } = new();
-
-        public Dictionary<int, string> ActiveBitrates { get; } = new();
-
-        public object ResultLock { get; } = new();
-
-        public Dictionary<string, ExecutionResult> ItemResults { get; } = new(StringComparer.Ordinal);
-
-        public List<ExecutionContext> ItemContexts { get; }
-
-        public ExecutionContext BatchContext { get; }
-
-        public int SucceededCount { get; set; }
-
-        public int FailedCount { get; set; }
-
-        public int CancelledCount { get; set; }
-
-        public int SkippedCount { get; set; }
-
-        public int PartiallySucceededCount { get; set; }
-
-        public ExecutionResult? LastQueueResult { get; set; }
-
-        public object ProgressLock { get; } = new();
-    }
-
-    private readonly ConcurrentDictionary<AbstractScript, QueueExecutionSession> _sessions = new();
-
-    /// <summary>
-    /// Элементы, удалённые из очереди во время обработки (ишью #122).
-    /// Завершающиеся задачи не дописывают состояние в отсоединённые элементы.
-    /// Доступ синхронизирован: пополняется в UI-потоке, читается из фоновых задач.
-    /// </summary>
-    private readonly HashSet<FileQueueItem> _detachedItems = new();
-
-    private readonly object _detachedLock = new();
 
     /// <summary>
     /// Источник отмены фоновых зондов очереди (ишью #122).
@@ -228,7 +122,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
                 return null;
             }
 
-            return _sessions.TryGetValue(active, out QueueExecutionSession? session) ? session : null;
+            return _queueExecution.TryGetSession(active, out QueueExecutionSession? session) ? session : null;
         }
     }
 
@@ -526,6 +420,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         ILogService logService,
         IDependencyManager dependencyManager,
         IMediaProbeService mediaProbeService,
+        IQueueExecutionService queueExecutionService,
         ITaskbarProgressService? taskbarProgressService = null)
     {
         _navigationService = navigationService ?? throw new ArgumentNullException(nameof(navigationService));
@@ -534,6 +429,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         _logService = logService ?? throw new ArgumentNullException(nameof(logService));
         _dependencyManager = dependencyManager ?? throw new ArgumentNullException(nameof(dependencyManager));
         _mediaProbeService = mediaProbeService ?? throw new ArgumentNullException(nameof(mediaProbeService));
+        _queueExecution = queueExecutionService ?? throw new ArgumentNullException(nameof(queueExecutionService));
         _taskbarProgress = taskbarProgressService;
 
         RegisterMessengerSubscriptions();
@@ -599,10 +495,8 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         ActiveScript = script;
         Files = files;
 
-        lock (_detachedLock)
-        {
-            _detachedItems.RemoveWhere(item => files.Contains(item));
-        }
+        // Возврат на экран снимает отметку отсоединения с живых элементов (ишью #121).
+        _queueExecution.PruneDetached(files);
 
         if (!isSameContext)
         {
@@ -851,7 +745,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
     {
         if (ActiveScript != null && IsProcessing)
         {
-            if (_sessions.TryGetValue(ActiveScript, out QueueExecutionSession? session) && session is not null)
+            if (_queueExecution.TryGetSession(ActiveScript, out QueueExecutionSession? session) && session is not null)
             {
                 try
                 {
@@ -938,16 +832,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
     /// </summary>
     private QueueExecutionSession PrepareExecutionState(AbstractScript script, List<FileQueueItem> filesList)
     {
-        var session = new QueueExecutionSession(script, filesList)
-        {
-            StartTime = DateTime.UtcNow
-        };
-        for (int i = 0; i < filesList.Count; i++)
-        {
-            session.FilesProgress[i] = 0.0;
-        }
-
-        _sessions[script] = session;
+        QueueExecutionSession session = _queueExecution.CreateSession(script, filesList);
 
         if (ReferenceEquals(ActiveScript, script))
         {
@@ -1610,13 +1495,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         {
         }
 
-        lock (_detachedLock)
-        {
-            foreach (FileQueueItem item in session.Files)
-            {
-                _detachedItems.Remove(item);
-            }
-        }
+        _queueExecution.ClearSessionDetached(session);
     }
 
     private static LogLevel QueueEventLevel(ExecutionStatus status)
@@ -1632,8 +1511,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
 
     private void HandleEmptyQueue(AbstractScript script)
     {
-        var session = new QueueExecutionSession(script, new List<FileQueueItem>());
-        _sessions[script] = session;
+        QueueExecutionSession session = _queueExecution.CreateSession(script, new List<FileQueueItem>());
 
         ExecutionResult queueResult = ExecutionResult.Create(
             session.BatchContext,
@@ -1773,15 +1651,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
     /// </summary>
     private QueueExecutionSession EnsureQueueSession(AbstractScript script, List<FileQueueItem> items)
     {
-        if (_sessions.TryGetValue(script, out QueueExecutionSession? existing)
-            && existing.Files.Count == items.Count)
-        {
-            return existing;
-        }
-
-        var session = new QueueExecutionSession(script, items);
-        _sessions[script] = session;
-        return session;
+        return _queueExecution.EnsureSession(script, items);
     }
 
     private void AppendJournalText(AbstractScript script, string message, ExecutionContext? context)
@@ -2301,13 +2171,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
     /// <summary>
     /// Проверяет, отсоединён ли элемент от очереди (удалён во время обработки).
     /// </summary>
-    private bool IsItemDetached(FileQueueItem item)
-    {
-        lock (_detachedLock)
-        {
-            return _detachedItems.Contains(item);
-        }
-    }
+    private bool IsItemDetached(FileQueueItem item) => _queueExecution.IsDetached(item);
 
     /// <summary>
     /// Проверяет, завершился ли зонд элемента без структуры (разовый сбой).
@@ -2369,30 +2233,12 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
     }
 
     /// <summary>
-    /// Помечает элемент отсоединённым и гасит его per-item токен (ишью #122),
-    /// а также отменяет его активный зонд, не дожидаясь добегания (ишью #124).
+    /// Помечает элемент отсоединённым через сервис очереди (ишью #121):
+    /// гасится per-item токен (ишью #122), отменяется активный зонд (ишью #124).
     /// </summary>
     private void DetachQueueItem(FileQueueItem item)
     {
-        lock (_detachedLock)
-        {
-            _detachedItems.Add(item);
-        }
-
-        // Отмена зонда конкретного файла: остальные пробы продолжают работу.
-        _mediaProbeService.CancelProbe(item.FilePath);
-
-        foreach (var pair in _sessions)
-        {
-            QueueExecutionSession session = pair.Value;
-            for (int i = 0; i < session.Files.Count; i++)
-            {
-                if (ReferenceEquals(session.Files[i], item))
-                {
-                    session.TryCancelItem(i);
-                }
-            }
-        }
+        _queueExecution.DetachItem(item);
     }
 
     /// <summary>
@@ -2509,12 +2355,9 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
 
             if (e.NewItems != null)
             {
-                lock (_detachedLock)
+                foreach (FileQueueItem item in e.NewItems)
                 {
-                    foreach (FileQueueItem item in e.NewItems)
-                    {
-                        _detachedItems.Remove(item);
-                    }
+                    _queueExecution.Reattach(item);
                 }
             }
         }
@@ -2530,12 +2373,9 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         }
         else if (e.Action == NotifyCollectionChangedAction.Add && e.NewItems != null)
         {
-            lock (_detachedLock)
+            foreach (FileQueueItem item in e.NewItems)
             {
-                foreach (FileQueueItem item in e.NewItems)
-                {
-                    _detachedItems.Remove(item);
-                }
+                _queueExecution.Reattach(item);
             }
 
             // Добавленный файл сразу уходит в анализ: панель «Дорожки» ждёт MediaInfo,
@@ -2564,14 +2404,11 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
             return;
         }
 
-        if (_sessions.TryGetValue(active, out QueueExecutionSession? session) && session is not null)
+        if (_queueExecution.TryGetSession(active, out QueueExecutionSession? session) && session is not null)
         {
-            lock (_detachedLock)
+            foreach (FileQueueItem item in session.Files)
             {
-                foreach (FileQueueItem item in session.Files)
-                {
-                    _detachedItems.Add(item);
-                }
+                _queueExecution.DetachItem(item);
             }
 
             try

@@ -176,7 +176,8 @@ public class CancellationPropagationTests
             settingsManager.Object,
             log.Object,
             MockBuilders.CreateDependencyManagerMock().Object,
-            MockBuilders.CreateMediaProbeMock().Object);
+            MockBuilders.CreateMediaProbeMock().Object,
+            MockBuilders.CreateQueueExecutionService());
         var files = new ObservableCollection<FileQueueItem> { new FileQueueItem("item.mkv") };
         viewModel.Initialize(script, files);
 

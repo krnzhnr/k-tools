@@ -70,7 +70,8 @@ public class PerformanceGuardTests
             settingsMock.Object,
             logMock.Object,
             MockBuilders.CreateDependencyManagerMock().Object,
-            MockBuilders.CreateMediaProbeMock().Object);
+            MockBuilders.CreateMediaProbeMock().Object,
+            MockBuilders.CreateQueueExecutionService());
 
         var files = new ObservableCollection<FileQueueItem>
         {
@@ -110,7 +111,8 @@ public class PerformanceGuardTests
             MockBuilders.CreateSettingsManagerMock().Object,
             MockBuilders.CreateLogServiceMock().Object,
             MockBuilders.CreateDependencyManagerMock().Object,
-            MockBuilders.CreateMediaProbeMock().Object);
+            MockBuilders.CreateMediaProbeMock().Object,
+            MockBuilders.CreateQueueExecutionService());
 
         vm.Initialize(script, new ObservableCollection<FileQueueItem>
         {
