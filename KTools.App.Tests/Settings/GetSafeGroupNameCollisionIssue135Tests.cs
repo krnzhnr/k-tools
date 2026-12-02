@@ -1,6 +1,9 @@
 // -*- coding: utf-8 -*-
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Reflection;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using FluentAssertions;
 using Moq;
@@ -135,6 +138,101 @@ public class GetSafeGroupNameCollisionIssue135Tests
         // Assert
         spaced.Should().Be("Script_Test_Script___Speed");
         russian.Should().Be("Script_Кодирование_аудио");
+    }
+
+    /// <summary>
+    /// Проверяет, что обратный слэш тоже даёт отдельную секцию с суффиксом:
+    /// «A\B» и «A_B» не должны затирать друг друга.
+    /// </summary>
+    [TestMethod]
+    public void GetSafeGroupName_BackslashCollidingScriptNames_ReturnsDistinctGroups()
+    {
+        // Arrange
+        var manager = CreateManager();
+
+        // Act
+        string backslashGroup = manager.GetSafeGroupName("A\\B");
+        string underscoreGroup = manager.GetSafeGroupName("A_B");
+
+        // Assert
+        backslashGroup.Should().NotBe(underscoreGroup, "секции коллидирующих имён не должны совпадать");
+        backslashGroup.Should().StartWith("Script_A_B_");
+        underscoreGroup.Should().Be("Script_A_B", "имя без опасных символов сохраняет прежнюю секцию");
+    }
+
+    /// <summary>
+    /// Проверяет, что неразрывный пробел нормализуется как обычный (ишью 135):
+    /// в ключах JSON не остаётся неразличимых глазом символов.
+    /// </summary>
+    [TestMethod]
+    public void GetSafeGroupName_NonBreakingSpace_NormalizesLikeRegularSpace()
+    {
+        // Arrange
+        var manager = CreateManager();
+
+        // Act
+        string nbspGroup = manager.GetSafeGroupName("A" + (char)0x00A0 + "B");
+        string spaceGroup = manager.GetSafeGroupName("A B");
+
+        // Assert
+        nbspGroup.Should().Be("Script_A_B");
+        nbspGroup.Should().Be(spaceGroup, "неразрывный пробел неотличим от обычного и сводится к нему же");
+    }
+
+    /// <summary>
+    /// Проверяет, что невидимые форматтеры (zero-width, BOM) сводятся
+    /// к подчёркиванию и не остаются в имени секции.
+    /// </summary>
+    [TestMethod]
+    public void GetSafeGroupName_ZeroWidthCharacters_NormalizesToUnderscores()
+    {
+        // Arrange
+        var manager = CreateManager();
+
+        // Act
+        string zwspGroup = manager.GetSafeGroupName("A" + (char)0x200B + "B");
+        string zwjGroup = manager.GetSafeGroupName("A" + (char)0x200D + "B");
+        string bomGroup = manager.GetSafeGroupName((char)0xFEFF + "A_B");
+
+        // Assert
+        zwspGroup.Should().Be("Script_A_B");
+        zwjGroup.Should().Be("Script_A_B");
+        bomGroup.Should().Be("Script__A_B");
+        zwspGroup.Should().NotContainAny(
+            new[]
+            {
+                ((char)0x200B).ToString(),
+                ((char)0x200C).ToString(),
+                ((char)0x200D).ToString(),
+                ((char)0xFEFF).ToString()
+            },
+            "невидимых символов не остаётся в имени секции");
+    }
+
+    /// <summary>
+    /// Проверяет посылку обоснования ишью 135: ни одна пара зарегистрированных
+    /// скриптов не различается только пробелом/подчёркиванием, поэтому отказ
+    /// от суффикса для отображаемых символов не даёт коллизий на практике.
+    /// </summary>
+    [TestMethod]
+    public void GetSafeGroupName_RegisteredScriptNames_MapToDistinctGroups()
+    {
+        // Arrange
+        var manager = CreateManager();
+        string[] scriptNames = typeof(AppConstants.ScriptMetadata)
+            .GetFields(BindingFlags.Public | BindingFlags.Static)
+            .Where(f => f.IsLiteral && f.FieldType == typeof(string) && f.Name.EndsWith("Name", StringComparison.Ordinal))
+            .Select(f => (string)f.GetRawConstantValue()!)
+            .Where(n => !string.IsNullOrEmpty(n))
+            .ToArray();
+
+        // Act
+        string[] groups = scriptNames.Select(n => manager.GetSafeGroupName(n)).ToArray();
+
+        // Assert
+        scriptNames.Should().NotBeEmpty("реестр скриптов обязан содержать имена");
+        groups.Should().OnlyHaveUniqueItems("зарегистрированные скрипты не должны делить секции");
+        groups.Should().OnlyContain(g => g.StartsWith("Script_"));
     }
 
     private SettingsManager CreateManager()

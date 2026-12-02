@@ -18,12 +18,12 @@ public sealed class InstallerAndUpdatesTests
     private static string GetRepositoryRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "KTools.sln")))
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "KTools.slnx")) && !File.Exists(Path.Combine(dir.FullName, "KTools.sln")))
         {
             dir = dir.Parent;
         }
 
-        return dir?.FullName ?? throw new DirectoryNotFoundException("Не удалось найти корень репозитория с файлом KTools.sln.");
+        return dir?.FullName ?? throw new DirectoryNotFoundException("Не удалось найти корень репозитория с файлом KTools.slnx.");
     }
 
     /// <summary>

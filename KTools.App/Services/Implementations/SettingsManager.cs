@@ -68,10 +68,13 @@ public sealed class SettingsManager : ISettingsManager
     /// Путь к временному файлу атомарной записи, всегда рядом с актуальным файлом настроек.
     /// </summary>
     private string SettingsTempFilePath => SettingsFilePath + TempFileSuffix;
-    // Единая политика регистра ключей: OrdinalIgnoreCase во всём кэше и в схеме
-    // (SettingsSchemaComparer), чтобы «CRF» и «crf» были одним слотом, а не дублями.
+    // Единая политика регистра ключей: OrdinalIgnoreCase во всём кэше, в схеме
+    // (SettingsSchemaComparer) и в очереди отложенных изменений, чтобы «CRF» и «crf»
+    // были одним слотом, а не дублями (ишью 136): композитный ключ «группа/ключ»
+    // в _pendingChanges обязан совпадать с политикой кэша, иначе правки одного
+    // параметра в разном регистре дают две отложенные записи вместо одной.
     private readonly Dictionary<string, Dictionary<string, object>> _cache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string> _pendingChanges = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _pendingChanges = new(StringComparer.OrdinalIgnoreCase);
 
     private Timer? _saveTimer;
     private bool _pendingBatchReported;
@@ -838,7 +841,7 @@ public sealed class SettingsManager : ISettingsManager
 
     /// <summary>
     /// Нормализовать имя скрипта для использования в качестве имени секции (группы) JSON.
-    /// Имена с разделителями («A/B») и без них («A_B») дают разные секции:
+    /// Имена со структурными разделителями («A/B», «A\B») и без них («A_B») дают разные секции:
     /// при наличии «/» или «\» добавляется детерминированный суффикс стабильного
     /// хэша исходного имени, иначе значения скриптов затирали бы друг друга.
     /// Имена без этих символов сохраняют прежнее отображение для совместимости
@@ -848,15 +851,35 @@ public sealed class SettingsManager : ISettingsManager
     {
         ArgumentException.ThrowIfNullOrEmpty(scriptName);
 
-        // Нормализация имени группы
+        // Нормализация имени группы: пробел, неразрывный пробел (U+00A0), стрелка
+        // и невидимые форматтеры (U+200B–U+200D, U+FEFF) сводятся к подчёркиванию,
+        // чтобы в ключах JSON не оставалось неразличимых глазом символов (ишью 135).
         string baseName = "Script_" + scriptName
             .Replace("/", "_")
             .Replace("\\", "_")
             .Replace(" ", "_")
-            .Replace("→", "_");
+            .Replace("→", "_")
+            .Replace("\u00A0", "_")
+            .Replace("\u200B", "_")
+            .Replace("\u200C", "_")
+            .Replace("\u200D", "_")
+            .Replace("\uFEFF", "_");
 
         // Разрешение коллизии: суффикс детерминирован (SHA-256 исходного имени),
         // поэтому одинаков во всех запусках и на всех машинах.
+        // Суффикс ставится только для структурных разделителей «/» и «\» (ишью 135):
+        // «/» — разделитель композитного ключа очереди изменений («группа/ключ»,
+        // см. SplitCompositeKey), «\» — разделитель путей Windows. Без суффикса
+        // секции «A/B» и «A_B» затирали бы друг друга и ломали маршрутизацию.
+        // Пробел, неразрывный пробел, «→» и невидимые символы НЕ получают суффикс
+        // осознанно: все зарегистрированные скрипты содержат пробелы, и их секции
+        // («Script_Кодирование_аудио») уже хранятся в settings.json пользователей —
+        // суффикс для отображаемых символов осиротил бы существующие секции
+        // и молча сбросил бы настройки. Коллизия отображаемых символов требует двух
+        // зарегистрированных скриптов, чьи имена различаются только пробелом
+        // и подчёркиванием, такой пары в ScriptMetadata нет (покрыто тестом
+        // GetSafeGroupNameCollisionIssue135Tests), а неизвестные секции
+        // дополнительно фиксируются событием settings.defaults.mismatch.
         if (scriptName.Contains('/') || scriptName.Contains('\\'))
         {
             baseName += "_" + GetStableNameHash(scriptName);
@@ -1502,7 +1525,7 @@ public sealed class SettingsManager : ISettingsManager
             var drained = new List<KeyValuePair<string, string>>(_pendingChanges);
             _pendingChanges.Clear();
             _pendingBatchReported = false;
-            drained.Sort(static (left, right) => string.CompareOrdinal(left.Key, right.Key));
+            drained.Sort(static (left, right) => string.Compare(left.Key, right.Key, StringComparison.OrdinalIgnoreCase));
             return drained;
         }
     }
@@ -1528,7 +1551,7 @@ public sealed class SettingsManager : ISettingsManager
                 keys.Add(key);
             }
 
-            keys.Sort(StringComparer.Ordinal);
+            keys.Sort(StringComparer.OrdinalIgnoreCase);
             return keys;
         }
     }
@@ -2072,6 +2095,12 @@ public sealed class SettingsManager : ISettingsManager
             // Приватность важнее открытости значения (ишью #129): значения чувствительных
             // параметров и свободных CLI-аргументов (туда регулярно попадают токены и пароли)
             // в журнал не пишутся — только маркер редактуры и ValueHash.
+            // Это осознанное отклонение от буквы ишью 129 (там требовалось отдавать Value
+            // открыто по LOGGING п.7): секрет в AdditionalArgs или парольном ключе — сам
+            // секрет, и маскирование путей/имени файла его не защищает, а LOGGING п.1
+            // требует автоматического маскирования паролей и токенов. Обычные параметры
+            // по-прежнему пишутся открыто через Value (см. SettingsChangedValue129Tests),
+            // а для чувствительных корреляция сохраняется через ValueHash.
             bool sensitive = LogRedactor.IsSensitiveKeyName(singleKey)
                 || singleKey.Equals("AdditionalArgs", StringComparison.OrdinalIgnoreCase);
             if (sensitive)

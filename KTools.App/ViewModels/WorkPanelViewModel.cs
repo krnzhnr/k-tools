@@ -536,6 +536,18 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         _mediaProbeService = mediaProbeService ?? throw new ArgumentNullException(nameof(mediaProbeService));
         _taskbarProgress = taskbarProgressService;
 
+        RegisterMessengerSubscriptions();
+    }
+
+    /// <summary>
+    /// Подписывает ViewModel на сообщения WeakReferenceMessenger (ишью #125).
+    /// Вызывается из конструктора и повторно из
+    /// <see cref="Initialize(KTools_App.Core.AbstractScript, System.Collections.ObjectModel.ObservableCollection{KTools_App.Core.FileQueueItem})"/> после
+    /// <see cref="Dispose()"/>: страница кэшируется фреймом, поэтому выгрузка
+    /// (Unloaded) снимает подписки, а следующий вход их восстанавливает.
+    /// </summary>
+    private void RegisterMessengerSubscriptions()
+    {
         // Регистрация подписки на сообщение изменения выбора дорожек
         CommunityToolkit.Mvvm.Messaging.WeakReferenceMessenger.Default.Register<Messages.TrackSelectedMessage>(this, (r, m) =>
         {
@@ -562,6 +574,14 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         AbstractScript script,
         ObservableCollection<FileQueueItem> files)
     {
+        // Кэшированная страница входит повторно после Unloaded/Dispose:
+        // подписки мессенджера восстанавливаются, флаг снятия блокировки сброшен.
+        if (_disposed)
+        {
+            _disposed = false;
+            RegisterMessengerSubscriptions();
+        }
+
         if (ActiveScript != null)
         {
             ActiveScript.StateChanged -= OnScriptStateChanged;
@@ -787,6 +807,14 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
     /// <summary>
     /// Сохраняет текущее состояние логов и прогресса скрипта
     /// перед уходом со страницы.
+    /// Прогресс и статус принадлежат живой сессии очереди (ишью #123):
+    /// их ведёт сессия по своему OperationId (UpdateProgressState/FinalizeExecution),
+    /// а общий ProgressValue панели — лишь проекция. Пока сессия жива
+    /// (нет терминального LastQueueResult), SaveState не перезаписывает Saved
+    /// чужим (устаревшим) значением UI — иначе фоновая сессия (например, окно
+    /// между отменой и финализацией) потеряла бы свой прогресс.
+    /// Завершённая сессия итог уже зафиксировала, панель отражает его же —
+    /// запись обратно безопасна. Путь сохраняется всегда.
     /// </summary>
     public void SaveState()
     {
@@ -797,7 +825,9 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
 
         try
         {
-            if (!script.IsProcessing)
+            QueueExecutionSession? session = ActiveSession;
+            bool liveSession = session is not null && session.LastQueueResult is null;
+            if (!script.IsProcessing && !liveSession)
             {
                 script.SavedStatusText = StatusText;
                 script.SavedGlobalProgress = GlobalProgressValue;
@@ -2339,7 +2369,8 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
     }
 
     /// <summary>
-    /// Помечает элемент отсоединённым и гасит его per-item токен (ишью #122).
+    /// Помечает элемент отсоединённым и гасит его per-item токен (ишью #122),
+    /// а также отменяет его активный зонд, не дожидаясь добегания (ишью #124).
     /// </summary>
     private void DetachQueueItem(FileQueueItem item)
     {
@@ -2347,6 +2378,9 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         {
             _detachedItems.Add(item);
         }
+
+        // Отмена зонда конкретного файла: остальные пробы продолжают работу.
+        _mediaProbeService.CancelProbe(item.FilePath);
 
         foreach (var pair in _sessions)
         {
@@ -2611,6 +2645,8 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
     /// <summary>
     /// Детерминированно снимает подписки WeakReferenceMessenger (ишью #125).
     /// Без вызова Transient-VM оставалась получателем сообщений до сборки мусора.
+    /// Повторный вход кэшированной страницы восстанавливает подписки через
+    /// <see cref="Initialize(KTools_App.Core.AbstractScript, System.Collections.ObjectModel.ObservableCollection{KTools_App.Core.FileQueueItem})"/>, поэтому вызов из Unloaded безопасен.
     /// </summary>
     public void Dispose()
     {

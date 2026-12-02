@@ -33,6 +33,13 @@ public sealed class UpdateInfo
     public bool IsPrerelease { get; }
 
     /// <summary>
+    /// Ожидаемый SHA-256 хеш файла установщика в шестнадцатеричном виде (ишью 84).
+    /// Null означает, что релиз не публикует контрольную сумму: сверка пропускается
+    /// с предупреждением в журнале.
+    /// </summary>
+    public string? ExpectedSha256Hex { get; }
+
+    /// <summary>
     /// Инициализирует новый экземпляр класса UpdateInfo с подробными метаданными о релизе.
     /// </summary>
     public UpdateInfo(
@@ -42,7 +49,8 @@ public sealed class UpdateInfo
         string downloadUrl,
         string fileName,
         long size,
-        bool isPrerelease)
+        bool isPrerelease,
+        string? expectedSha256Hex = null)
     {
         Version = version;
         Title = title;
@@ -51,6 +59,7 @@ public sealed class UpdateInfo
         FileName = fileName;
         Size = size;
         IsPrerelease = isPrerelease;
+        ExpectedSha256Hex = expectedSha256Hex;
     }
 }
 

@@ -90,12 +90,49 @@ public sealed class OutputPathRememberingChangedMessage
 }
 
 /// <summary>
+/// Пункт контекстного меню Проводника с отдельным переключателем (ишью #18).
+/// Top-level тип для компилируемых привязок x:Bind в шаблонах.
+/// Выбор пользователя хранится в группе Shell и применяется при регистрации.
+/// </summary>
+public sealed partial class ContextMenuScriptItem : ObservableObject
+{
+    /// <summary>Отображаемое имя скрипта.</summary>
+    public string Name { get; }
+
+    /// <summary>Код подпункта меню в реестре.</summary>
+    public string Code { get; }
+
+    /// <summary>Включён ли пункт в контекстное меню.</summary>
+    [ObservableProperty]
+    public partial bool IsEnabled { get; set; }
+
+    /// <summary>
+    /// Инициализирует пункт меню.
+    /// </summary>
+    public ContextMenuScriptItem(string name, string code, bool isEnabled)
+    {
+        Name = name;
+        Code = code;
+        IsEnabled = isEnabled;
+    }
+}
+
+/// <summary>
 /// Модель представления страницы настроек приложения.
 /// Управляет всеми пользовательскими конфигурациями и синхронизирует их с SettingsManager.
 /// </summary>
 public partial class SettingsViewModel : ThreadSafeViewModel
 {
     private const string SourceName = nameof(SettingsViewModel);
+
+    /// <summary>Группа настроек интеграции с Проводником.</summary>
+    private const string ShellSettingsGroup = "Shell";
+
+    /// <summary>Ключ мастер-переключателя контекстного меню.</summary>
+    private const string ContextMenuEnabledKey = "IsContextMenuEnabled";
+
+    /// <summary>Ключ выбранных пунктов меню (список кодов; пусто — все пункты).</summary>
+    private const string ContextMenuScriptsKey = "ContextMenuScripts";
     private readonly ISettingsManager _settingsManager;
     private readonly IDialogService _dialogService;
     private readonly IUpdateService _updateService;
@@ -354,6 +391,11 @@ public partial class SettingsViewModel : ThreadSafeViewModel
     public partial bool IsContextMenuEnabled { get; set; }
 
     /// <summary>
+    /// Выбираемые пункты контекстного меню Проводника (ишью #18).
+    /// </summary>
+    public System.Collections.ObjectModel.ObservableCollection<ContextMenuScriptItem> ContextMenuScripts { get; } = new();
+
+    /// <summary>
     /// Состояние последней фиксации пользовательской настройки.
     /// </summary>
     [ObservableProperty]
@@ -455,7 +497,8 @@ public partial class SettingsViewModel : ThreadSafeViewModel
             RenameCaseSensitive = _settingsManager.RenameCaseSensitive;
             DebugSimulateOldVersion = _settingsManager.DebugSimulateOldVersion;
             DebugDisableUpdateAction = _settingsManager.DebugDisableUpdateAction;
-            IsContextMenuEnabled = _settingsManager.GetSetting("Shell", "IsContextMenuEnabled", false);
+            IsContextMenuEnabled = _settingsManager.GetSetting(ShellSettingsGroup, ContextMenuEnabledKey, false);
+            RebuildContextMenuScripts(LoadEnabledContextMenuCodes());
         }
         finally
         {
@@ -695,21 +738,118 @@ public partial class SettingsViewModel : ThreadSafeViewModel
             ApplySettingCommit(
                 "Интеграция с контекстным меню Проводника",
                 PersistenceResult.Normalize(
-                    _settingsManager.SetSetting("Shell", "IsContextMenuEnabled", value)));
+                    _settingsManager.SetSetting(ShellSettingsGroup, ContextMenuEnabledKey, value)));
         }
 
+        RefreshShellRegistration();
+    }
+
+    /// <summary>
+    /// Читает выбранные коды пунктов меню из группы Shell (ишью #18).
+    /// Null означает отсутствие выбора — все пункты; пустой список —
+    /// «не выбран ни один пункт», он хранится как есть, а не сводится к null.
+    /// </summary>
+    private List<string>? LoadEnabledContextMenuCodes()
+    {
+        return _settingsManager.GetSetting(ShellSettingsGroup, ContextMenuScriptsKey, (List<string>?)null);
+    }
+
+    /// <summary>
+    /// Собирает коды включённых пунктов для регистрации (ишью #18).
+    /// Пустой список означает «ни один пункт не выбран».
+    /// </summary>
+    private List<string> CollectEnabledContextMenuCodes()
+    {
+        var codes = new List<string>(ContextMenuScripts.Count);
+        foreach (ContextMenuScriptItem item in ContextMenuScripts)
+        {
+            if (item.IsEnabled)
+            {
+                codes.Add(item.Code);
+            }
+        }
+
+        return codes;
+    }
+
+    /// <summary>
+    /// Перестраивает список выбираемых пунктов меню из реестра скриптов (ишью #18).
+    /// Подписки старых элементов снимаются, начальные значения выставляются до подписки,
+    /// поэтому перестроение не порождает запись и не трогает реестр.
+    /// </summary>
+    /// <param name="enabledCodes">Выбранные коды; null — все пункты включены, пусто — все выключены.</param>
+    private void RebuildContextMenuScripts(List<string>? enabledCodes)
+    {
+        foreach (ContextMenuScriptItem oldItem in ContextMenuScripts)
+        {
+            oldItem.PropertyChanged -= OnContextMenuScriptItemChanged;
+        }
+
+        ContextMenuScripts.Clear();
+
+        var enabled = enabledCodes is null
+            ? null
+            : new HashSet<string>(enabledCodes, StringComparer.Ordinal);
+
+        foreach (AbstractScript script in _scriptRegistry.Scripts ?? Enumerable.Empty<AbstractScript>())
+        {
+            var item = new ContextMenuScriptItem(
+                script.Name,
+                ShellIntegration.GetScriptCode(script.Name),
+                enabled is null || enabled.Contains(ShellIntegration.GetScriptCode(script.Name)));
+            item.PropertyChanged += OnContextMenuScriptItemChanged;
+            ContextMenuScripts.Add(item);
+        }
+    }
+
+    /// <summary>
+    /// Фиксирует смену отдельного пункта меню: сохраняет выбор в группе Shell
+    /// и перерегистрирует интеграцию с новым набором (ишью #18).
+    /// </summary>
+    private void OnContextMenuScriptItemChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (_isApplyingManagerState)
+        {
+            return;
+        }
+
+        if (!string.Equals(e.PropertyName, nameof(ContextMenuScriptItem.IsEnabled), StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        CommitSetting(ShellSettingsGroup, ContextMenuScriptsKey, CollectEnabledContextMenuCodes(), "Пункты контекстного меню");
+        RefreshShellRegistration();
+    }
+
+    /// <summary>
+    /// Применяет текущее состояние интеграции к реестру (ишью #18):
+    /// включённая интеграция регистрирует выбранные пункты, выключенная — снимает все.
+    /// Пустой выбор при включённой интеграции снимает подразделы и удаляет корневые ключи.
+    /// </summary>
+    private void RefreshShellRegistration()
+    {
         bool persisted = _isApplyingManagerState || LastCommitState == SettingCommitState.Persisted;
 
         try
         {
-            if (value)
+            if (IsContextMenuEnabled)
             {
                 var exePath = Environment.ProcessPath;
                 if (!string.IsNullOrEmpty(exePath))
                 {
-                    var scripts = _scriptRegistry.Scripts.Select(s => s.Name).ToList();
-                    ShellIntegration.Register(exePath, scripts);
-                    _logService.Write(SettingsEventIds.DefaultsDeferred, persisted ? LogLevel.Info : LogLevel.Warning, persisted ? LogStatus.Succeeded : LogStatus.Changed, persisted ? "Интеграция с контекстным меню Проводника включена, настройка сохранена" : "Интеграция с контекстным меню Проводника включена только в текущем сеансе, настройка не сохранена", source: SourceName, properties: LogProps.Create("Key", "ShellIntegrationEnabled").With("Persisted", persisted));
+                    List<string> scriptNames = (_scriptRegistry.Scripts ?? Enumerable.Empty<AbstractScript>()).Select(s => s.Name).ToList();
+                    List<string> enabledCodes = CollectEnabledContextMenuCodes();
+                    if (enabledCodes.Count == 0)
+                    {
+                        ShellIntegration.Unregister();
+                        _logService.Write(SettingsEventIds.DefaultsDeferred, persisted ? LogLevel.Info : LogLevel.Warning, persisted ? LogStatus.Succeeded : LogStatus.Changed, persisted ? "Интеграция с контекстным меню Проводника включена, но пункты не выбраны: подразделы сняты, настройка сохранена" : "Интеграция с контекстным меню Проводника включена, но пункты не выбраны: подразделы сняты только в текущем сеансе, настройка не сохранена", source: SourceName, properties: LogProps.Create("Key", "ShellIntegrationEnabled").With("Persisted", persisted).With("Count", 0));
+                        return;
+                    }
+
+                    int count = enabledCodes.Count;
+                    ShellIntegration.Register(exePath, scriptNames, enabledCodes);
+                    _logService.Write(SettingsEventIds.DefaultsDeferred, persisted ? LogLevel.Info : LogLevel.Warning, persisted ? LogStatus.Succeeded : LogStatus.Changed, persisted ? $"Интеграция с контекстным меню Проводника включена ({count} пунктов), настройка сохранена" : $"Интеграция с контекстным меню Проводника включена ({count} пунктов) только в текущем сеансе, настройка не сохранена", source: SourceName, properties: LogProps.Create("Key", "ShellIntegrationEnabled").With("Persisted", persisted).With("Count", count));
                 }
             }
             else
@@ -890,7 +1030,9 @@ public partial class SettingsViewModel : ThreadSafeViewModel
             new("Updates/IncludePreReleases", true),
             new("Debug/DebugSimulateOldVersion", false),
             new("Debug/DebugDisableUpdateAction", false),
-            new("Shell/IsContextMenuEnabled", false)
+            new("Shell/IsContextMenuEnabled", false),
+            // Сброс выбора пунктов: null удаляет ключ, снова действуют все пункты.
+            new("Shell/ContextMenuScripts", (object?)null)
         };
     }
 
@@ -935,6 +1077,7 @@ public partial class SettingsViewModel : ThreadSafeViewModel
             DebugSimulateOldVersion = false;
             DebugDisableUpdateAction = false;
             IsContextMenuEnabled = false;
+            RebuildContextMenuScripts(null);
             IsDebugSettingsVisible = false;
         }
         finally
@@ -1087,7 +1230,9 @@ public partial class SettingsViewModel : ThreadSafeViewModel
                 progress =>
                 {
                     DownloadProgress = (int)Math.Round(progress);
-                });
+                },
+                cancellationToken: default,
+                expectedSha256Hex: NewUpdateInfo.ExpectedSha256Hex);
         }
         catch (Exception ex)
         {

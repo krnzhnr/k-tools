@@ -129,7 +129,7 @@ public class StartupOrchestrationTests
     private static string ReadAppSource()
     {
         string? root = TryGetRepositoryRoot();
-        root.Should().NotBeNull("корень репозитория с файлом KTools.sln обязан находиться");
+        root.Should().NotBeNull("корень репозитория с файлом KTools.slnx обязан находиться");
         string path = Path.Combine(root!, "KTools.App", "App.xaml.cs");
         File.Exists(path).Should().BeTrue($"файл обязан существовать: {path}");
         return File.ReadAllText(path);
@@ -151,7 +151,7 @@ public class StartupOrchestrationTests
             var dir = new DirectoryInfo(start);
             while (dir != null)
             {
-                if (File.Exists(Path.Combine(dir.FullName, "KTools.sln")))
+                if (File.Exists(Path.Combine(dir.FullName, "KTools.slnx")) || File.Exists(Path.Combine(dir.FullName, "KTools.sln")))
                 {
                     return dir.FullName;
                 }

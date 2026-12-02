@@ -19,7 +19,7 @@ using KTools_App.Tests.TestHelpers;
 namespace KTools_App.Tests.Chaos;
 
 /// <summary>
-/// Хаос-стресс-тесты: реестр всех 17 скриптов, тысячи сообщений мессенджера,
+/// Хаос-стресс-тесты: реестр всех 18 скриптов, тысячи сообщений мессенджера,
 /// конкурентная запись настроек, большие структуры данных.
 /// Класс помечен DoNotParallelize: работает с глобальным мессенджером
 /// и реальными файлами настроек.
@@ -205,6 +205,8 @@ public sealed class StressTests
     /// Стресс: константы имён из AppConstants.ScriptMetadata соответствуют
     /// реальным скриптам реестра — сетка против переименований
     /// (изменение имени скрипта ломает legacy-навигацию и настройки).
+    /// Проверка двусторонняя: каждая константа находит скрипт и каждый скрипт
+    /// имеет свою константу (ишью 103: SpeechRecognition выпадал из сетки).
     /// </summary>
     [TestMethod]
     public void ScriptRegistry_NamesMatchAppConstants_NoDrift()
@@ -235,6 +237,7 @@ public sealed class StressTests
             AppConstants.ScriptMetadata.AssToVttName,
             AppConstants.ScriptMetadata.SubtitleShiftName,
             AppConstants.ScriptMetadata.BitrateViewerName,
+            AppConstants.ScriptMetadata.SpeechRecognitionName,
             AppConstants.ScriptMetadata.MediaDownloaderName,
         };
 
@@ -242,6 +245,20 @@ public sealed class StressTests
         {
             names.Should().Contain(expected,
                 $"константа '{expected}' обязана соответствовать реальному имени скрипта");
+        }
+
+        // Обратная проверка: у каждого скрипта реестра есть своя именная константа
+        // в AppConstants.ScriptMetadata (сетка против скриптов-литералов вне реестра имён).
+        HashSet<string> metadataNames = typeof(AppConstants.ScriptMetadata)
+            .GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.FlattenHierarchy)
+            .Where(f => f.IsLiteral && !f.IsInitOnly && f.FieldType == typeof(string) && f.Name.EndsWith("Name", StringComparison.Ordinal))
+            .Select(f => (string)f.GetRawConstantValue()!)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var script in scripts)
+        {
+            metadataNames.Should().Contain(script.Name,
+                $"скрипт '{script.GetType().Name}' обязан иметь именную константу в AppConstants.ScriptMetadata");
         }
     }
 

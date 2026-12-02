@@ -15,8 +15,25 @@ public interface ILogService : IDisposable
 
     void InitializeLogFile(string? customLogDir);
 
+    /// <summary>
+    /// Транспортная перегрузка (ишью 128): принимает готовое событие и ставит его
+    /// в очередь. Нужна исполнителям процессов и очереди (AbstractProcessRunner,
+    /// DirectProcessRunner, QaacRunner, WorkPanelViewModel), которые несут типизированные поля
+    /// (OperationId, ItemId, ProcessId, Pid, Attempt, Tool, ExitCode, DurationMs),
+    /// не выражаемые человекочитаемой перегрузкой ниже. Каноническая перегрузка
+    /// Write(eventId, level, status, ...) делегирует сюда через построение события,
+    /// поэтому воронка записи одна. Прямые вызовы с «сырыми» событиями вне
+    /// транспортного слоя не приветствуются: свойства — только через LogProps
+    /// и белый список LogRedactor.AllowedPropertyKeys.
+    /// </summary>
     void Write(LogEvent logEvent);
 
+    /// <summary>
+    /// Канонический способ записи событий (LOGGING п.2.2, ишью 128): человекочитаемый
+    /// вызов с явными EventId/Level/Status. Внутри делегирует построение события
+    /// и постановку в очередь перегрузке <see cref="Write(LogEvent)"/>.
+    /// Устаревших методов DebugLog/Info/Warn/Error/Fatal/Exception в контракте нет.
+    /// </summary>
     void Write(
         string eventId,
         LogLevel level,

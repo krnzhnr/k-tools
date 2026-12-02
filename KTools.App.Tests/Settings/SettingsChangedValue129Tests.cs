@@ -87,6 +87,41 @@ public class SettingsChangedValue129Tests
         changed[0].Message.Should().Contain("Light");
     }
 
+    /// <summary>
+    /// Фиксирует осознанное отклонение от буквы ишью 129: для чувствительных ключей
+    /// (пароли, токены, свободные CLI-аргументы AdditionalArgs) Value остаётся
+    /// маркером редактуры, а не открытым значением — секрет нельзя защищать
+    /// маскированием путей, его требует скрывать LOGGING п.1. Открытый Value
+    /// по LOGGING п.7 отдаётся только для обычных параметров (см. тест выше),
+    /// корреляция для чувствительных сохраняется через ValueHash.
+    /// </summary>
+    [TestMethod]
+    public void LogChangedPersisted_SensitiveKey_KeepsValueRedacted()
+    {
+        // Arrange
+        var manager = CreateManager();
+        _logService.Clear();
+        const string secret = "--password=hunter2 --token=ya29.сверхсекретно";
+
+        // Act
+        PersistenceResult result = manager.SetSetting("Download", "AdditionalArgs", secret);
+
+        // Assert
+        result.IsSuccess.Should().BeTrue();
+        IReadOnlyList<RecordedLogEvent> changed = _logService.EventsById(SettingsEventIds.Changed);
+        changed.Should().HaveCount(1);
+        changed[0].GetProperty<string>("Key").Should().Be("AdditionalArgs");
+        changed[0].GetProperty<string>("Value").Should().Be(LogRedactor.RedactedMarker);
+        string? valueHash = changed[0].GetProperty<string>("ValueHash");
+        valueHash.Should().NotBeNull();
+        valueHash.Should().StartWith(PersistenceValueHash.Prefix);
+        changed[0].Message.Should().NotContain("hunter2");
+        foreach (KeyValuePair<string, object?> property in changed[0].Properties!)
+        {
+            property.Value?.ToString().Should().NotContain("hunter2");
+        }
+    }
+
     private SettingsManager CreateManager()
     {
         var manager = new SettingsManager(_logService, _pathManagerMock.Object);

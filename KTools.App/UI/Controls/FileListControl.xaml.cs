@@ -786,7 +786,7 @@ public sealed partial class FileListControl : UserControl
                 continue;
             }
 
-            var item = new FileQueueItem(path);
+            var item = new FileQueueItem(path, _settingsManager);
             Files.Add(item);
             addedAny = true;
         }
@@ -1709,7 +1709,7 @@ public sealed partial class FileListControl : UserControl
             return;
         }
 
-        var item = new FileQueueItem(url);
+        var item = new FileQueueItem(url, _settingsManager);
 
         // Добавляем дефолтные варианты качеств
         item.AvailableFormats.Add(new DownloadFormatItem

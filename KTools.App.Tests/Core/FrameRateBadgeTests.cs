@@ -1,9 +1,11 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using KTools_App.Core;
+using KTools_App.Infrastructure;
 using KTools_App.Services.Contracts;
 using KTools_App.Tests.TestHelpers;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -59,7 +61,7 @@ public class FrameRateBadgeTests
             var log = new Mock<ILogService>();
             var mkv = new Mock<IMkvmergeRunner>();
             var ffprobe = new Mock<IFFmpegRunner>();
-            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath)).ReturnsAsync(System.Text.Json.JsonDocument.Parse(json));
+            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath, It.IsAny<ProcessExecutionContext>(), It.IsAny<CancellationToken>())).ReturnsAsync(System.Text.Json.JsonDocument.Parse(json));
             var service = CreateService(log, mkv, ffprobe);
 
             // Act
@@ -107,7 +109,7 @@ public class FrameRateBadgeTests
             var log = new Mock<ILogService>();
             var mkv = new Mock<IMkvmergeRunner>();
             var ffprobe = new Mock<IFFmpegRunner>();
-            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath)).ReturnsAsync(System.Text.Json.JsonDocument.Parse(json));
+            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath, It.IsAny<ProcessExecutionContext>(), It.IsAny<CancellationToken>())).ReturnsAsync(System.Text.Json.JsonDocument.Parse(json));
             var service = CreateService(log, mkv, ffprobe);
 
             // Act
@@ -156,7 +158,7 @@ public class FrameRateBadgeTests
             var log = new Mock<ILogService>();
             var mkv = new Mock<IMkvmergeRunner>();
             var ffprobe = new Mock<IFFmpegRunner>();
-            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath)).ReturnsAsync(System.Text.Json.JsonDocument.Parse(json));
+            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath, It.IsAny<ProcessExecutionContext>(), It.IsAny<CancellationToken>())).ReturnsAsync(System.Text.Json.JsonDocument.Parse(json));
             var service = CreateService(log, mkv, ffprobe);
 
             // Act
@@ -204,7 +206,7 @@ public class FrameRateBadgeTests
             var log = new Mock<ILogService>();
             var mkv = new Mock<IMkvmergeRunner>();
             var ffprobe = new Mock<IFFmpegRunner>();
-            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath)).ReturnsAsync(System.Text.Json.JsonDocument.Parse(json));
+            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath, It.IsAny<ProcessExecutionContext>(), It.IsAny<CancellationToken>())).ReturnsAsync(System.Text.Json.JsonDocument.Parse(json));
             var service = CreateService(log, mkv, ffprobe);
 
             // Act
@@ -250,8 +252,8 @@ public class FrameRateBadgeTests
             var log = new Mock<ILogService>();
             var mkv = new Mock<IMkvmergeRunner>();
             var ffprobe = new Mock<IFFmpegRunner>();
-            mkv.Setup(f => f.IdentifyAsync(testPath)).ReturnsAsync(System.Text.Json.JsonDocument.Parse(mkvJson));
-            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath)).ReturnsAsync((System.Text.Json.JsonDocument?)null);
+            mkv.Setup(f => f.IdentifyAsync(testPath, It.IsAny<ProcessExecutionContext>(), It.IsAny<CancellationToken>())).ReturnsAsync(System.Text.Json.JsonDocument.Parse(mkvJson));
+            ffprobe.Setup(f => f.GetVideoInfoAsync(testPath, It.IsAny<ProcessExecutionContext>(), It.IsAny<CancellationToken>())).ReturnsAsync((System.Text.Json.JsonDocument?)null);
             var service = CreateService(log, mkv, ffprobe);
 
             // Act

@@ -820,7 +820,7 @@ public sealed partial class TimingCalculatorPage
                 // Назад
                 DirectionIcon.Glyph = "\uE72B"; // Back
                 DirectionIcon.Foreground = (Brush)Application.Current.Resources["SystemFillColorCautionBrush"];
-                DirectionTextBlock.Text = "Назад";
+                DirectionTextBlock.Text = ShiftDirectionLabels.Backward;
             }
             else
             {

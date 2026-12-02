@@ -1530,11 +1530,14 @@ public partial class App : Application
         IInstallLocationService installLocationService;
         ISettingsManager settingsManager;
         List<string> scriptNames;
+        List<string>? enabledCodes;
         try
         {
             installLocationService = Services.GetRequiredService<IInstallLocationService>();
             settingsManager = Volatile.Read(ref _settingsManager) ?? Services.GetRequiredService<ISettingsManager>();
             scriptNames = Services.GetRequiredService<IScriptRegistry>().Scripts.Select(s => s.Name).ToList();
+            // Ишью 18: выбор пунктов меню едет в фон снимком вместе с именами.
+            enabledCodes = settingsManager.GetSetting("Shell", "ContextMenuScripts", (List<string>?)null);
         }
         catch (Exception)
         {
@@ -1543,7 +1546,7 @@ public partial class App : Application
 
         try
         {
-            _ = Task.Run(() => RefreshShellIntegrationInBackground(cancellationToken, installLocationService, settingsManager, scriptNames));
+            _ = Task.Run(() => RefreshShellIntegrationInBackground(cancellationToken, installLocationService, settingsManager, scriptNames, enabledCodes));
         }
         catch (Exception)
         {
@@ -1794,11 +1797,13 @@ public partial class App : Application
     /// <param name="installLocationService">Служба расположения установки (захвачена в корне композиции).</param>
     /// <param name="settingsManager">Менеджер настроек (захвачен в корне композиции).</param>
     /// <param name="scriptNames">Снимок имён скриптов для сверки контекстного меню.</param>
+    /// <param name="enabledCodes">Снимок выбранных пунктов меню (ишью #18); null или пусто — все.</param>
     private static void RefreshShellIntegrationInBackground(
         CancellationToken cancellationToken,
         IInstallLocationService installLocationService,
         ISettingsManager settingsManager,
-        List<string> scriptNames)
+        List<string> scriptNames,
+        List<string>? enabledCodes)
     {
         try
         {
@@ -1826,9 +1831,9 @@ public partial class App : Application
                 if (!string.IsNullOrEmpty(exePath))
                 {
                     var scripts = scriptNames;
-                    if (ShellIntegration.NeedsUpdate(exePath, scripts))
+                    if (ShellIntegration.NeedsUpdate(exePath, scripts, enabledCodes))
                     {
-                        ShellIntegration.Register(exePath, scripts);
+                        ShellIntegration.Register(exePath, scripts, enabledCodes);
                         WriteAppEvent(
                             AppEventIds.ShellIntegrationUpdated,
                             LogLevel.Info,

@@ -201,7 +201,7 @@ public sealed class MkvmergeRunner : AbstractProcessRunner, IMkvmergeRunner
     /// </summary>
     /// <param name="filePath">Абсолютный путь к исследуемому MKV-файлу.</param>
     /// <returns>Документ JsonDocument со свойствами дорожек и вложений, или null.</returns>
-    public async Task<JsonDocument?> IdentifyAsync(string filePath, ProcessExecutionContext? context = null)
+    public async Task<JsonDocument?> IdentifyAsync(string filePath, ProcessExecutionContext? context = null, CancellationToken cancellationToken = default)
     {
         string arguments = CliArgument.Join(new[] { "--identify", "--identification-format", "json", filePath });
         string fileName = Path.GetFileName(filePath);
@@ -214,7 +214,7 @@ public sealed class MkvmergeRunner : AbstractProcessRunner, IMkvmergeRunner
             arguments,
             onOutputLine: line => outputLines.Add(line),
             onErrorLine: null,
-            CancellationToken.None,
+            cancellationToken,
             context: executionContext,
             maxSuccessExitCode: MaxWarningExitCode,
             verifyParseResult: () => outputLines.Count > 0,

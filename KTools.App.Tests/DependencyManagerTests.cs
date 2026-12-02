@@ -89,12 +89,20 @@ public class DependencyManagerTests
 
         // Assert
         registry.Should().NotBeNull();
-        registry.Should().HaveCount(9);
+        registry.Should().HaveCount(10);
 
         var ffmpeg = registry.FirstOrDefault(d => d.Key == "ffmpeg");
         ffmpeg.Should().NotBeNull();
-        ffmpeg!.DisplayName.Should().Be("FFmpeg + QAAC");
+        ffmpeg!.DisplayName.Should().Be("FFmpeg");
         ffmpeg.IsRequired.Should().BeTrue();
+
+        // Ишью 54: QAAC — отдельная запись реестра (поставляется в архиве FFmpeg).
+        var qaac = registry.FirstOrDefault(d => d.Key == "qaac");
+        qaac.Should().NotBeNull();
+        qaac!.VerifyBinary.Should().Be("qaac64.exe");
+        qaac.Subfolder.Should().Be("ffmpeg");
+        qaac.ArchiveName.Should().Be("ffmpeg.tar.xz");
+        qaac.IsRequired.Should().BeFalse();
 
         var mkvtoolnix = registry.FirstOrDefault(d => d.Key == "mkvtoolnix");
         mkvtoolnix.Should().NotBeNull();

@@ -84,7 +84,7 @@ public sealed partial class AudioTransplantControl : UserControl
                     if (_activeScript.FilesQueue.Count == 0 || _activeScript.FilesQueue[0].FilePath != trimmedDest)
                     {
                         _activeScript.FilesQueue.Clear();
-                        _activeScript.FilesQueue.Add(new FileQueueItem(trimmedDest));
+                        _activeScript.FilesQueue.Add(new FileQueueItem(trimmedDest, _settingsManager));
                     }
                     CancelDestProbe();
                     _destProbeCts = new CancellationTokenSource();
@@ -337,7 +337,9 @@ public sealed partial class AudioTransplantControl : UserControl
 
         try
         {
-            var mediaStructure = await _mediaProbeService.ProbeAsync(filePath);
+            // Токен актуальной пробы пробрасывается в зонд (ишью #90, #122):
+            // смена пути отменяет сам ffprobe, а не только применение результата.
+            var mediaStructure = await _mediaProbeService.ProbeAsync(filePath, probeToken);
             // Сверка после await (ишью #90): опоздавшая проба список не трогает.
             if (probeToken.IsCancellationRequested || !ShouldApplyProbeResult(probeSeq, _sourceProbeSeq, filePath, SourcePathTextBox.Text))
             {
@@ -416,7 +418,7 @@ public sealed partial class AudioTransplantControl : UserControl
             return;
         }
 
-        script.FilesQueue.Add(new FileQueueItem(path));
+        script.FilesQueue.Add(new FileQueueItem(path, _settingsManager));
 
         // Debounce быстрого ввода: предыдущая отложенная проба отменяется,
         // актуальная забирает свежий порядковый номер (ишью #90).
@@ -444,7 +446,9 @@ public sealed partial class AudioTransplantControl : UserControl
 
         try
         {
-            var mediaStructure = await _mediaProbeService.ProbeAsync(filePath);
+            // Токен актуальной пробы пробрасывается в зонд (ишью #90, #122):
+            // смена пути отменяет сам ffprobe, а не только применение результата.
+            var mediaStructure = await _mediaProbeService.ProbeAsync(filePath, probeToken);
             // Сверка после await (ишью #90): опоздавшая проба список не трогает.
             if (probeToken.IsCancellationRequested || !ShouldApplyProbeResult(probeSeq, _destProbeSeq, filePath, DestPathTextBox.Text))
             {

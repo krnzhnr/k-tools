@@ -57,6 +57,18 @@ public partial class DependencySetupViewModel : ThreadSafeViewModel
 
     private readonly Dictionary<string, string> _lastReportedSpeed = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Метки времени (TickCount64, мс) последнего применённого значения прогресса по ключу (ишью 141).
+    /// Поверх дедупликации действует временное окно: промежуточные проценты чаще окна
+    /// отбрасываются, финальные 100% проходят всегда, чтобы прогресс не застревал.
+    /// </summary>
+    private readonly Dictionary<string, long> _lastReportTickMs = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Минимальный интервал между обновлениями прогресса одной зависимости в UI.
+    /// </summary>
+    private const int ProgressThrottleMs = 150;
+
     private readonly object _progressSync = new();
 
     /// <summary>
@@ -129,6 +141,7 @@ public partial class DependencySetupViewModel : ThreadSafeViewModel
         {
             _lastReportedPercent.Clear();
             _lastReportedSpeed.Clear();
+            _lastReportTickMs.Clear();
         }
 
         var registry = _dependencyManager.GetRegistry();
@@ -184,19 +197,27 @@ public partial class DependencySetupViewModel : ThreadSafeViewModel
 
     private void OnProgressChanged(string key, int percent)
     {
-        bool isNew;
+        long nowMs = Environment.TickCount64;
         lock (_progressSync)
         {
-            isNew = !_lastReportedPercent.TryGetValue(key, out int previous) || previous != percent;
-            if (isNew)
+            // Дедупликация: повтор того же значения не дёргает UI.
+            if (_lastReportedPercent.TryGetValue(key, out int previous) && previous == percent)
             {
-                _lastReportedPercent[key] = percent;
+                return;
             }
-        }
 
-        if (!isNew)
-        {
-            return;
+            // Временное окно поверх дедупликации: промежуточные проценты чаще окна
+            // отбрасываются (фон шлёт событие на каждый чанк). Финальные 100%
+            // проходят всегда, чтобы прогресс не застревал на предпоследнем значении.
+            if (percent < 100
+                && _lastReportTickMs.TryGetValue(key, out long lastMs)
+                && nowMs - lastMs < ProgressThrottleMs)
+            {
+                return;
+            }
+
+            _lastReportedPercent[key] = percent;
+            _lastReportTickMs[key] = nowMs;
         }
 
         DependencyVM? vm = FindViewModel(key);

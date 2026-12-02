@@ -125,145 +125,200 @@ public sealed class AudioEncodingScript : AbstractScript
     /// <summary>
     /// Декларативная схема параметров настроек скрипта.
     /// </summary>
-    public override List<SettingField> SettingsSchema => new()
+    public override List<SettingField> SettingsSchema
     {
-        // 1. Группа "Экспорт"
-        new SettingField(
-            "target_format",
-            "Целевой формат",
-            SettingType.Combo,
-            "QAAC",
-            "Экспорт",
-            options: AudioFormats.Keys.ToList()),
-
-        new SettingField(
-            "use_m4a_container",
-            "Упаковать в контейнер (m4a)",
-            SettingType.Checkbox,
-            true,
-            "Экспорт",
-            comment: "Рекомендуется для корректного отображения длительности в плеерах",
-            visibleIfKey: "target_format",
-            visibleIfValues: new List<string> { "QAAC", "AAC", "ALAC" },
-            requiresWarning: true,
-            warningTitle: "ВНИМАНИЕ! АЛЯРМ! НЕ ТРОЖЬ!!!111",
-            warningText: "Если вы отключите эту опцию, то плееры, проводник Windows или Telegram могут показывать неправильную длительность аудио (чаще всего - очень большую длительность вплоть до десятков часов).\n\nЭто лишь ошибка отображения — сам звук будет в полном порядке, а внутри файла ничего не сломано. Рекомендуется оставить упаковку включенной для вашего удобства и душевного спокойствия."),
-
-        // 2. Группа "Параметры кодирования"
-        new SettingField(
-            "qaac_mode",
-            "Режим кодирования QAAC",
-            SettingType.Combo,
-            "True VBR (-V)",
-            "Экспорт:Параметры кодирования",
-            options: new List<string>
+        get
+        {
+            // Ишью 54: пункт QAAC скрывается при отсутствии рантайма (qaac64.exe не найден):
+            // несобираемый формат выбрать нельзя, дефолт откатывается на AAC.
+            bool qaacAvailable = IsQaacRuntimeAvailable();
+            var targetFormats = AudioFormats.Keys.ToList();
+            if (!qaacAvailable)
             {
-                "True VBR (-V)",
-                "Constrained VBR (-v)",
-                "ABR (-a)",
-                "CBR (-c)",
-                "HE AAC (--he)"
-            },
-            visibleIfKey: "target_format",
-            visibleIfValues: new List<string> { "QAAC" }),
+                targetFormats.Remove("QAAC");
+            }
 
-        new SettingField(
-            "qaac_quality",
-            "Качество True VBR [0-127] (-V)",
-            SettingType.Combo,
-            "127",
-            "Экспорт:Параметры кодирования",
-            options: new List<string> { "0", "16", "32", "48", "64", "80", "90", "96", "112", "127" },
-            comment: "Для LC профиля по умолчанию используется -V90",
-            visibilityConditions: new List<SettingVisibilityCondition>
+            return new()
             {
-                new("target_format", "QAAC"),
-                new("qaac_mode", "True VBR (-V)")
-            }),
-
-        new SettingField(
-            "qaac_bitrate",
-            "Битрейт AAC [кбит/с]",
-            SettingType.Combo,
-            "192k",
-            "Экспорт:Параметры кодирования",
-            options: new List<string> { "0 (Авто/Максимальный)", "64k", "96k", "128k", "160k", "192k", "224k", "256k", "320k" },
-            comment: "Для режимов -a, -v, -c значение \"0\" означает наивысший доступный битрейт, который выбирается автоматически",
-            visibilityConditions: new List<SettingVisibilityCondition>
-            {
-                new("target_format", "QAAC"),
-                new("qaac_mode", new List<string> { "Constrained VBR (-v)", "ABR (-a)", "CBR (-c)", "HE AAC (--he)" })
-            }),
-
-        new SettingField(
-            "qaac_advanced_options",
-            "Дополнительные параметры",
-            SettingType.Expander,
-            null,
-            "Экспорт:Параметры кодирования",
-            comment: "Тонкая настройка задержки и лимитера при кодировании QAAC",
-            headerIconGlyph: "\uE713",
-            visibleIfKey: "target_format",
-            visibleIfValues: new List<string> { "QAAC" },
-            hasToggleSwitch: false,
-            childFields: new List<SettingField>
-            {
+                // 1. Группа "Экспорт"
                 new SettingField(
-                    "qaac_no_delay",
-                    "Компенсировать задержку энкодера (--no-delay)",
-                    SettingType.Checkbox,
-                    false,
-                    "Экспорт:Параметры кодирования",
-                    comment: "Компенсирует задержку кодировщика путем добавления 960 отсчетов тишины в начало и последующей обрезки 3 кадров AAC. В основном предназначено для решения проблем синхронизации аудио и видео."),
+                    "target_format",
+                    "Целевой формат",
+                    SettingType.Combo,
+                    qaacAvailable ? "QAAC" : "AAC",
+                    "Экспорт",
+                    options: targetFormats),
 
                 new SettingField(
-                    "qaac_limiter",
-                    "Применить смарт-лимитер (--limiter)",
+                    "use_m4a_container",
+                    "Упаковать в контейнер (m4a)",
+                    SettingType.Checkbox,
+                    true,
+                    "Экспорт",
+                    comment: "Рекомендуется для корректного отображения длительности в плеерах",
+                    visibleIfKey: "target_format",
+                    visibleIfValues: new List<string> { "QAAC", "AAC", "ALAC" },
+                    requiresWarning: true,
+                    warningTitle: "ВНИМАНИЕ! АЛЯРМ! НЕ ТРОЖЬ!!!111",
+                    warningText: "Если вы отключите эту опцию, то плееры, проводник Windows или Telegram могут показывать неправильную длительность аудио (чаще всего - очень большую длительность вплоть до десятков часов).\n\nЭто лишь ошибка отображения — сам звук будет в полном порядке, а внутри файла ничего не сломано. Рекомендуется оставить упаковку включенной для вашего удобства и душевного спокойствия."),
+
+                // 2. Группа "Параметры кодирования"
+                new SettingField(
+                    "qaac_mode",
+                    "Режим кодирования QAAC",
+                    SettingType.Combo,
+                    "True VBR (-V)",
+                    "Экспорт:Параметры кодирования",
+                    options: new List<string>
+                    {
+                        "True VBR (-V)",
+                        "Constrained VBR (-v)",
+                        "ABR (-a)",
+                        "CBR (-c)",
+                        "HE AAC (--he)"
+                    },
+                    visibleIfKey: "target_format",
+                    visibleIfValues: new List<string> { "QAAC" }),
+
+                new SettingField(
+                    "qaac_quality",
+                    "Качество True VBR [0-127] (-V)",
+                    SettingType.Combo,
+                    "127",
+                    "Экспорт:Параметры кодирования",
+                    options: new List<string> { "0", "16", "32", "48", "64", "80", "90", "96", "112", "127" },
+                    comment: "Для LC профиля по умолчанию используется -V90",
+                    visibilityConditions: new List<SettingVisibilityCondition>
+                    {
+                        new("target_format", "QAAC"),
+                        new("qaac_mode", "True VBR (-V)")
+                    }),
+
+                new SettingField(
+                    "qaac_bitrate",
+                    "Битрейт AAC [кбит/с]",
+                    SettingType.Combo,
+                    "192k",
+                    "Экспорт:Параметры кодирования",
+                    options: new List<string> { "0 (Авто/Максимальный)", "64k", "96k", "128k", "160k", "192k", "224k", "256k", "320k" },
+                    comment: "Для режимов -a, -v, -c значение \"0\" означает наивысший доступный битрейт, который выбирается автоматически",
+                    visibilityConditions: new List<SettingVisibilityCondition>
+                    {
+                        new("target_format", "QAAC"),
+                        new("qaac_mode", new List<string> { "Constrained VBR (-v)", "ABR (-a)", "CBR (-c)", "HE AAC (--he)" })
+                    }),
+
+                new SettingField(
+                    "qaac_advanced_options",
+                    "Дополнительные параметры",
+                    SettingType.Expander,
+                    null,
+                    "Экспорт:Параметры кодирования",
+                    comment: "Тонкая настройка задержки и лимитера при кодировании QAAC",
+                    headerIconGlyph: "\uE713",
+                    visibleIfKey: "target_format",
+                    visibleIfValues: new List<string> { "QAAC" },
+                    hasToggleSwitch: false,
+                    childFields: new List<SettingField>
+                    {
+                        new SettingField(
+                            "qaac_no_delay",
+                            "Компенсировать задержку энкодера (--no-delay)",
+                            SettingType.Checkbox,
+                            false,
+                            "Экспорт:Параметры кодирования",
+                            comment: "Компенсирует задержку кодировщика путем добавления 960 отсчетов тишины в начало и последующей обрезки 3 кадров AAC. В основном предназначено для решения проблем синхронизации аудио и видео."),
+
+                        new SettingField(
+                            "qaac_limiter",
+                            "Применить смарт-лимитер (--limiter)",
+                            SettingType.Checkbox,
+                            false,
+                            "Экспорт:Параметры кодирования",
+                            comment: "Применяет интеллектуальный лимитер, который мягко ограничивает участки, где пиковый уровень превышает (или близок к) 0 dBFS.")
+                    }),
+
+                new SettingField(
+                    "bitrate",
+                    "Битрейт (кбит/с)",
+                    SettingType.Combo,
+                    "320k",
+                    "Экспорт:Параметры кодирования",
+                    options: new List<string> { "64k", "96k", "128k", "160k", "192k", "224k", "256k", "320k", "448k", "640k" },
+                    comment: "Для формата OGG (Vorbis) битрейт автоматически адаптируется под число каналов (до 224k для моно, до 500k для стерео)",
+                    visibleIfKey: "target_format",
+                    visibleIfValues: new List<string> { "MP3", "AAC", "OGG", "AC3", "EAC3", "DTS", "WMA", "OPUS", "ADPCM" }),
+
+                new SettingField(
+                    "compression",
+                    "Уровень сжатия FLAC (0-12)",
+                    SettingType.Combo,
+                    "5",
+                    "Экспорт:Параметры кодирования",
+                    options: Enumerable.Range(0, 13).Select(i => i.ToString()).ToList(),
+                    visibleIfKey: "target_format",
+                    visibleIfValues: new List<string> { "FLAC", "WavPack" }),
+
+                new SettingField(
+                    "wav_bit_depth",
+                    "Битность WAV",
+                    SettingType.Combo,
+                    "24-bit",
+                    "Экспорт:Параметры кодирования",
+                    options: WavBitDepths.Keys.ToList(),
+                    visibleIfKey: "target_format",
+                    visibleIfValues: new List<string> { "WAV" }),
+
+                // 3. Группа "Общие"
+                new SettingField(
+                    "delete_original",
+                    "Удалить исходный файл",
                     SettingType.Checkbox,
                     false,
-                    "Экспорт:Параметры кодирования",
-                    comment: "Применяет интеллектуальный лимитер, который мягко ограничивает участки, где пиковый уровень превышает (или близок к) 0 dBFS.")
-            }),
+                    "Общие")
+            };
+        }
+    }
 
-        new SettingField(
-            "bitrate",
-            "Битрейт (кбит/с)",
-            SettingType.Combo,
-            "320k",
-            "Экспорт:Параметры кодирования",
-            options: new List<string> { "64k", "96k", "128k", "160k", "192k", "224k", "256k", "320k", "448k", "640k" },
-            comment: "Для формата OGG (Vorbis) битрейт автоматически адаптируется под число каналов (до 224k для моно, до 500k для стерео)",
-            visibleIfKey: "target_format",
-            visibleIfValues: new List<string> { "MP3", "AAC", "OGG", "AC3", "EAC3", "DTS", "WMA", "OPUS", "ADPCM" }),
+    /// <summary>
+    /// Проверяет наличие рантайма QAAC (ишью 54): пункт формата скрывается без него.
+    /// Проверяется не только qaac64.exe, но и рантайм Apple Application Support
+    /// (QTfiles64/CoreAudioToolbox.dll) — как в ValidateQaacBundle: голый exe
+    /// без рантайма всё равно не соберёт формат, пункт скрывается.
+    /// </summary>
+    /// <returns>True, если qaac64.exe разрешается и комплект рантайма полный.</returns>
+    private bool IsQaacRuntimeAvailable()
+    {
+        try
+        {
+            string qaacPath = _pathManager.GetBinaryPath("qaac64");
+            if (string.IsNullOrWhiteSpace(qaacPath) || !File.Exists(qaacPath))
+            {
+                return false;
+            }
 
-        new SettingField(
-            "compression",
-            "Уровень сжатия FLAC (0-12)",
-            SettingType.Combo,
-            "5",
-            "Экспорт:Параметры кодирования",
-            options: Enumerable.Range(0, 13).Select(i => i.ToString()).ToList(),
-            visibleIfKey: "target_format",
-            visibleIfValues: new List<string> { "FLAC", "WavPack" }),
+            string? directory = Path.GetDirectoryName(qaacPath);
+            if (string.IsNullOrEmpty(directory))
+            {
+                return false;
+            }
 
-        new SettingField(
-            "wav_bit_depth",
-            "Битность WAV",
-            SettingType.Combo,
-            "24-bit",
-            "Экспорт:Параметры кодирования",
-            options: WavBitDepths.Keys.ToList(),
-            visibleIfKey: "target_format",
-            visibleIfValues: new List<string> { "WAV" }),
+            string[] runtimeFolders = { "QTfiles64", "QTFiles64", "QTFiles", "QTfiles" };
+            foreach (string folder in runtimeFolders)
+            {
+                if (File.Exists(Path.Combine(directory, folder, "CoreAudioToolbox.dll")))
+                {
+                    return true;
+                }
+            }
 
-        // 3. Группа "Общие"
-        new SettingField(
-            "delete_original",
-            "Удалить исходный файл",
-            SettingType.Checkbox,
-            false,
-            "Общие")
-    };
+            return File.Exists(Path.Combine(directory, "CoreAudioToolbox.dll"));
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     /// <summary>
     /// Выполняет конвертацию одного аудио- или видеофайла.

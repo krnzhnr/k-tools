@@ -141,10 +141,38 @@ public class SubtitleShiftNegativeCueTests
 
         // Assert.
         result.Status.Should().Be(ExecutionStatus.Succeeded);
-        string outputFile = Path.Combine(_tempDir.RootPath, "partial_shifted.srt");
+        string srtOutputFile = Path.Combine(_tempDir.RootPath, "partial_shifted.srt");
+        File.Exists(srtOutputFile).Should().BeTrue();
+        string srtOutputContent = File.ReadAllText(srtOutputFile);
+        srtOutputContent.Should().Contain("00:00:00,000 --> 00:00:01,000");
+        srtOutputContent.Should().Contain("Частичная");
+    }
+
+    /// <summary>
+    /// Проверяет, что частично ушедший в минус Dialogue сохраняется с ограничением начала нулём.
+    /// </summary>
+    [TestMethod]
+    public async Task ExecuteSingleAsync_PartiallyNegativeAssDialogue_ClampsStartToZero()
+    {
+        // Arrange.
+        string sourceFile = _tempDir!.CreateFile("partial.ass",
+            "[Script Info]\nTitle: Test\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Частичная\n");
+
+        // Act.
+        ExecutionResult result = await _script.ExecuteSingleAsync(
+            sourceFile,
+            BackwardSettings(2000),
+            _tempDir.RootPath,
+            (idx, tot, msg, pct, fps, bit) => { },
+            0,
+            1);
+
+        // Assert.
+        result.Status.Should().Be(ExecutionStatus.Succeeded);
+        string outputFile = Path.Combine(_tempDir.RootPath, "partial_shifted.ass");
         File.Exists(outputFile).Should().BeTrue();
         string outputContent = File.ReadAllText(outputFile);
-        outputContent.Should().Contain("00:00:00,000 --> 00:00:01,000");
+        outputContent.Should().Contain("Dialogue: 0,0:00:00.00,0:00:01.00,Default");
         outputContent.Should().Contain("Частичная");
     }
 }

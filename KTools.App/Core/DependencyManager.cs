@@ -64,6 +64,13 @@ public class DependencyManager : IDependencyManager
     private const int UpdateCheckHttpTimeoutSeconds = 10;
 
     /// <summary>
+    /// Минимальный интервал между событиями прогресса скачивания одной зависимости (ишью 141).
+    /// Дополняет дедупликацию и временное окно в DependencySetupViewModel: шторм событий
+    /// на каждый 8-КБ чанк не уходит дальше очереди диспетчера.
+    /// </summary>
+    private const int ProgressEventThrottleMs = 100;
+
+    /// <summary>
     /// Общий бюджет времени на версионные пробы (запуски процессов) внутри одной
     /// проверки обновлений. Закэшированные ответы почти бесплатны и в бюджет не упираются.
     /// </summary>
@@ -137,13 +144,21 @@ public class DependencyManager : IDependencyManager
 
     /// <summary>
     /// Инициализирует внутренний реестр зависимостей KTools.
+    /// Пины SHA-256 (ишью 84) заданы только для неизменяемых сторонних артефактов
+    /// (node, whisper): их содержимое фиксировано релизом апстрима и сверено с
+    /// официальными источниками. Архивы deps-v1 пересобираются каждым пушем в main
+    /// и nightly-сборка yt-dlp — мутабельные каналы: статический пин невозможен,
+    /// пропуск сверки для них фиксируется событием dependency.hash.skipped.
     /// </summary>
     private void InitializeRegistry()
     {
+        // Ишью 54: FFmpeg и QAAC — отдельные записи реестра. QAAC поставляется
+        // в составе архива FFmpeg (тот же tar.xz в ту же подпапку), но карточка,
+        // статус установки, версия и обновления у него свои.
         _registry.Add(new DependencyInfo
         {
             Key = "ffmpeg",
-            DisplayName = "FFmpeg + QAAC",
+            DisplayName = "FFmpeg",
             Description = "Кодирование аудио и видеодорожек",
             IconName = "video",
             Subfolder = "ffmpeg",
@@ -152,6 +167,20 @@ public class DependencyManager : IDependencyManager
             ArchiveName = "ffmpeg.tar.xz",
             VerifyBinary = "kt-ffmpeg.exe",
             IsRequired = true
+        });
+
+        _registry.Add(new DependencyInfo
+        {
+            Key = "qaac",
+            DisplayName = "QAAC",
+            Description = "Кодирование Apple AAC через qaac64 (рантайм Apple Application Support, поставляется в архиве FFmpeg)",
+            IconName = "audio",
+            Subfolder = "ffmpeg",
+            SizeMb = 471.4,
+            ArchiveSizeMb = 122.0,
+            ArchiveName = "ffmpeg.tar.xz",
+            VerifyBinary = "qaac64.exe",
+            IsRequired = false
         });
 
         _registry.Add(new DependencyInfo
@@ -222,6 +251,9 @@ public class DependencyManager : IDependencyManager
             ArchiveName = "yt-dlp.exe",
             VerifyBinary = "yt-dlp.exe",
             IsRequired = false,
+            // Ишью 84: nightly-канал осознанно мутабельный (rolling): статический пин невозможен.
+            // Эффективная фиксация версии — в настройках (Updates/YtDlpInstalledVersion после
+            // установки) с фоновой проверкой и автообновлением; пропуск сверки логируется.
             CustomDownloadUrl = "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp.exe",
             IsRawExecutable = true
         });
@@ -239,7 +271,9 @@ public class DependencyManager : IDependencyManager
             VerifyBinary = "node.exe",
             IsRequired = false,
             CustomDownloadUrl = "https://nodejs.org/dist/v22.11.0/node-v22.11.0-win-x64.zip",
-            StripTopLevelFolder = true
+            StripTopLevelFolder = true,
+            // Ишью 84: неизменяемый апстрим-артефакт, хеш из официального SHASUMS256.txt (nodejs.org/dist).
+            Sha256 = "905373a059aecaf7f48c1ce10ffbd5334457ca00f678747f19db5ea7d256c236"
         });
 
         _registry.Add(new DependencyInfo
@@ -255,7 +289,9 @@ public class DependencyManager : IDependencyManager
             VerifyBinary = "whisper-cli.exe",
             IsRequired = false,
             CustomDownloadUrl = "https://github.com/ggml-org/whisper.cpp/releases/download/b5130/whisper-bin-x64.zip",
-            StripTopLevelFolder = true
+            StripTopLevelFolder = true,
+            // Ишью 84: неизменяемый ассет релиза b5130, хеш из digest официального GitHub API.
+            Sha256 = "f9ec6c52a2e949b62ab51fa21d0d497958f9e41c3010c157c4e42932d5316f3c"
         });
 
         _registry.Add(new DependencyInfo
@@ -271,7 +307,9 @@ public class DependencyManager : IDependencyManager
             VerifyBinary = "whisper-cli.exe",
             IsRequired = false,
             CustomDownloadUrl = "https://github.com/ggml-org/whisper.cpp/releases/download/b5130/whisper-cublas-12.4.0-bin-x64.zip",
-            StripTopLevelFolder = true
+            StripTopLevelFolder = true,
+            // Ишью 84: неизменяемый ассет релиза b5130, хеш из digest официального GitHub API.
+            Sha256 = "af520ddd034d985b55dfeea3e465ed93653ba2aee1a55e865033edc548c272a7"
         });
     }
 
@@ -558,6 +596,28 @@ public class DependencyManager : IDependencyManager
                     .With("FileName", LogProps.FileName(normalized)));
         }
 
+        // Ишью 54: валидация комплекта QAAC при ручном пути. QAAC не работает без
+        // рантайма Apple Application Support рядом с qaac64.exe — неполный комплект
+        // отклоняется с понятной ошибкой, настройка не сохраняется.
+        string? bundleError = ValidateQaacBundle(dep.Key, normalized);
+        if (bundleError != null)
+        {
+            _logService.Write(
+                "dependency.binary_source.incomplete_bundle",
+                LogLevel.Warning,
+                LogStatus.Failed,
+                $"Свой путь для '{dep.DisplayName}' отклонён: комплект рантайма неполный",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("FileName", LogProps.FileName(normalized))
+                    .With("ErrorCode", "BINARY_SOURCE_INCOMPLETE"));
+            return PersistenceResult.Failed(
+                PersistenceErrorCodes.InvalidPath,
+                bundleError,
+                null);
+        }
+
         PersistenceResult stored = PersistenceResult.Normalize(
             _settingsManager.SetSetting(BinarySourceSettingsGroup, dep.Key + ".Path", normalized));
         if (stored.IsFailure)
@@ -584,6 +644,50 @@ public class DependencyManager : IDependencyManager
         RefreshAllStatuses();
         StatusChanged?.Invoke(key, GetStatus(key));
         return stored;
+    }
+
+    /// <summary>
+    /// Проверяет полноту комплекта QAAC для пути, указанного вручную (ишью 54).
+    /// Для остальных зависимостей всегда возвращает null (валидация не требуется).
+    /// </summary>
+    /// <param name="key">Ключ зависимости в реестре.</param>
+    /// <param name="normalizedPath">Нормализованный абсолютный путь к исполняемому файлу.</param>
+    /// <returns>Текст ошибки для пользователя или null, если комплект полный.</returns>
+    private static string? ValidateQaacBundle(string key, string normalizedPath)
+    {
+        if (!key.Equals("qaac", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        string fileName = Path.GetFileName(normalizedPath);
+        if (!fileName.StartsWith("qaac", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Выбранный файл не похож на QAAC: ожидается qaac64.exe из комплекта с рантаймом Apple Application Support.";
+        }
+
+        string? directory = Path.GetDirectoryName(normalizedPath);
+        if (string.IsNullOrEmpty(directory))
+        {
+            return "Неполный комплект QAAC: рядом с qaac64.exe отсутствует рантайм Apple Application Support (QTfiles64/CoreAudioToolbox.dll).";
+        }
+
+        // Рантайм Apple лежит в подпапке QTfiles64 (варианты регистра) либо рядом с exe.
+        string[] runtimeFolders = { "QTfiles64", "QTFiles64", "QTFiles", "QTfiles" };
+        foreach (string folder in runtimeFolders)
+        {
+            if (File.Exists(Path.Combine(directory, folder, "CoreAudioToolbox.dll")))
+            {
+                return null;
+            }
+        }
+
+        if (File.Exists(Path.Combine(directory, "CoreAudioToolbox.dll")))
+        {
+            return null;
+        }
+
+        return "Неполный комплект QAAC: рядом с qaac64.exe отсутствует рантайм Apple Application Support (QTfiles64/CoreAudioToolbox.dll).";
     }
 
     /// <summary>
@@ -1478,8 +1582,10 @@ public class DependencyManager : IDependencyManager
                 ? dep.CustomDownloadUrl
                 : $"{DepsBaseUrl}/{dep.ArchiveName}";
 
-            // Для компонентов Whisper динамически получаем актуальный URL релиза с бинарными сборками, если доступен
-            if (key.StartsWith("whisper_", StringComparison.OrdinalIgnoreCase))
+            // Для компонентов Whisper без пина хеша динамически получаем актуальный URL
+            // релиза с бинарными сборками, если доступен. Записи с заданным Sha256 качают
+            // строго pinned-URL из реестра (ишью 84: детерминизм и проверяемость поставки).
+            if (key.StartsWith("whisper_", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(dep.Sha256))
             {
                 string resolvedUrl = await ResolveWhisperDownloadUrlAsync(key, dep.ArchiveName, downloadUrl);
                 if (!string.IsNullOrEmpty(resolvedUrl))
@@ -1517,6 +1623,10 @@ public class DependencyManager : IDependencyManager
                     var stopwatch = Stopwatch.StartNew();
                     long lastBytesRead = 0;
                     var lastSpeedUpdate = DateTime.UtcNow;
+                    // Троттлинг источника прогресса (ишью 141): событие уходит только при смене
+                    // процента и не чаще окна; кэш _downloadProgress обновляется всегда.
+                    int lastFiredProgressPercent = -1;
+                    int lastFiredProgressTick = Environment.TickCount;
 
                     var token = downloadToken;
 
@@ -1535,7 +1645,17 @@ public class DependencyManager : IDependencyManager
                             {
                                 _downloadProgress[key] = pct;
                             }
-                            ProgressChanged?.Invoke(key, pct);
+
+                            // Временное окно поверх дедупликации: событие при смене процента
+                            // и не чаще раза в 100 мс; финальные 100% уходят всегда.
+                            // Дедупликация и второе окно живут в DependencySetupViewModel.
+                            if (pct != lastFiredProgressPercent
+                                && (pct >= 100 || unchecked(Environment.TickCount - lastFiredProgressTick) >= ProgressEventThrottleMs))
+                            {
+                                lastFiredProgressPercent = pct;
+                                lastFiredProgressTick = Environment.TickCount;
+                                ProgressChanged?.Invoke(key, pct);
+                            }
                         }
 
                         // Расчет и отправка скорости скачивания раз в секунду
@@ -1765,6 +1885,11 @@ public class DependencyManager : IDependencyManager
                             .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
                             .With("FileName", LogProps.FileName(setupPath))
                             .With("IsAdmin", true));
+                    // Ишью 84: повышение прав здесь обосновано и сохранено осознанно.
+                    // Официальный установщик декодеров пишет DirectShow-фильтры в System32/SysWOW64
+                    // и разделы HKLM — без администратора установка невозможна. Запуск строго
+                    // по явному действию пользователя на странице «Компоненты», событие логируется
+                    // с IsAdmin. Целостность архива перед запуском уже сверена по Sha256 выше.
                     var startInfo = new ProcessStartInfo
                     {
                         FileName = setupPath,
@@ -2247,6 +2372,9 @@ public class DependencyManager : IDependencyManager
                                 .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
                                 .With("FileName", LogProps.FileName(exePath))
                                 .With("IsAdmin", true));
+                        // Ишью 84: повышение прав обосновано — официальный деинсталлятор чистит
+                        // системные фильтры и реестр HKLM. Запуск только по явному действию
+                        // пользователя (удаление компонента), событие логируется с IsAdmin.
                         var startInfo = new ProcessStartInfo
                         {
                             FileName = exePath,
@@ -2370,6 +2498,10 @@ public class DependencyManager : IDependencyManager
                             .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
                             .With("FileName", LogProps.FileName(tempBatPath))
                             .With("IsAdmin", true));
+                    // Ишью 84: повышение прав обосновано — резервная чистка системных фильтров
+                    // (System32/SysWOW64) и веток HKLM без официального деинсталлятора.
+                    // Запуск только по явному действию пользователя, скрипт генерируется
+                    // локально (не скачивается), событие логируется с IsAdmin.
                     var startInfo = new ProcessStartInfo
                     {
                         FileName = "cmd.exe",
@@ -2721,55 +2853,67 @@ public class DependencyManager : IDependencyManager
                         // с общим бюджетом времени; закэшированное не перезапрашивается.
                         var versionProbeWatch = Stopwatch.StartNew();
 
-                        // Проверяем FFmpeg (+ QAAC): обновление доступно, если отличается версия FFmpeg или версия QAAC
-                        if (IsInstalled("ffmpeg"))
+                        // Проверяем FFmpeg и QAAC раздельно (ишью 54): обновление доступно,
+                        // если отличается версия соответствующего компонента
+                        bool ffmpegInstalled = IsInstalled("ffmpeg");
+                        bool qaacInstalled = IsInstalled("qaac");
+                        if (ffmpegInstalled || qaacInstalled)
                         {
                             bool ffmpegUpdate = false;
-                            string localFfmpegVer = (await GetInstalledVersionWithinBudgetAsync("ffmpeg", versionProbeWatch)).TrimStart('v', 'V').Trim();
-                            if (remoteVersions.TryGetValue("ffmpeg", out var remoteFfmpeg) &&
-                                !string.IsNullOrEmpty(localFfmpegVer))
+                            if (ffmpegInstalled)
                             {
-                                string cleanRemoteFfmpeg = remoteFfmpeg.TrimStart('v', 'V').Trim();
-                                if (!cleanRemoteFfmpeg.Equals(localFfmpegVer, StringComparison.OrdinalIgnoreCase))
+                                string localFfmpegVer = (await GetInstalledVersionWithinBudgetAsync("ffmpeg", versionProbeWatch)).TrimStart('v', 'V').Trim();
+                                if (remoteVersions.TryGetValue("ffmpeg", out var remoteFfmpeg) &&
+                                    !string.IsNullOrEmpty(localFfmpegVer))
                                 {
-                                    ffmpegUpdate = true;
-                                    _logService.Write(
-                                    "dependency.update.available",
-                                    LogLevel.Info,
-                                    LogStatus.Changed,
-                                    $"Обнаружена новая версия FFmpeg: удалённая {LogRedactor.CompactSafeToken(remoteFfmpeg)}, локальная {LogRedactor.CompactSafeToken(localFfmpegVer)}",
-                                    source: SourceName,
-                                    properties: LogProps
-                                        .Create("Key", "ffmpeg")
-                                        .With("Version", LogRedactor.CompactSafeToken(remoteFfmpeg)));
-                                }
-                            }
-
-                            string localQaacVer = (await GetInstalledVersionWithinBudgetAsync("qaac", versionProbeWatch)).TrimStart('v', 'V').Trim();
-                            if (remoteVersions.TryGetValue("qaac", out var remoteQaac) &&
-                                !string.IsNullOrEmpty(localQaacVer))
-                            {
-                                string cleanRemoteQaac = remoteQaac.TrimStart('v', 'V').Trim();
-                                if (!cleanRemoteQaac.Equals(localQaacVer, StringComparison.OrdinalIgnoreCase))
-                                {
-                                    ffmpegUpdate = true;
-                                    _logService.Write(
+                                    string cleanRemoteFfmpeg = remoteFfmpeg.TrimStart('v', 'V').Trim();
+                                    if (!cleanRemoteFfmpeg.Equals(localFfmpegVer, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        ffmpegUpdate = true;
+                                        _logService.Write(
                                         "dependency.update.available",
                                         LogLevel.Info,
                                         LogStatus.Changed,
-                                        $"Обнаружена новая версия QAAC: удалённая {LogRedactor.CompactSafeToken(remoteQaac)}, локальная {LogRedactor.CompactSafeToken(localQaacVer)}",
+                                        $"Обнаружена новая версия FFmpeg: удалённая {LogRedactor.CompactSafeToken(remoteFfmpeg)}, локальная {LogRedactor.CompactSafeToken(localFfmpegVer)}",
                                         source: SourceName,
                                         properties: LogProps
-                                            .Create("Key", "qaac")
-                                            .With("Version", LogRedactor.CompactSafeToken(remoteQaac)));
+                                            .Create("Key", "ffmpeg")
+                                            .With("Version", LogRedactor.CompactSafeToken(remoteFfmpeg)));
+                                    }
+                                }
+                            }
+
+                            bool qaacUpdate = false;
+                            if (qaacInstalled)
+                            {
+                                string localQaacVer = (await GetInstalledVersionWithinBudgetAsync("qaac", versionProbeWatch)).TrimStart('v', 'V').Trim();
+                                if (remoteVersions.TryGetValue("qaac", out var remoteQaac) &&
+                                    !string.IsNullOrEmpty(localQaacVer))
+                                {
+                                    string cleanRemoteQaac = remoteQaac.TrimStart('v', 'V').Trim();
+                                    if (!cleanRemoteQaac.Equals(localQaacVer, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        qaacUpdate = true;
+                                        _logService.Write(
+                                            "dependency.update.available",
+                                            LogLevel.Info,
+                                            LogStatus.Changed,
+                                            $"Обнаружена новая версия QAAC: удалённая {LogRedactor.CompactSafeToken(remoteQaac)}, локальная {LogRedactor.CompactSafeToken(localQaacVer)}",
+                                            source: SourceName,
+                                            properties: LogProps
+                                                .Create("Key", "qaac")
+                                                .With("Version", LogRedactor.CompactSafeToken(remoteQaac)));
+                                    }
                                 }
                             }
 
                             lock (_updatesAvailable)
                             {
                                 _updatesAvailable["ffmpeg"] = ffmpegUpdate;
+                                _updatesAvailable["qaac"] = qaacUpdate;
                             }
                             StatusChanged?.Invoke("ffmpeg", GetStatus("ffmpeg"));
+                            StatusChanged?.Invoke("qaac", GetStatus("qaac"));
                         }
 
                         // Проверяем остальные зависимости из манифеста
@@ -3173,7 +3317,7 @@ public class DependencyManager : IDependencyManager
                     .With("HostLabel", "api.github.com"));
 
             // Ищем последний релиз в ggml-org/whisper.cpp, содержащий бинарные сборки
-            var (latestTag, _) = await FindLatestWhisperReleaseWithAssetsAsync();
+            var (latestTag, latestAssets) = await FindLatestWhisperReleaseWithAssetsAsync();
             if (string.IsNullOrEmpty(latestTag))
             {
                 _logService.Write(
@@ -3223,6 +3367,9 @@ public class DependencyManager : IDependencyManager
             {
                 if (IsInstalled(wKey))
                 {
+                    // Ишью 84: перед скачиванием освежаем пин хеша из digest свежего релиза,
+                    // чтобы сверка проверяла именно новое содержимое, а не старый релиз.
+                    RefreshRegistrySha256FromAssets(wKey, latestAssets);
                     lock (_updatesAvailable) { _updatesAvailable[wKey] = true; }
                     _logService.Write(
                         "dependency.update.install_started",
@@ -3339,6 +3486,65 @@ public class DependencyManager : IDependencyManager
         }
 
         return (string.Empty, null);
+    }
+
+    /// <summary>
+    /// Освежает пин SHA-256 записи реестра из digest свежего релиза апстрима (ишью 84).
+    /// Имя ассета обязано совпадать с <see cref="DependencyInfo.ArchiveName"/>, иначе пин не трогается.
+    /// </summary>
+    /// <param name="key">Ключ зависимости в реестре.</param>
+    /// <param name="assets">Клонированный массив ассетов релиза GitHub (может быть null).</param>
+    private void RefreshRegistrySha256FromAssets(string key, JsonElement? assets)
+    {
+        if (assets is not { ValueKind: JsonValueKind.Array } assetsArray)
+        {
+            return;
+        }
+
+        var dep = _registry.FirstOrDefault(d => d.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+        if (dep == null || string.IsNullOrWhiteSpace(dep.ArchiveName))
+        {
+            return;
+        }
+
+        foreach (var asset in assetsArray.EnumerateArray())
+        {
+            string name = asset.TryGetProperty("name", out var nameProp)
+                ? (nameProp.GetString() ?? string.Empty)
+                : string.Empty;
+            if (!string.Equals(name, dep.ArchiveName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string digest = asset.TryGetProperty("digest", out var digestProp)
+                ? (digestProp.GetString() ?? string.Empty)
+                : string.Empty;
+            const string prefix = "sha256:";
+            if (digest.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                digest = digest[prefix.Length..];
+            }
+
+            digest = digest.Trim();
+            if (string.IsNullOrWhiteSpace(digest))
+            {
+                return;
+            }
+
+            dep.Sha256 = digest;
+            _logService.Write(
+                "dependency.hash.repinned",
+                LogLevel.Debug,
+                LogStatus.Changed,
+                $"Пин хеша зависимости '{dep.Key}' освежён из свежего релиза апстрима",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("FileName", LogProps.FileName(dep.ArchiveName))
+                    .With("Fingerprint", LogProps.Fingerprint(digest)));
+            return;
+        }
     }
 
     /// <summary>

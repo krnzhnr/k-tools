@@ -283,11 +283,11 @@ internal static class FfmpegTestHost
 
     private static string? LocateRepoBin()
     {
-        // От каталога тестового рантайма идём вверх до KTools.sln — там рядом папка bin.
+        // От каталога тестового рантайма идём вверх до KTools.slnx — там рядом папка bin.
         string? dir = AppContext.BaseDirectory;
         for (int i = 0; i < 12 && dir != null; i++)
         {
-            if (File.Exists(Path.Combine(dir, "KTools.sln")))
+            if (File.Exists(Path.Combine(dir, "KTools.slnx")) || File.Exists(Path.Combine(dir, "KTools.sln")))
             {
                 string bin = Path.Combine(dir, "bin");
                 return Directory.Exists(bin) ? bin : null;

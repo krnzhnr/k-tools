@@ -137,9 +137,12 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
 
         // Lookahead и multipass обслуживают rate control, которого в lossless нет
         // (фиксированный constqp с qp 0), поэтому в нём они только замедляют кодирование.
+        // Дефолты сознательно умеренные (8/qres): lookahead 32 и fullres на старых
+        // и малопамятных GPU приводят к нехватке видеопамяти; владельцы новых карт
+        // при желании поднимают значения вручную, флаговая схема их поддерживает.
         if (!context.IsLossless)
         {
-            int lookahead = GetSettingValue(settings, "nv_lookahead", 32);
+            int lookahead = GetSettingValue(settings, "nv_lookahead", 8);
             if (lookahead > 0)
             {
                 args.AddRange(new[] { "-rc-lookahead", Math.Clamp(lookahead, 0, 32).ToString() });
@@ -167,7 +170,7 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
                 args.AddRange(new[] { "-temporal-aq", "0" });
             }
 
-            string multipass = GetSettingValue(settings, "nv_multipass", "fullres");
+            string multipass = GetSettingValue(settings, "nv_multipass", "qres");
             if (!string.IsNullOrEmpty(multipass))
             {
                 args.AddRange(new[] { "-multipass", multipass });
@@ -194,6 +197,14 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
     protected List<SettingField> GetCommonNvencSettings(IHardwareCapabilityCache? hardwareCache = null, Dictionary<string, object>? currentSettings = null)
     {
         bool temporalAqSupported = hardwareCache?.IsNvencTemporalAqSupported ?? true;
+
+        // Caps-гейт по поколению (ишью #115): отсутствие Temporal AQ — признак старого
+        // поколения NVENC/low-VRAM, где тяжёлые lookahead/multipass валят кодирование.
+        // Таким картам предлагаются минимальные дефолты (выключено), новым — умеренные
+        // (8/qres): полный 32/fullres доступен вручную и флагово не ограничен.
+        bool legacyGpu = !temporalAqSupported;
+        int lookaheadDefault = legacyGpu ? 0 : 8;
+        string multipassDefault = legacyGpu ? MultipassOptions[0] : "qres";
 
         var temporalAqDisableConditions = new List<SettingDisableCondition>
         {
@@ -418,9 +429,9 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
                 "nv_lookahead",
                 "Глубина lookahead",
                 SettingType.Int,
-                32,
+                lookaheadDefault,
                 "Видео:Расширенные параметры",
-                comment: "Число кадров предпросмотра для rate control (0 — выключено; большие значения требуют больше видеопамяти)",
+                comment: "Число кадров предпросмотра для rate control (0 — выключено; большие значения требуют больше видеопамяти, на старых GPU оставляйте 0–8)",
                 column: 0,
                 colSpan: 1,
                 disableConditions: new List<SettingDisableCondition>
@@ -434,10 +445,10 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
                 "nv_multipass",
                 "Двухпроходный режим",
                 SettingType.Combo,
-                "fullres",
+                multipassDefault,
                 "Видео:Расширенные параметры",
                 options: MultipassOptions,
-                comment: "Двухпроходный rate control (qres — четверть разрешения, fullres — полное; fullres требует больше видеопамяти)",
+                comment: "Двухпроходный rate control (qres — четверть разрешения, fullres — полное; fullres требует новое поколение GPU и больше видеопамяти)",
                 column: 1,
                 colSpan: 1,
                 disableConditions: new List<SettingDisableCondition>

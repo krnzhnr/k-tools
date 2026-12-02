@@ -55,7 +55,7 @@ public class ScriptSettingsKeywordListTests
             var dir = new DirectoryInfo(start);
             while (dir != null)
             {
-                if (File.Exists(Path.Combine(dir.FullName, "KTools.sln")))
+                if (File.Exists(Path.Combine(dir.FullName, "KTools.slnx")) || File.Exists(Path.Combine(dir.FullName, "KTools.sln")))
                 {
                     string path = Path.Combine(
                         dir.FullName, "KTools.App", "UI", "Controls", "ScriptSettingsControl.xaml.cs");
@@ -72,6 +72,6 @@ public class ScriptSettingsKeywordListTests
         }
 
         throw new FileNotFoundException(
-            "Не удалось найти исходник ScriptSettingsControl.xaml.cs от корня с KTools.sln.");
+            "Не удалось найти исходник ScriptSettingsControl.xaml.cs от корня с KTools.slnx.");
     }
 }

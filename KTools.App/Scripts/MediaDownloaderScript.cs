@@ -325,20 +325,25 @@ public sealed class MediaDownloaderScript : AbstractScript
             {
                 case "MP3 (320k)":
                     args.Add("--extract-audio");
-                    args.Add("--audio-format mp3");
-                    args.Add("--audio-quality 0");
+                    args.Add("--audio-format");
+                    args.Add("mp3");
+                    args.Add("--audio-quality");
+                    args.Add("0");
                     break;
                 case "M4A (AAC)":
                     args.Add("--extract-audio");
-                    args.Add("--audio-format m4a");
+                    args.Add("--audio-format");
+                    args.Add("m4a");
                     break;
                 case "FLAC":
                     args.Add("--extract-audio");
-                    args.Add("--audio-format flac");
+                    args.Add("--audio-format");
+                    args.Add("flac");
                     break;
                 case "Opus":
                     args.Add("--extract-audio");
-                    args.Add("--audio-format opus");
+                    args.Add("--audio-format");
+                    args.Add("opus");
                     break;
                 default:
                     break;
@@ -348,12 +353,15 @@ public sealed class MediaDownloaderScript : AbstractScript
         {
             if (videoContainer.Equals("MP4", StringComparison.OrdinalIgnoreCase))
             {
-                args.Add("--merge-output-format mp4");
-                args.Add("--remux-video mp4");
+                args.Add("--merge-output-format");
+                args.Add("mp4");
+                args.Add("--remux-video");
+                args.Add("mp4");
             }
             else if (videoContainer.Equals("MKV", StringComparison.OrdinalIgnoreCase))
             {
-                args.Add("--merge-output-format mkv");
+                args.Add("--merge-output-format");
+                args.Add("mkv");
             }
         }
 
@@ -379,9 +387,21 @@ public sealed class MediaDownloaderScript : AbstractScript
                 args.Add("--embed-subs");
                 if (!videoContainer.Equals("MP4", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (!args.Contains("--merge-output-format mkv"))
+                    // Пара флаг+значение лежит двумя argv (ишью #82), поэтому glued-проверка
+                    // Contains здесь не сработала бы и дала бы дубль флага.
+                    bool hasMergeMkv = false;
+                    for (int i = 0; i + 1 < args.Count; i++)
                     {
-                        args.Add("--merge-output-format mkv");
+                        if (args[i] == "--merge-output-format" && args[i + 1] == "mkv")
+                        {
+                            hasMergeMkv = true;
+                            break;
+                        }
+                    }
+                    if (!hasMergeMkv)
+                    {
+                        args.Add("--merge-output-format");
+                        args.Add("mkv");
                     }
                 }
             }

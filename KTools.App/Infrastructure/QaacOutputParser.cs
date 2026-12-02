@@ -11,23 +11,50 @@ namespace KTools_App.Infrastructure;
 /// </summary>
 public static class QaacOutputParser
 {
-    // Регулярное выражение для извлечения процента и скорости (например, " 12.5% [14.2x]")
+    // Регулярное выражение для извлечения процента и скорости (например, "12.5% [14.2x]",
+    // в русской локали десятичная запятая: "12,5% [14,2x]"). Разделитель перед ETA не трогаем.
     private static readonly Regex ProgressRegex = new(
-        @"^\s*([\d\.]+)%\s*(?:\[([\d\.]+)x\])?",
+        @"^\s*(\d+(?:[.,]\d+)?)%\s*(?:\[(\d+(?:[.,]\d+)?)x\])?",
         RegexOptions.Compiled
     );
 
-    // Регулярное выражение для извлечения времени и скорости (например, " 0:11.413 (104.7x)")
+    // Регулярное выражение для извлечения времени и скорости (например, " 0:11.413 (104.7x)",
+    // в русской локали " 0:11,413 (104,7x)").
     private static readonly Regex TimeRegex = new(
-        @"^\s*(?:(\d+):)?(\d+):(\d+)(?:\.(\d+))?\s*\(([\d\.]+)x\)",
+        @"^\s*(?:(\d+):)?(\d+):(\d+)(?:[.,](\d+))?\s*\((\d+(?:[.,]\d+)?)x\)",
         RegexOptions.Compiled
     );
 
-    // Регулярное выражение для нового формата (например, "[100.0%] 0:05.000/0:05.000 (161.3x), ETA 0:00.000")
+    // Регулярное выражение для нового формата (например, "[100.0%] 0:05.000/0:05.000 (161.3x), ETA 0:00.000").
     private static readonly Regex NewFormatRegex = new(
-        @"\[([\d\.]+)%\]\s*(?:(?:(\d+):)?(\d+):(\d+)(?:\.(\d+))?)?/(?:(?:(\d+):)?(\d+):(\d+)(?:\.(\d+))?)?\s*\(([\d\.]+)x\)(?:,\s*ETA\s*([\d\:\.]+))?",
+        @"\[(\d+(?:[.,]\d+)?)%\]\s*(?:(?:(\d+):)?(\d+):(\d+)(?:[.,](\d+))?)?/(?:(?:(\d+):)?(\d+):(\d+)(?:[.,](\d+))?)?\s*\((\d+(?:[.,]\d+)?)x\)(?:,\s*ETA\s*([\d\:\.,]+))?",
         RegexOptions.Compiled
     );
+
+    /// <summary>
+    /// Разбирает десятичное число с точкой или запятой (ишью #113): русская локаль
+    /// отдаёт «12,5» и «104,7x». Тысячных разделителей в выводе QAAC нет,
+    /// поэтому запятая однозначно трактуется как десятичная.
+    /// </summary>
+    private static double ParseDecimal(string value)
+    {
+        return double.Parse(
+            value.Replace(',', '.'),
+            System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Безопасный вариант <see cref="ParseDecimal"/> для необязательных значений.
+    /// </summary>
+    private static bool TryParseDecimal(string value, out double result)
+    {
+        return double.TryParse(
+            value.Replace(',', '.'),
+            System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture,
+            out result);
+    }
 
     /// <summary>
     /// Парсит отдельную строку вывода QAAC и извлекает метрики прогресса.
@@ -45,20 +72,12 @@ public static class QaacOutputParser
         {
             try
             {
-                double percent = double.Parse(
-                    matchNew.Groups[1].Value,
-                    System.Globalization.NumberStyles.Any,
-                    System.Globalization.CultureInfo.InvariantCulture
-                );
+                double percent = ParseDecimal(matchNew.Groups[1].Value);
                 percent = Math.Min(Math.Max(percent, 0.0), 100.0);
 
                 double? speed = null;
                 if (matchNew.Groups[10].Success &&
-                    double.TryParse(
-                        matchNew.Groups[10].Value,
-                        System.Globalization.NumberStyles.Any,
-                        System.Globalization.CultureInfo.InvariantCulture,
-                        out double speedVal))
+                    TryParseDecimal(matchNew.Groups[10].Value, out double speedVal))
                 {
                     speed = speedVal;
                 }
@@ -118,20 +137,12 @@ public static class QaacOutputParser
         {
             try
             {
-                double percent = double.Parse(
-                    matchProgress.Groups[1].Value,
-                    System.Globalization.NumberStyles.Any,
-                    System.Globalization.CultureInfo.InvariantCulture
-                );
+                double percent = ParseDecimal(matchProgress.Groups[1].Value);
                 percent = Math.Min(Math.Max(percent, 0.0), 100.0);
 
                 double? speed = null;
                 if (matchProgress.Groups[2].Success &&
-                    double.TryParse(
-                        matchProgress.Groups[2].Value,
-                        System.Globalization.NumberStyles.Any,
-                        System.Globalization.CultureInfo.InvariantCulture,
-                        out double speedVal))
+                    TryParseDecimal(matchProgress.Groups[2].Value, out double speedVal))
                 {
                     speed = speedVal;
                 }
@@ -186,11 +197,7 @@ public static class QaacOutputParser
 
                 double? speed = null;
                 if (matchTime.Groups[5].Success &&
-                    double.TryParse(
-                        matchTime.Groups[5].Value,
-                        System.Globalization.NumberStyles.Any,
-                        System.Globalization.CultureInfo.InvariantCulture,
-                        out double speedVal))
+                    TryParseDecimal(matchTime.Groups[5].Value, out double speedVal))
                 {
                     speed = speedVal;
                 }

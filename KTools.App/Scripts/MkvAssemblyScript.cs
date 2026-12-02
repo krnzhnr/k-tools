@@ -515,7 +515,8 @@ public sealed class MkvAssemblyScript(
             };
             if (!string.IsNullOrWhiteSpace(audioTitle))
             {
-                audioArgs.AddRange((string[])["--track-name", $"\"0:{audioTitle}\""]);
+                // Сырой заголовок без ручных кавычек: квотирование выполняет CliArgument в раннере.
+                audioArgs.AddRange((string[])["--track-name", $"0:{audioTitle}"]);
             }
             mkvInputs.Add(new MkvInputSource(audioPaths[i], audioArgs));
         }
@@ -524,6 +525,41 @@ public sealed class MkvAssemblyScript(
         // Порядок: надписи, полные, прочие. Флаги default/forced получают надписи
         // (первые из них), остальные дорожки добавляются без флагов.
         // Надписи получают отдельный заголовок из настроек.
+        // Дубли заголовков разрешаются по образцу №62: занятый заголовок уходит
+        // с числовым суффиксом (_1, _2), существующая дорожка не перезаписывается.
+        var usedSubsTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (subsTracks.Count > 0)
+        {
+            try
+            {
+                var probedStructure = await _mediaProbeService.ProbeAsync(filePath, cancellationToken);
+                if (probedStructure != null)
+                {
+                    foreach (var probedTrack in probedStructure.Tracks)
+                    {
+                        if (probedTrack.TrackType.Equals("subtitles", StringComparison.OrdinalIgnoreCase)
+                            && !string.IsNullOrWhiteSpace(probedTrack.Name))
+                        {
+                            usedSubsTitles.Add(probedTrack.Name.Trim());
+                        }
+                    }
+                }
+            }
+            catch (System.Exception ex)
+            {
+                _logService.Write(
+                    "script.mkv_assembly.subs_probe_failed",
+                    LogLevel.Debug,
+                    LogStatus.Skipped,
+                    "Встроенные заголовки субтитров не прочитаны, контроль дублей идёт только по добавляемым дорожкам",
+                    ex,
+                    Name,
+                    properties: LogProps
+                        .Create("InputName", LogProps.FileName(filePath))
+                        .With("ErrorCode", "SUBS_TITLES_PROBE_FAILED"));
+            }
+        }
+
         bool signsDefaultAssigned = false;
         for (int i = 0; i < subsTracks.Count; i++)
         {
@@ -532,7 +568,27 @@ public sealed class MkvAssemblyScript(
             {
                 signsDefaultAssigned = true;
             }
-            string trackTitle = subsTracks[i].Role == MuxSubsRole.Signs ? subsSignsTitle : subsFullTitle;
+            string requestedTitle = subsTracks[i].Role == MuxSubsRole.Signs ? subsSignsTitle : subsFullTitle;
+            // Сырое значение без санитизации (ишью #85): кавычки держит CliArgument,
+            // здесь только разрешение дублей по образцу №62.
+            string trackTitle = ResolveUniqueSubsTitleRaw(requestedTitle, usedSubsTitles);
+            if (!string.IsNullOrEmpty(trackTitle))
+            {
+                usedSubsTitles.Add(trackTitle);
+            }
+            if (!trackTitle.Equals(requestedTitle ?? string.Empty, StringComparison.Ordinal))
+            {
+                _logService.Write(
+                    "script.mkv_assembly.subs_title_conflict",
+                    LogLevel.Warning,
+                    LogStatus.Changed,
+                    $"Дорожка субтитров с заголовком '{requestedTitle}' уже есть в сборке, применён заголовок '{trackTitle}'",
+                    source: Name,
+                    properties: LogProps
+                        .Create("Key", subsTracks[i].Role == MuxSubsRole.Signs ? "subs_signs_title" : "subs_full_title")
+                        .With("Value", trackTitle)
+                        .With("OutputName", LogProps.FileName(filePath)));
+            }
             var subsArgs = new List<string>
             {
                 "--subtitle-tracks", "0",
@@ -739,9 +795,9 @@ public sealed class MkvAssemblyScript(
     }
 
     /// <summary>
-    /// Чистит ручной заголовок дорожки: обрезка пробелов и замена кавычек,
-    /// так как заголовок подставляется в кавычках в аргументы mkvmerge.
-    /// Пустой вход даёт пустую строку.
+    /// Чистит ручной заголовок дорожки: обрезка пробелов и замена кавычек на апострофы.
+    /// Центральное квотирование выполняет CliArgument в раннере, замена оставлена
+    /// для читаемости заголовков в плеерах. Пустой вход даёт пустую строку.
     /// </summary>
     private static string SanitizeTrackTitle(string? title)
     {
@@ -754,10 +810,43 @@ public sealed class MkvAssemblyScript(
     }
 
     /// <summary>
+    /// Подбирает свободный заголовок дорожки субтитров по образцу №62, но без санитизации:
+    /// заголовки сборки передаются сырыми (ишью #85, кавычки экранирует CliArgument).
+    /// При совпадении с занятым добавляет числовой суффикс вида «_1», «_2».
+    /// Сравнение без учёта регистра. Пустой вход даёт пустую строку.
+    /// </summary>
+    /// <param name="desiredTitle">Запрошенный заголовок дорожки субтитров.</param>
+    /// <param name="taken">Занятые заголовки (встроенные и уже назначенные).</param>
+    /// <returns>Исходный заголовок либо заголовок с числовым суффиксом.</returns>
+    private static string ResolveUniqueSubsTitleRaw(string? desiredTitle, HashSet<string> taken)
+    {
+        if (string.IsNullOrEmpty(desiredTitle))
+        {
+            return string.Empty;
+        }
+
+        if (!taken.Contains(desiredTitle))
+        {
+            return desiredTitle;
+        }
+
+        int counter = 1;
+        string candidate;
+        do
+        {
+            candidate = $"{desiredTitle}_{counter.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+            counter++;
+        }
+        while (taken.Contains(candidate));
+
+        return candidate;
+    }
+
+    /// <summary>
     /// Извлекает заголовок первой аудиодорожки из метаданных файла (поле Title/Name).
     /// При отсутствии метаданных или ошибке пробы возвращает пустую строку —
     /// вызывающий код использует заголовок из имени файла.
-    /// Кавычки вычищаются, так как заголовок подставляется в кавычках в аргументы mkvmerge.
+    /// Кавычки заменяются апострофами для читаемости, квотирование — за CliArgument.
     /// </summary>
     private async Task<string> GetEmbeddedAudioTitleAsync(string audioPath, CancellationToken cancellationToken = default)
     {

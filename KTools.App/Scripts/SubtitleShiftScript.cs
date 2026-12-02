@@ -328,8 +328,11 @@ public sealed class SubtitleShiftScript : AbstractScript
     }
 
     /// <summary>
-    /// Сдвигает границы реплики; реплика, целиком ушедшая в минус (конец не позже нуля),
-    /// отбрасывается (false). Частично ушедшее начало ограничивается нулём.
+    /// Сдвигает границы реплики.
+    /// Политика для ушедших в минус реплик (ишью #91, поведение сохраняется):
+    /// реплика, целиком ушедшая в минус (конец не позже нуля), отбрасывается (false),
+    /// а не превращается в нулевую; частично ушедшее начало ограничивается нулём
+    /// (кламп), конец при этом остаётся сдвинутым — длительность реплики урезается.
     /// </summary>
     private static bool TryShiftCue(TimeSpan start, TimeSpan end, int shiftMs, ShiftDirection direction, out TimeSpan shiftedStart, out TimeSpan shiftedEnd)
     {

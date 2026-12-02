@@ -7,6 +7,7 @@ using System.Linq;
 
 using KTools_App.Core;
 using KTools_App.Diagnostics;
+using KTools_App.Infrastructure;
 using KTools_App.Scripts;
 using KTools_App.Services.Contracts;
 using KTools_App.UI.Controls;
@@ -968,6 +969,11 @@ public sealed partial class WorkPanel : Page
         // Журнал не сбрасываем при выгрузке: страница остается в кэше фрейма,
         // а актуальный текст подтянется при следующем входе через RestoreState.
         FlushPendingRightPanelWidth();
+
+        // Ишью #125: Transient-VM снимает подписки мессенджера детерминированно,
+        // иначе оставалась бы получателем сообщений до сборки мусора.
+        // Вызов идемпотентен; следующий вход (Initialize) подписки восстановит.
+        ViewModel.Dispose();
     }
 
     private void ApplyLogText()
@@ -1090,7 +1096,12 @@ public sealed partial class WorkPanel : Page
                 subScript.FilterState.TextPatterns.AddRange(rawPatterns);
             }
 
-            var viewModel = new SubtitlePreviewViewModel(subScript.FilterState, settingsGroup);
+            var viewModel = new SubtitlePreviewViewModel(
+                subScript.FilterState,
+                settingsGroup,
+                App.Services.GetRequiredService<IAssParser>(),
+                settingsManager,
+                App.Services.GetRequiredService<ILogService>());
             await viewModel.LoadDataAsync(filePaths);
 
             var previewWindow = new SubtitlePreviewWindow(viewModel);

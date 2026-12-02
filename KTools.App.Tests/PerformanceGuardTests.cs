@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -304,7 +305,7 @@ public class PerformanceGuardTests
 
         var ffmpegMock = new Mock<IFFmpegRunner>();
         var calls = 0;
-        ffmpegMock.Setup(f => f.GetVideoInfoAsync(filePath))
+        ffmpegMock.Setup(f => f.GetVideoInfoAsync(filePath, It.IsAny<ProcessExecutionContext>(), It.IsAny<CancellationToken>()))
             .Returns(() =>
             {
                 calls++;
@@ -605,7 +606,7 @@ public class PerformanceGuardTests
             var dir = new DirectoryInfo(start);
             while (dir != null)
             {
-                if (File.Exists(Path.Combine(dir.FullName, "KTools.sln")))
+                if (File.Exists(Path.Combine(dir.FullName, "KTools.slnx")) || File.Exists(Path.Combine(dir.FullName, "KTools.sln")))
                 {
                     return dir.FullName;
                 }
@@ -620,7 +621,7 @@ public class PerformanceGuardTests
     private static string GetRepositoryRoot()
     {
         return TryGetRepositoryRoot()
-            ?? throw new DirectoryNotFoundException("Не удалось найти корень репозитория с файлом KTools.sln.");
+            ?? throw new DirectoryNotFoundException("Не удалось найти корень репозитория с файлом KTools.slnx.");
     }
 
     private static string GetRepositoryFile(params string[] relativeParts)

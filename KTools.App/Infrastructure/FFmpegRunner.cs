@@ -55,7 +55,7 @@ public sealed class FFmpegRunner : AbstractProcessRunner, IFFmpegRunner
     /// <param name="totalDuration">Общая длительность медиафайла в секундах для расчета процента прогресса.</param>
     /// <param name="onProgress">Делегат обратного вызова для передачи информации о прогрессе.</param>
     /// <param name="cancellationToken">Токен отмены операции.</param>
-    public async Task<ProcessResult> RunAsync(
+    public Task<ProcessResult> RunAsync(
         string inputPath,
         string? outputPath = null,
         List<string>? extraArgs = null,
@@ -65,6 +65,25 @@ public sealed class FFmpegRunner : AbstractProcessRunner, IFFmpegRunner
         Action<ProgressInfo>? onProgress = null,
         CancellationToken cancellationToken = default,
         ProcessExecutionContext? context = null)
+    {
+        return RunAsync(inputPath, outputPath, extraArgs, inputArgs, overwrite, totalDuration, onProgress, cancellationToken, context, timeout: null);
+    }
+
+    /// <summary>
+    /// Перегрузка с предельным сроком ожидания зависшего кодирования (ишью #110).
+    /// </summary>
+    /// <param name="timeout">Предельный срок ожидания; null — ждать до отмены.</param>
+    public async Task<ProcessResult> RunAsync(
+        string inputPath,
+        string? outputPath,
+        List<string>? extraArgs,
+        List<string>? inputArgs,
+        bool overwrite,
+        double totalDuration,
+        Action<ProgressInfo>? onProgress,
+        CancellationToken cancellationToken,
+        ProcessExecutionContext? context,
+        TimeSpan? timeout)
     {
         string overwriteFlag = overwrite ? "-y" : "-n";
 
@@ -141,7 +160,8 @@ public sealed class FFmpegRunner : AbstractProcessRunner, IFFmpegRunner
             },
             cancellationToken,
             context: executionContext,
-            expectedArtifact: outputPath
+            expectedArtifact: outputPath,
+            timeout: timeout
         );
 
         if (result.IsSuccess)
@@ -229,7 +249,7 @@ public sealed class FFmpegRunner : AbstractProcessRunner, IFFmpegRunner
     /// </summary>
     /// <param name="filePath">Абсолютный путь к исследуемому файлу.</param>
     /// <returns>Документ JsonDocument со свойствами потоков, или null при сбоях.</returns>
-    public async Task<JsonDocument?> GetVideoInfoAsync(string filePath, ProcessExecutionContext? context = null)
+    public async Task<JsonDocument?> GetVideoInfoAsync(string filePath, ProcessExecutionContext? context = null, CancellationToken cancellationToken = default)
     {
         // Сырые значения без ручных кавычек: квотирование выполняет CliArgument.
         string arguments = CliArgument.Join(new[]
@@ -249,7 +269,7 @@ public sealed class FFmpegRunner : AbstractProcessRunner, IFFmpegRunner
             arguments,
             onOutputLine: line => outputLines.Add(line),
             onErrorLine: null,
-            CancellationToken.None,
+            cancellationToken,
             context: context ?? ProcessExecutionContext.NewOperation("ffprobe"),
             verifyParseResult: () => outputLines.Count > 0,
             timeout: ProbeTimeout);
@@ -312,7 +332,7 @@ public sealed class FFmpegRunner : AbstractProcessRunner, IFFmpegRunner
     }
 
     /// <inheritdoc />
-    public async Task<double> ProbeDurationViaFfmpegAsync(string filePath)
+    public async Task<double> ProbeDurationViaFfmpegAsync(string filePath, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
         {
@@ -320,7 +340,8 @@ public sealed class FFmpegRunner : AbstractProcessRunner, IFFmpegRunner
         }
 
         double duration = 0.0;
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
         ProcessExecutionContext executionContext = ProcessExecutionContext.NewOperation("ffmpeg");
 
         try
@@ -342,7 +363,7 @@ public sealed class FFmpegRunner : AbstractProcessRunner, IFFmpegRunner
                         }
                     }
                 },
-                cts.Token,
+                linkedCts.Token,
                 context: executionContext
             );
         }

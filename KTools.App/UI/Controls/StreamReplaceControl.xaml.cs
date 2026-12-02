@@ -938,7 +938,7 @@ public sealed partial class StreamReplaceControl : UserControl
                     {
                         if (!_files.Any(f => f.FilePath.Equals(path, StringComparison.OrdinalIgnoreCase)))
                         {
-                            var item = new FileQueueItem(path);
+                            var item = new FileQueueItem(path, App.Services.GetService<ISettingsManager>());
                             _files.Add(item);
                         }
                     }

@@ -147,4 +147,62 @@ public class DependencyProgressMarshalingTests
         dependency.Speed.Should().Be("1,5 МБ/с");
         notifications.Should().Be(1, "повторное значение не должно заново дёргать UI");
     }
+
+    [TestMethod]
+    public void ProgressChanged_RapidSequence_ThrottlesIntermediateValues()
+    {
+        // Arrange.
+        DependencySetupViewModel viewModel = CreateViewModelWithSingleDependency("ffmpeg");
+        DependencyVM dependency = viewModel.RequiredDependencies.Single();
+
+        // Act: короткий шторм значений подряд — заведомо в пределах временного окна
+        // (синхронные вызовы занимают микросекунды против окна 150 мс).
+        // Старт с 1: начальное значение Progress равно 0, установка 0 не даёт уведомления.
+        int notifications = CountNotifications(
+            dependency,
+            nameof(DependencyVM.Progress),
+            () =>
+            {
+                for (int percent = 1; percent <= 10; percent++)
+                {
+                    _dependencyManagerMock.Raise(m => m.ProgressChanged += null, "ffmpeg", percent);
+                }
+            });
+
+        // Assert: применено только первое значение, промежуточные отброшены временным окном.
+        dependency.Progress.Should().Be(1);
+        notifications.Should().Be(1, "промежуточные значения в пределах временного окна не должны дёргать UI");
+    }
+
+    [TestMethod]
+    public void ProgressChanged_AfterThrottleWindow_AppliesNewValue()
+    {
+        // Arrange.
+        DependencySetupViewModel viewModel = CreateViewModelWithSingleDependency("ffmpeg");
+        DependencyVM dependency = viewModel.RequiredDependencies.Single();
+        _dependencyManagerMock.Raise(m => m.ProgressChanged += null, "ffmpeg", 10);
+
+        // Act: ждём истечения временного окна, затем шлём новое значение.
+        System.Threading.Thread.Sleep(250);
+        _dependencyManagerMock.Raise(m => m.ProgressChanged += null, "ffmpeg", 50);
+
+        // Assert: окно истекло — значение дошло, прогресс не застревает.
+        dependency.Progress.Should().Be(50);
+    }
+
+    [TestMethod]
+    public void ProgressChanged_FinalHundred_PassesThroughThrottle()
+    {
+        // Arrange.
+        DependencySetupViewModel viewModel = CreateViewModelWithSingleDependency("ffmpeg");
+        DependencyVM dependency = viewModel.RequiredDependencies.Single();
+
+        // Act: шторм, затем финальные 100% — обязаны дойти, иначе прогресс застрянет.
+        _dependencyManagerMock.Raise(m => m.ProgressChanged += null, "ffmpeg", 10);
+        _dependencyManagerMock.Raise(m => m.ProgressChanged += null, "ffmpeg", 50);
+        _dependencyManagerMock.Raise(m => m.ProgressChanged += null, "ffmpeg", 100);
+
+        // Assert.
+        dependency.Progress.Should().Be(100);
+    }
 }

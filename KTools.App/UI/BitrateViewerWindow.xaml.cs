@@ -12,12 +12,12 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Graphics.Canvas;
 using Microsoft.Graphics.Canvas.Geometry;
 using Microsoft.Graphics.Canvas.UI.Xaml;
-using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Input;
 
 using Windows.Storage.Pickers;
 using Windows.UI;
+using Windows.UI.ViewManagement;
 
 namespace KTools_App.UI;
 
@@ -37,10 +37,26 @@ public sealed partial class BitrateViewerWindow : Window
     private Windows.Foundation.Point _currentHoverPosition;
     private bool _isHovering = false;
 
+    /// <summary>
+    /// Подписка на системный контрастный режим (ишью 102): графики рисуются
+    /// системными цветами, пока High Contrast включён.
+    /// </summary>
+    private AccessibilitySettings? _accessibilitySettings;
+
+    private bool _isHighContrast;
+    private readonly UISettings _uiSettings = new();
+
+    /// <summary>
+    /// Текущая палитра кадра графика: неоновая или системная (High Contrast).
+    /// </summary>
+    private BitrateGraphPalette.GraphColors Palette =>
+        BitrateGraphPalette.Resolve(_isHighContrast, type => _uiSettings.GetColorValue(type));
+
     public BitrateViewerWindow(BitrateAnalysisResult data)
     {
         InitializeComponent();
         ApplyThemeAndBackdrop();
+        Closed += OnWindowClosed;
         SetData(data);
     }
 
@@ -105,6 +121,55 @@ public sealed partial class BitrateViewerWindow : Window
                     ["ErrorCode"] = "backdrop-apply-failed"
                 });
         }
+
+        // Ишью 102: запоминаем контрастный режим и следим за его переключением,
+        // чтобы графики перерисовывались системными цветами вместо неона.
+        try
+        {
+            if (_accessibilitySettings == null)
+            {
+                _accessibilitySettings = new AccessibilitySettings();
+                _accessibilitySettings.HighContrastChanged += OnHighContrastChanged;
+            }
+
+            _isHighContrast = _accessibilitySettings.HighContrast;
+        }
+        catch (Exception ex)
+        {
+            _isHighContrast = false;
+            App.Services.GetRequiredService<ILogService>().Write(
+                "bitrate_viewer.contrast_failed",
+                LogLevel.Warning,
+                LogStatus.PartiallySucceeded,
+                "Не удалось определить контрастный режим, используется обычная палитра графика",
+                ex,
+                "BitrateViewerWindow",
+                properties: new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["Stage"] = "contrast",
+                    ["ErrorCode"] = "contrast-detect-failed"
+                });
+        }
+    }
+
+    /// <summary>
+    /// Переключение системного контрастного режима: обновляет флаг и перерисовывает график.
+    /// </summary>
+    private void OnHighContrastChanged(AccessibilitySettings sender, object args)
+    {
+        _isHighContrast = sender.HighContrast;
+        DispatcherQueue.TryEnqueue(() => GraphCanvas.Invalidate());
+    }
+
+    /// <summary>
+    /// Отписывается от системных событий при закрытии окна.
+    /// </summary>
+    private void OnWindowClosed(object sender, WindowEventArgs args)
+    {
+        if (_accessibilitySettings != null)
+        {
+            _accessibilitySettings.HighContrastChanged -= OnHighContrastChanged;
+        }
     }
 
     public void SetData(BitrateAnalysisResult data)
@@ -138,7 +203,8 @@ public sealed partial class BitrateViewerWindow : Window
         float width = (float)sender.ActualWidth;
         float height = (float)sender.ActualHeight;
 
-        ds.Clear(ColorHelper.FromArgb(255, 16, 18, 22));
+        BitrateGraphPalette.GraphColors palette = Palette;
+        ds.Clear(palette.Background);
 
         if (width <= 0 || height <= 0 || _data == null || _data.PerSecondMbps.Length == 0) return;
 
@@ -151,26 +217,26 @@ public sealed partial class BitrateViewerWindow : Window
         double maxVal = Math.Max(1.0, (_data.MaxMbps * 1.15) / _verticalScaleMultiplier);
 
         // 1. Отрисовка координатной сетки времени и битрейта
-        DrawGridAndAxes(ds, width, height, plotHeight, paddingBottom, centerX, maxVal);
+        DrawGridAndAxes(ds, width, height, plotHeight, paddingBottom, centerX, maxVal, palette);
 
         // 2. Отрисовка столбиков битрейта напрямую из PerSecondMbps
-        DrawBitrateBars(ds, width, plotHeight, paddingBottom, centerX, maxVal, ColorHelper.FromArgb(255, 0, 229, 255));
+        DrawBitrateBars(ds, width, plotHeight, paddingBottom, centerX, maxVal, palette);
 
-        // 3. Отрисовка сглаженной контрастной огибающей скользящего среднего битрейта (Ярко-оранжевая линия)
-        DrawMovingAverageTrendLine(ds, width, plotHeight, paddingBottom, centerX, maxVal);
+        // 3. Отрисовка сглаженной контрастной огибающей скользящего среднего битрейта
+        DrawMovingAverageTrendLine(ds, width, plotHeight, paddingBottom, centerX, maxVal, palette);
 
         // 4. Отрисовка линий ключевых I-кадров (с порогом плотности для исключения фризов при масштабном отдалении)
-        DrawKeyframeLines(ds, width, plotHeight, paddingBottom, centerX);
+        DrawKeyframeLines(ds, width, plotHeight, paddingBottom, centerX, palette);
 
         // 5. Отрисовка линии общего среднего битрейта файла
         float meanY = (float)(height - paddingBottom - (_data.MeanMbps / maxVal * plotHeight));
-        ds.DrawLine(0, meanY, width, meanY, ColorHelper.FromArgb(160, 255, 183, 77), 1.5f, new CanvasStrokeStyle { CustomDashStyle = new float[] { 4, 4 } });
+        ds.DrawLine(0, meanY, width, meanY, palette.Mean, 1.5f, new CanvasStrokeStyle { CustomDashStyle = new float[] { 4, 4 } });
 
         // 6. Отрисовка инспекционного курсора при наведении
         if (_isHovering && _currentHoverPosition.X >= 0 && _currentHoverPosition.X <= width)
         {
             float hoverX = (float)_currentHoverPosition.X;
-            ds.DrawLine(hoverX, 0, hoverX, height - paddingBottom, ColorHelper.FromArgb(200, 255, 255, 255), 1.0f);
+            ds.DrawLine(hoverX, 0, hoverX, height - paddingBottom, palette.Hover, 1.0f);
 
             double hoverSec = _viewOffsetSeconds + ((hoverX - centerX) / _pixelsPerSecond);
             if (hoverSec >= 0 && hoverSec <= _data.DurationSeconds)
@@ -203,7 +269,7 @@ public sealed partial class BitrateViewerWindow : Window
         }
     }
 
-    private void DrawGridAndAxes(CanvasDrawingSession ds, float width, float height, float plotHeight, float paddingBottom, float centerX, double maxVal)
+    private void DrawGridAndAxes(CanvasDrawingSession ds, float width, float height, float plotHeight, float paddingBottom, float centerX, double maxVal, BitrateGraphPalette.GraphColors palette)
     {
         // Вертикальная сетка времени
         double gridStepSeconds = 1.0;
@@ -224,8 +290,8 @@ public sealed partial class BitrateViewerWindow : Window
             float x = centerX + (float)((t - _viewOffsetSeconds) * _pixelsPerSecond);
             if (x < 0 || x > width) continue;
 
-            ds.DrawLine(x, 0, x, height - paddingBottom, ColorHelper.FromArgb(20, 255, 255, 255), 1.0f);
-            ds.DrawText(FormatTime(t), x + 3, height - paddingBottom + 4, ColorHelper.FromArgb(120, 200, 210, 225), new Microsoft.Graphics.Canvas.Text.CanvasTextFormat { FontSize = 10 });
+            ds.DrawLine(x, 0, x, height - paddingBottom, palette.GridMinor, 1.0f);
+            ds.DrawText(FormatTime(t), x + 3, height - paddingBottom + 4, palette.Text, new Microsoft.Graphics.Canvas.Text.CanvasTextFormat { FontSize = 10 });
         }
 
         // Горизонтальная сетка значений Mbps
@@ -235,12 +301,12 @@ public sealed partial class BitrateViewerWindow : Window
             double mbpsVal = (maxVal / steps) * i;
             float y = height - paddingBottom - (float)((mbpsVal / maxVal) * plotHeight);
 
-            ds.DrawLine(0, y, width, y, ColorHelper.FromArgb(30, 255, 255, 255), 1.0f);
-            ds.DrawText($"{mbpsVal:F1} M", 6, y - 14, ColorHelper.FromArgb(140, 0, 229, 255), new Microsoft.Graphics.Canvas.Text.CanvasTextFormat { FontSize = 10 });
+            ds.DrawLine(0, y, width, y, palette.GridMajor, 1.0f);
+            ds.DrawText($"{mbpsVal:F1} M", 6, y - 14, palette.ValueText, new Microsoft.Graphics.Canvas.Text.CanvasTextFormat { FontSize = 10 });
         }
     }
 
-    private void DrawBitrateBars(CanvasDrawingSession ds, float width, float plotHeight, float paddingBottom, float centerX, double maxVal, Color color)
+    private void DrawBitrateBars(CanvasDrawingSession ds, float width, float plotHeight, float paddingBottom, float centerX, double maxVal, BitrateGraphPalette.GraphColors palette)
     {
         if (_data == null || _data.PerSecondMbps == null || _data.PerSecondMbps.Length == 0) return;
 
@@ -253,7 +319,8 @@ public sealed partial class BitrateViewerWindow : Window
         if (startSec > endSec) return;
 
         float baselineY = plotHeight + 20.0f;
-        Color fillColor = ColorHelper.FromArgb((byte)(color.A * 0.25), color.R, color.G, color.B);
+        Color color = palette.Bar;
+        Color fillColor = palette.BarFill;
 
         if (_pixelsPerSecond >= 1.0)
         {
@@ -306,7 +373,7 @@ public sealed partial class BitrateViewerWindow : Window
         }
     }
 
-    private void DrawMovingAverageTrendLine(CanvasDrawingSession ds, float width, float plotHeight, float paddingBottom, float centerX, double maxVal)
+    private void DrawMovingAverageTrendLine(CanvasDrawingSession ds, float width, float plotHeight, float paddingBottom, float centerX, double maxVal, BitrateGraphPalette.GraphColors palette)
     {
         if (_data == null || _data.FramePackets == null || _data.FramePackets.Length == 0) return;
 
@@ -373,12 +440,12 @@ public sealed partial class BitrateViewerWindow : Window
         builder.EndFigure(CanvasFigureLoop.Open);
 
         using var geometry = CanvasGeometry.CreatePath(builder);
-        // Красивая яркая абсолютно гладкая красная огибающая
-        Color redTrendColor = ColorHelper.FromArgb(240, 255, 52, 64);
-        ds.DrawGeometry(geometry, redTrendColor, 2.5f);
+        // Яркая абсолютно гладкая огибающая: в High Contrast — системный Complement.
+        Color trendColor = palette.Trend;
+        ds.DrawGeometry(geometry, trendColor, 2.5f);
     }
 
-    private void DrawKeyframeLines(CanvasDrawingSession ds, float width, float plotHeight, float paddingBottom, float centerX)
+    private void DrawKeyframeLines(CanvasDrawingSession ds, float width, float plotHeight, float paddingBottom, float centerX, BitrateGraphPalette.GraphColors palette)
     {
         if (_data == null || _data.KeyframeTimes.Length == 0) return;
 
@@ -388,7 +455,8 @@ public sealed partial class BitrateViewerWindow : Window
 
         // Рассчитываем альфа-прозрачность в зависимости от плотности
         byte alpha = (byte)Math.Clamp(keyframeSpacingPx * 8.0, 40, 220);
-        Color kColor = ColorHelper.FromArgb(alpha, 255, 64, 129);
+        Color baseKeyframe = palette.Keyframe;
+        Color kColor = Color.FromArgb(alpha, baseKeyframe.R, baseKeyframe.G, baseKeyframe.B);
 
         double leftTime = _viewOffsetSeconds - (centerX / _pixelsPerSecond);
         double rightTime = _viewOffsetSeconds + ((width - centerX) / _pixelsPerSecond);
@@ -509,9 +577,10 @@ public sealed partial class BitrateViewerWindow : Window
                 using var renderTarget = new CanvasRenderTarget(device, 1920, 1080, 96);
                 using (var ds = renderTarget.CreateDrawingSession())
                 {
-                    // Рендерим полноразмерный PNG
-                    ds.Clear(ColorHelper.FromArgb(255, 16, 18, 22));
-                    DrawBitrateBars(ds, 1920, 1000, 40, 960, _data.MaxMbps * 1.15, ColorHelper.FromArgb(255, 0, 229, 255));
+                    // Рендерим полноразмерный PNG в текущей палитре (включая High Contrast).
+                    BitrateGraphPalette.GraphColors pngPalette = Palette;
+                    ds.Clear(pngPalette.Background);
+                    DrawBitrateBars(ds, 1920, 1000, 40, 960, _data.MaxMbps * 1.15, pngPalette);
                 }
                 await renderTarget.SaveAsync(stream, CanvasBitmapFileFormat.Png);
             }

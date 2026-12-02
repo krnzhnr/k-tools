@@ -9,7 +9,6 @@ using System.Runtime.CompilerServices;
 using KTools_App.Models;
 using KTools_App.Services.Contracts;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -58,8 +57,9 @@ public sealed class FileQueueItem : INotifyPropertyChanged
     private string? _cropBadgeText;
     private string? _executionItemId;
     private ExecutionResult? _executionResult;
+    private readonly ISettingsManager? _settingsManager;
 
-    public FileQueueItem(string filePath)
+    public FileQueueItem(string filePath, ISettingsManager? settingsManager = null)
     {
         try
         {
@@ -72,6 +72,7 @@ public sealed class FileQueueItem : INotifyPropertyChanged
         }
         FilePath = filePath;
         FileName = Diagnostics.LogProps.FileName(filePath);
+        _settingsManager = settingsManager;
 
         bool isUrl = !string.IsNullOrEmpty(filePath) && (
             filePath.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
@@ -216,15 +217,11 @@ public sealed class FileQueueItem : INotifyPropertyChanged
     {
         get
         {
-            // Провайдер пуст в юнит-тестах без инициализации приложения.
-            IServiceProvider? provider = App.Services;
-            if (provider != null)
+            // Настройки приходят только через конструктор (ишью 139).
+            // Без внедрённого менеджера — скрыто, как в юнит-тестах без приложения.
+            if (_settingsManager != null)
             {
-                var settingsManager = provider.GetService<ISettingsManager>();
-                if (settingsManager != null)
-                {
-                    return settingsManager.QueueBadgeMode;
-                }
+                return _settingsManager.QueueBadgeMode;
             }
             return (int)QueueBadgeDisplayMode.Hidden;
         }
@@ -276,15 +273,10 @@ public sealed class FileQueueItem : INotifyPropertyChanged
     {
         get
         {
-            // Провайдер пуст в юнит-тестах без инициализации приложения.
-            IServiceProvider? provider = App.Services;
-            if (provider != null)
+            // Настройки приходят только через конструктор (ишью 139).
+            if (_settingsManager != null)
             {
-                var settingsManager = provider.GetService<ISettingsManager>();
-                if (settingsManager != null)
-                {
-                    return settingsManager.ShowFrameRateBadge;
-                }
+                return _settingsManager.ShowFrameRateBadge;
             }
             return false;
         }
@@ -298,15 +290,10 @@ public sealed class FileQueueItem : INotifyPropertyChanged
     {
         get
         {
-            // Провайдер пуст в юнит-тестах без инициализации приложения.
-            IServiceProvider? provider = App.Services;
-            if (provider != null)
+            // Настройки приходят только через конструктор (ишью 139).
+            if (_settingsManager != null)
             {
-                var settingsManager = provider.GetService<ISettingsManager>();
-                if (settingsManager != null)
-                {
-                    return settingsManager.ShowFrameModeBadge;
-                }
+                return _settingsManager.ShowFrameModeBadge;
             }
             return false;
         }
@@ -655,10 +642,10 @@ public sealed class FileQueueItem : INotifyPropertyChanged
     {
         get
         {
-            var settingsManager = App.Services.GetService<ISettingsManager>();
-            if (settingsManager != null)
+            // Настройки приходят только через конструктор (ишью 139).
+            if (_settingsManager != null)
             {
-                return settingsManager.GetSetting<bool>("Script_Загрузка_медиа", "DownloadSubtitles", false);
+                return _settingsManager.GetSetting<bool>("Script_Загрузка_медиа", "DownloadSubtitles", false);
             }
             return false;
         }

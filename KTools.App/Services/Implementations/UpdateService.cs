@@ -1,5 +1,6 @@
 // -*- coding: utf-8 -*-
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -83,6 +84,12 @@ public sealed class UpdateService : IUpdateService
     private static readonly TimeSpan StaleSetupGracePeriod = TimeSpan.FromHours(1);
 
     /// <summary>
+    /// Разделители строк файлов контрольных сумм («hex  имя-файла», ишью 84).
+    /// Кэшированный экземпляр для поиска вместо IndexOfAny с массивом (CA1870).
+    /// </summary>
+    private static readonly SearchValues<char> ChecksumSeparators = SearchValues.Create([' ', '\t']);
+
+    /// <summary>
     /// Инициализирует новый экземпляр класса UpdateService с внедрением логгера, настроек и фабрики HTTP-клиентов.
     /// </summary>
     public UpdateService(
@@ -136,6 +143,10 @@ public sealed class UpdateService : IUpdateService
             {
                 _logService.Write("app.update.available", LogLevel.Info, LogStatus.Changed, $"Доступно обновление: {LogRedactor.CompactSafeToken(best.Version)}, установлена версия {LogRedactor.CompactSafeToken(currentVersionStr)}, размер файла {best.Asset.Size} байт", source: SourceName, properties: LogProps.Create("Version", LogRedactor.CompactSafeToken(best.Version)).With("TotalBytes", best.Asset.Size));
 
+                // Ишью 84: подхватываем контрольную сумму установщика из релиза, если она
+                // опубликована (ассет с хешами). Иначе null — сверка пропускается с предупреждением.
+                string? installerHash = await TryResolveInstallerHashAsync(best, cancellationToken);
+
                 return new UpdateInfo(
                     version: best.Version,
                     title: string.IsNullOrEmpty(best.Release.Name) ? best.Release.TagName : best.Release.Name,
@@ -143,7 +154,8 @@ public sealed class UpdateService : IUpdateService
                     downloadUrl: best.Asset.BrowserDownloadUrl,
                     fileName: best.Asset.Name,
                     size: best.Asset.Size,
-                    isPrerelease: best.Release.Prerelease);
+                    isPrerelease: best.Release.Prerelease,
+                    expectedSha256Hex: installerHash);
             }
 
             _logService.Write("app.update.up_to_date", LogLevel.Info, LogStatus.Skipped, "Доступных обновлений не обнаружено", source: SourceName, properties: LogProps.Create("Group", "Update"));
@@ -641,6 +653,80 @@ public sealed class UpdateService : IUpdateService
         }
 
         return remoteVersionStr;
+    }
+
+    /// <summary>
+    /// Ищет контрольную сумму установщика среди ассетов релиза (ишью 84).
+    /// Релизный пайплайн может публиковать файл вида SHA256SUMS.txt со строками
+    /// «hex  имя-файла»: хеш для нашего установщика возвращается, иначе null.
+    /// Любой сбой чтения молча даёт null — сверка пропускается с предупреждением.
+    /// </summary>
+    private async Task<string?> TryResolveInstallerHashAsync(ReleaseCandidate candidate, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var assets = candidate.Release.Assets ?? new List<GitHubAssetDto>();
+            GitHubAssetDto? checksumAsset = assets.FirstOrDefault(a =>
+                !string.IsNullOrEmpty(a.BrowserDownloadUrl)
+                && a.Name.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
+                && (a.Name.Contains("sha256", StringComparison.OrdinalIgnoreCase)
+                    || a.Name.Contains("checksum", StringComparison.OrdinalIgnoreCase)
+                    || a.Name.Contains("hash", StringComparison.OrdinalIgnoreCase)));
+            if (checksumAsset == null)
+            {
+                return null;
+            }
+
+            string body = await _httpClient.GetStringAsync(checksumAsset.BrowserDownloadUrl, cancellationToken);
+            foreach (string rawLine in body.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string line = rawLine.Trim().TrimStart('*');
+                int split = line.AsSpan().IndexOfAny(ChecksumSeparators);
+                if (split <= 0)
+                {
+                    continue;
+                }
+
+                string hex = line[..split].Trim();
+                string name = line[split..].Trim().TrimStart('*', ' ', '\t');
+                if (name.Equals(candidate.Asset.Name, StringComparison.OrdinalIgnoreCase)
+                    && hex.Length == 64
+                    && hex.All(Uri.IsHexDigit))
+                {
+                    _logService.Write(
+                        "update.hash.pinned",
+                        LogLevel.Debug,
+                        LogStatus.Succeeded,
+                        "Для установщика найдена опубликованная контрольная сумма, сверка будет выполнена",
+                        null,
+                        "UpdateService",
+                        properties: new Dictionary<string, object?>(StringComparer.Ordinal)
+                        {
+                            ["Stage"] = "verify",
+                            ["FileName"] = LogProps.FileName(candidate.Asset.Name)
+                        });
+                    return hex;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logService.Write(
+                "update.hash.resolve_failed",
+                LogLevel.Debug,
+                LogStatus.Skipped,
+                "Опубликованную контрольную сумму установщика получить не удалось, сверка будет пропущена",
+                ex,
+                "UpdateService",
+                properties: new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["Stage"] = "verify",
+                    ["ErrorCode"] = "HASH_RESOLVE_FAILED",
+                    ["Retryable"] = true
+                });
+        }
+
+        return null;
     }
 
     /// <summary>

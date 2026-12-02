@@ -222,7 +222,7 @@ public class PerformanceFixesTests
             """;
             var doc = JsonDocument.Parse(jsonWithDuration);
             var ffmpegRunnerMock = new Mock<IFFmpegRunner>();
-            ffmpegRunnerMock.Setup(f => f.GetVideoInfoAsync(testPath))
+            ffmpegRunnerMock.Setup(f => f.GetVideoInfoAsync(testPath, It.IsAny<ProcessExecutionContext>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(doc);
 
             var probeService = new MediaProbeService(
@@ -239,7 +239,7 @@ public class PerformanceFixesTests
             first.Should().NotBeNull();
             second.Should().NotBeNull();
             second!.Duration.Should().Be(first!.Duration);
-            ffmpegRunnerMock.Verify(f => f.GetVideoInfoAsync(testPath), Times.Once);
+            ffmpegRunnerMock.Verify(f => f.GetVideoInfoAsync(testPath, It.IsAny<ProcessExecutionContext>(), It.IsAny<CancellationToken>()), Times.Once);
         }
         finally
         {

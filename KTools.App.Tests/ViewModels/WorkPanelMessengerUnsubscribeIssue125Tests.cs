@@ -1,6 +1,8 @@
 // -*- coding: utf-8 -*-
+using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.Messaging;
 using FluentAssertions;
+using KTools_App.Core;
 using KTools_App.Services.Contracts;
 using KTools_App.Tests.TestHelpers;
 using KTools_App.ViewModels;
@@ -96,5 +98,38 @@ public class WorkPanelMessengerUnsubscribeIssue125Tests : IsolatedMessengerTestB
         act.Should().NotThrow("повторная отписка обязана быть безопасной");
         WeakReferenceMessenger.Default.IsRegistered<TrackSelectedMessage>(vm)
             .Should().BeFalse("подписки сняты первым вызовом Dispose");
+    }
+
+    /// <summary>
+    /// Проверяет цикл кэшированной страницы: Unloaded снимает подписки,
+    /// повторный вход (Initialize) их восстанавливает вместе с обработкой сообщений.
+    /// </summary>
+    [TestMethod]
+    public void Initialize_AfterDispose_ReRegistersMessengerSubscriptions()
+    {
+        // Arrange: первый вход на страницу, затем выгрузка.
+        var vm = CreateViewModel();
+        var script = new StubScript(
+            _logMock.Object,
+            _settingsMock.Object,
+            MockBuilders.CreatePathManagerMock().Object);
+        var files = new ObservableCollection<FileQueueItem>();
+        vm.Initialize(script, files);
+        vm.Dispose();
+        WeakReferenceMessenger.Default.IsRegistered<TrackSelectedMessage>(vm)
+            .Should().BeFalse("выгрузка страницы снимает подписки");
+
+        // Act: повторный вход на кэшированную страницу.
+        vm.Initialize(script, files);
+
+        // Assert: подписки восстановлены и сообщения обрабатываются.
+        WeakReferenceMessenger.Default.IsRegistered<TrackSelectedMessage>(vm)
+            .Should().BeTrue("повторный вход восстанавливает выбор дорожек");
+        WeakReferenceMessenger.Default.IsRegistered<OutputPathRememberingChangedMessage>(vm)
+            .Should().BeTrue("повторный вход восстанавливает сброс пути");
+
+        vm.OutputPath = "C:\\результаты";
+        WeakReferenceMessenger.Default.Send(new OutputPathRememberingChangedMessage(false));
+        vm.OutputPath.Should().BeEmpty("обработчик после реактивации снова сбрасывает путь");
     }
 }

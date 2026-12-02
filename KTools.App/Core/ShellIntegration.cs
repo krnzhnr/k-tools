@@ -37,25 +37,89 @@ public static class ShellIntegration
     };
 
     /// <summary>
+    /// Возвращает код контекстного меню для имени скрипта (ишью #18).
+    /// Неизвестные имена преобразуются резервным способом, как при регистрации.
+    /// </summary>
+    /// <param name="scriptName">Отображаемое имя скрипта.</param>
+    /// <returns>Код подпункта меню.</returns>
+    public static string GetScriptCode(string scriptName)
+    {
+        if (scriptName is not null && ScriptTagMap.TryGetValue(scriptName, out string? code))
+        {
+            return code;
+        }
+
+        return (scriptName ?? string.Empty).Replace(" ", "_", StringComparison.Ordinal).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Строит упорядоченный список пунктов меню для имён скриптов (ишью #18).
+    /// </summary>
+    /// <param name="scriptNames">Отображаемые имена скриптов из реестра.</param>
+    /// <returns>Пары имя/код в порядке реестра.</returns>
+    public static IReadOnlyList<(string Name, string Code)> ResolveScripts(IEnumerable<string> scriptNames)
+    {
+        var scripts = new List<(string Name, string Code)>();
+        foreach (string name in scriptNames)
+        {
+            scripts.Add((name, GetScriptCode(name)));
+        }
+
+        return scripts;
+    }
+
+    /// <summary>
+    /// Отбирает пункты меню по выбранным кодам (ишью #18).
+    /// Null означает отсутствие выбора — все пункты (поведение до настройки).
+    /// Пустой набор означает «не выбран ни один пункт» — Register снимает подразделы.
+    /// </summary>
+    /// <param name="scripts">Полный список пунктов меню.</param>
+    /// <param name="enabledCodes">Выбранные коды; null — все, пусто — ни один.</param>
+    /// <returns>Отфильтрованный список в исходном порядке.</returns>
+    public static IReadOnlyList<(string Name, string Code)> ApplySelection(
+        IReadOnlyList<(string Name, string Code)> scripts,
+        IReadOnlyCollection<string>? enabledCodes)
+    {
+        if (enabledCodes is null)
+        {
+            return scripts;
+        }
+
+        if (enabledCodes.Count == 0)
+        {
+            return Array.Empty<(string Name, string Code)>();
+        }
+
+        var enabled = new HashSet<string>(enabledCodes, StringComparer.Ordinal);
+        return scripts.Where(item => enabled.Contains(item.Code)).ToList();
+    }
+
+    /// <summary>
     /// Регистрирует KTools в контекстном меню проводника.
     /// </summary>
     /// <param name="exePath">Полный путь к исполняемому файлу приложения.</param>
     /// <param name="scriptNames">Список названий скриптов для добавления в меню.</param>
     public static void Register(string exePath, List<string> scriptNames)
     {
-        var scripts = new List<(string Name, string Code)>();
-        foreach (var name in scriptNames)
+        Register(exePath, scriptNames, enabledCodes: null);
+    }
+
+    /// <summary>
+    /// Регистрирует выбранные пункты KTools в контекстном меню проводника (ишью #18).
+    /// Пустой выбор снимает подразделы, корневые ключи при этом удаляются.
+    /// </summary>
+    /// <param name="exePath">Полный путь к исполняемому файлу приложения.</param>
+    /// <param name="scriptNames">Список названий скриптов для добавления в меню.</param>
+    /// <param name="enabledCodes">Выбранные коды пунктов; null — все пункты, пусто — снять подразделы.</param>
+    public static void Register(string exePath, List<string> scriptNames, IReadOnlyCollection<string>? enabledCodes)
+    {
+        IReadOnlyList<(string Name, string Code)> scripts = ApplySelection(ResolveScripts(scriptNames), enabledCodes);
+
+        // Выбрано ничего: подразделы не нужны, остатки прошлых записей удаляются.
+        if (scripts.Count == 0)
         {
-            if (ScriptTagMap.TryGetValue(name, out var code))
-            {
-                scripts.Add((name, code));
-            }
-            else
-            {
-                // Резервный вариант, если имя изменилось
-                string safeCode = name.Replace(" ", "_").ToLowerInvariant();
-                scripts.Add((name, safeCode));
-            }
+            Unregister();
+            return;
         }
 
         RegisterForKey(Registry.CurrentUser, RootKeyPath, exePath, scripts);
@@ -68,29 +132,31 @@ public static class ShellIntegration
     /// </summary>
     public static bool NeedsUpdate(string exePath, List<string> scriptNames)
     {
-        var scripts = new List<(string Name, string Code)>();
-        foreach (var name in scriptNames)
-        {
-            if (ScriptTagMap.TryGetValue(name, out var code))
-            {
-                scripts.Add((name, code));
-            }
-            else
-            {
-                string safeCode = name.Replace(" ", "_").ToLowerInvariant();
-                scripts.Add((name, safeCode));
-            }
-        }
+        return NeedsUpdate(exePath, scriptNames, enabledCodes: null);
+    }
+
+    /// <summary>
+    /// Проверяет, требуется ли обновить интеграцию с учётом выбранных пунктов (ишью #18).
+    /// </summary>
+    public static bool NeedsUpdate(string exePath, List<string> scriptNames, IReadOnlyCollection<string>? enabledCodes)
+    {
+        IReadOnlyList<(string Name, string Code)> scripts = ApplySelection(ResolveScripts(scriptNames), enabledCodes);
 
         return NeedsUpdateForKey(Registry.CurrentUser, RootKeyPath, exePath, scripts)
             || NeedsUpdateForKey(Registry.CurrentUser, FolderKeyPath, exePath, scripts);
     }
 
-    private static bool NeedsUpdateForKey(RegistryKey root, string subKeyPath, string exePath, List<(string Name, string Code)> scripts)
+    private static bool NeedsUpdateForKey(RegistryKey root, string subKeyPath, string exePath, IReadOnlyList<(string Name, string Code)> scripts)
     {
         try
         {
             using var mainKey = root.OpenSubKey(subKeyPath, false);
+            // Пунктов не выбрано: желаемое состояние — отсутствие ключей.
+            if (scripts.Count == 0)
+            {
+                return mainKey is not null;
+            }
+
             if (mainKey == null) return true;
 
             var muiVerb = mainKey.GetValue("MUIVerb") as string;
@@ -143,7 +209,7 @@ public static class ShellIntegration
         UnregisterForKey(Registry.CurrentUser, FolderKeyPath);
     }
 
-    private static void RegisterForKey(RegistryKey root, string subKeyPath, string exePath, List<(string Name, string Code)> scripts)
+    private static void RegisterForKey(RegistryKey root, string subKeyPath, string exePath, IReadOnlyList<(string Name, string Code)> scripts)
     {
         try
         {

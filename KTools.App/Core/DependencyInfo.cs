@@ -102,6 +102,8 @@ public class DependencyInfo
     public Brush CategoryBgColor => Key.ToLowerInvariant() switch
     {
         "ffmpeg" => new SolidColorBrush(ColorHelper.FromArgb(0x33, 0x1B, 0x9D, 0xE3)),       // Голубой
+        // Ишью 54: QAAC поставляется в архиве FFmpeg — та же голубая гамма.
+        "qaac" => new SolidColorBrush(ColorHelper.FromArgb(0x33, 0x1B, 0x9D, 0xE3)),           // Голубой
         "mkvtoolnix" => new SolidColorBrush(ColorHelper.FromArgb(0x33, 0xEB, 0x6E, 0x4D)),   // Терракотовый
         "eac3to" => new SolidColorBrush(ColorHelper.FromArgb(0x33, 0x28, 0xCA, 0xC6)),       // Бирюзовый
         "dee" => new SolidColorBrush(ColorHelper.FromArgb(0x33, 0x28, 0xCA, 0xC6)),          // Бирюзовый
@@ -118,6 +120,8 @@ public class DependencyInfo
     public Brush CategoryFgColor => Key.ToLowerInvariant() switch
     {
         "ffmpeg" => new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0x1B, 0x9D, 0xE3)),
+        // Ишью 54: QAAC поставляется в архиве FFmpeg — та же голубая гамма.
+        "qaac" => new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0x1B, 0x9D, 0xE3)),
         "mkvtoolnix" => new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0xEB, 0x6E, 0x4D)),
         "eac3to" => new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0x28, 0xCA, 0xC6)),
         "dee" => new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0x28, 0xCA, 0xC6)),

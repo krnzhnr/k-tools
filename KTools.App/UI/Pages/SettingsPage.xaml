@@ -64,17 +64,46 @@
                         IsOn="{x:Bind ViewModel.RememberOutputPaths, Mode=TwoWay}" />
                 </community:SettingsCard>
 
-                <!-- Интеграция с контекстным меню Проводника -->
-                <community:SettingsCard
+                <!-- Интеграция с контекстным меню Проводника: выбор отдельных пунктов -->
+                <community:SettingsExpander
                     Padding="16,12,16,12"
                     Description="Добавить пункт 'Открыть в KTools' с выбором скрипта в контекстное меню Проводника"
-                    Header="Интеграция с Проводником Windows">
+                    Header="Интеграция с Проводником Windows"
+                    IsExpanded="False">
+                    <community:SettingsExpander.HeaderIcon>
+                        <FontIcon Glyph="&#xE8B7;" />
+                    </community:SettingsExpander.HeaderIcon>
                     <ToggleSwitch
                         x:Name="ContextMenuToggle"
                         OffContent="Выкл"
                         OnContent="Вкл"
                         IsOn="{x:Bind ViewModel.IsContextMenuEnabled, Mode=TwoWay}" />
-                </community:SettingsCard>
+
+                    <community:SettingsExpander.Items>
+                        <community:SettingsCard
+                            Header="Пункты меню"
+                            Description="Какие скрипты показывать в контекстном меню Проводника"
+                            ContentAlignment="Vertical"
+                            HorizontalContentAlignment="Stretch">
+                            <ListView
+                                x:Name="ContextMenuScriptsList"
+                                ItemsSource="{x:Bind ViewModel.ContextMenuScripts, Mode=OneWay}"
+                                SelectionMode="None">
+                                <ListView.ItemTemplate>
+                                    <DataTemplate x:DataType="viewmodels:ContextMenuScriptItem">
+                                        <ToggleSwitch
+                                            Header="{x:Bind Name, Mode=OneWay}"
+                                            OffContent="Выкл"
+                                            OnContent="Вкл"
+                                            IsOn="{x:Bind IsEnabled, Mode=TwoWay}"
+                                            AutomationProperties.Name="{x:Bind Name, Mode=OneWay}"
+                                            ToolTipService.ToolTip="{x:Bind Name, Mode=OneWay}" />
+                                    </DataTemplate>
+                                </ListView.ItemTemplate>
+                            </ListView>
+                        </community:SettingsCard>
+                    </community:SettingsExpander.Items>
+                </community:SettingsExpander>
 
                 <!-- Регулировка максимального параллелизма (через SettingsExpander) -->
                 <community:SettingsExpander

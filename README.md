@@ -73,7 +73,7 @@
 
 2. Скомпилировать решение в Debug:
    ```bash
-   dotnet build KTools.sln -c Debug -p:Platform=x64
+   dotnet build KTools.slnx -c Debug -p:Platform=x64
    ```
 
 3. Запустить юнит-тесты:

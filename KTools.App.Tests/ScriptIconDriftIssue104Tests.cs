@@ -11,8 +11,10 @@ using KTools_App.Services.Contracts;
 namespace KTools_App.Tests;
 
 /// <summary>
-/// Проверки issue #104 в урезанном виде: только регистрация BitrateViewer в реестре.
-/// Уникальность глифов не требуется: исторические иконки возвращены как были.
+/// Проверки issue #104: регистрация BitrateViewer в реестре и уникальность глифов.
+/// Дубли E121 (AudioShift/SubtitlesShift) и E8AB (StreamReplacement/AudioTransplant)
+/// устранены: у каждой пары свои глифы из каталога Segoe MDL2 Assets,
+/// E9D2 (BitrateViewer) не дублируется.
 /// Все комментарии выполнены на русском языке в соответствии с требованиями.
 /// </summary>
 [TestClass]
@@ -48,5 +50,21 @@ public class ScriptIconDriftIssue104Tests
             new Mock<IDiskTypeDetectorService>().Object);
 
         script.IconName.Should().Be((string)field!.GetRawConstantValue()!);
+    }
+
+    [TestMethod]
+    public void ScriptIcons_AllValues_AreUnique()
+    {
+        // Arrange: все константы глифов из AppConstants.ScriptIcons.
+        string[] values = GetScriptIconFields()
+            .Select(f => (string)f.GetRawConstantValue()!)
+            .ToArray();
+
+        // Act / Assert: карточки различимы, дублей нет (ишью 104: пары E121 и E8AB).
+        values.Should().OnlyHaveUniqueItems("каждый скрипт обязан иметь свой уникальный глиф");
+
+        // BitrateViewer (E9D2) никем не дублируется.
+        values.Count(v => v == AppConstants.ScriptIcons.BitrateViewer)
+            .Should().Be(1, "глиф BitrateViewer обязан встречаться ровно один раз");
     }
 }

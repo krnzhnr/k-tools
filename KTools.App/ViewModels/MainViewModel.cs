@@ -607,7 +607,7 @@ public partial class MainViewModel : ThreadSafeViewModel
                 continue; // Исключаем дубликаты
             }
 
-            var item = new FileQueueItem(file);
+            var item = new FileQueueItem(file, _settingsManager);
             script.FilesQueue.Add(item);
 
             // Запускаем фоновый асинхронный анализ структуры файла
