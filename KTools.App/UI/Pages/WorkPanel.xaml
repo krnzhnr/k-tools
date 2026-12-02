@@ -49,7 +49,6 @@
             <Grid x:Name="LeftAreaGrid" Grid.Column="0">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" /> <!-- Горизонтальное меню вкладок -->
-                    <RowDefinition Height="Auto" /> <!-- Тонкий горизонтальный сепаратор -->
                     <RowDefinition Height="*" />    <!-- Активный контент выбранной вкладки -->
                 </Grid.RowDefinitions>
 
@@ -104,17 +103,10 @@
                     </Button>
                 </Grid>
 
-                <!-- Сепаратор под вкладками -->
-                <Border Grid.Row="1" 
-                        Height="1" 
-                        Background="{ThemeResource DividerStrokeColorDefaultBrush}" 
-                        HorizontalAlignment="Stretch"
-                        Margin="5,4,5,6" />
-
                 <!-- Фрейм контента вкладок -->
                 <Frame x:Name="contentFrame" 
-                       Grid.Row="2" 
-                       Margin="0" />
+                       Grid.Row="1" 
+                       Margin="0,10,0,0" />
             </Grid>
 
             <!-- Вертикальный перетаскиваемый разделитель для альбомного режима -->
@@ -132,7 +124,6 @@
             <Grid x:Name="RightAreaGrid" Grid.Column="2" Visibility="Collapsed" Margin="8,0,0,0" SizeChanged="RightAreaGrid_SizeChanged">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" /> <!-- Заголовок настроек -->
-                    <RowDefinition Height="Auto" /> <!-- Горизонтальный сепаратор -->
                     <RowDefinition Height="*" />    <!-- Правый фрейм для настроек -->
                 </Grid.RowDefinitions>
 
@@ -143,17 +134,10 @@
                     </StackPanel>
                 </Grid>
 
-                <!-- Тонкий разделитель под заголовком настроек -->
-                <Border Grid.Row="1" 
-                        Height="1" 
-                        Background="{ThemeResource DividerStrokeColorDefaultBrush}" 
-                        HorizontalAlignment="Stretch"
-                        Margin="5,4,5,6" />
-
                 <!-- Фрейм контента для панели настроек справа -->
                 <Frame x:Name="rightSettingsFrame" 
-                       Grid.Row="2" 
-                       Margin="0" />
+                       Grid.Row="1" 
+                       Margin="0,10,0,0" />
             </Grid>
         </Grid>
 
