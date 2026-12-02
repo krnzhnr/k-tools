@@ -111,7 +111,7 @@ public class MainViewModelTests : IsolatedMessengerTestBase
 
         // Assert
         _navigationMock.Verify(n => n.NavigateTo(It.IsAny<Type>(), It.IsAny<object?>()), Times.Never);
-        vm.HeaderTitle.Should().Be("K-Tools", "заголовок не должен меняться при пустом теге");
+        vm.HeaderTitle.Should().Be("KTools", "заголовок не должен меняться при пустом теге");
     }
 
     /// <summary>
@@ -150,7 +150,7 @@ public class MainViewModelTests : IsolatedMessengerTestBase
 
         // Assert
         _navigationMock.Verify(n => n.NavigateTo(typeof(HomePage), It.IsAny<object?>()), Times.Once);
-        vm.HeaderTitle.Should().Be("K-Tools");
+        vm.HeaderTitle.Should().Be("KTools");
         vm.HeaderSubtitle.Should().Be("Ваш персональный набор инструментов для обработки медиа");
     }
 
@@ -239,7 +239,7 @@ public class MainViewModelTests : IsolatedMessengerTestBase
 
         // Assert
         _navigationMock.Verify(n => n.NavigateTo(It.IsAny<Type>(), It.IsAny<object?>()), Times.Never);
-        vm.HeaderTitle.Should().Be("K-Tools", "заголовок не должен меняться для неизвестного тега");
+        vm.HeaderTitle.Should().Be("KTools", "заголовок не должен меняться для неизвестного тега");
     }
 
     /// <summary>

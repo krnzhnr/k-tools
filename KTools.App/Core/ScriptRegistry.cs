@@ -1,4 +1,4 @@
-﻿// -*- coding: utf-8 -*-
+// -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -12,7 +12,7 @@ using Microsoft.Extensions.DependencyInjection;
 namespace KTools_App.Core;
 
 /// <summary>
-/// Реестр всех доступных скриптов обработки файлов в приложении K-Tools.
+/// Реестр всех доступных скриптов обработки файлов в приложении KTools.
 /// Хранит экземпляры скриптов и предоставляет методы доступа к ним.
 /// </summary>
 public sealed class ScriptRegistry : IScriptRegistry

@@ -147,7 +147,7 @@
       <LanguageDirectoriesToDelete Remove="$(PublishDir)Assets" />
     </ItemGroup>
 
-    <Message Importance="high" Text="[K-Tools] Удаление неиспользуемых папок локализаций из каталога публикации: @(LanguageDirectoriesToDelete)" />
+    <Message Importance="high" Text="[KTools] Удаление неиспользуемых папок локализаций из каталога публикации: @(LanguageDirectoriesToDelete)" />
     <RemoveDir Directories="@(LanguageDirectoriesToDelete)" />
   </Target>
 </Project>

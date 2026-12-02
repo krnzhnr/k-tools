@@ -8,7 +8,7 @@ using KTools_App.Core;
 namespace KTools_App.Services.Contracts;
 
 /// <summary>
-/// Интерфейс менеджера настроек приложения K-Tools.
+/// Интерфейс менеджера настроек приложения KTools.
 /// Все операции записи возвращают типизированный <see cref="PersistenceResult"/>,
 /// поэтому вызывающий код может отличить «изменено в памяти» от «записано на диск».
 /// </summary>

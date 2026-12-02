@@ -32,7 +32,7 @@ public sealed class LogService : ILogService, IDisposable
 {
     public const int SchemaVersion = 1;
     public const string ApplicationChannel = "app_diag";
-    public const string ApplicationName = "K-Tools";
+    public const string ApplicationName = "KTools";
     public const int MaxEmergencyReports = 3;
 
     private const string DefaultSource = "System";

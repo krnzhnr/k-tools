@@ -554,7 +554,7 @@ public class ServicesIntegrationTests
         Directory.CreateDirectory(ffmpegDir);
         File.WriteAllText(ffmpegExe, "stub");
 
-        // Act — договор об именовании K-Tools: ffmpeg → kt-ffmpeg, подпапка ffmpeg
+        // Act — договор об именовании KTools: ffmpeg → kt-ffmpeg, подпапка ffmpeg
         string ffmpegPath = pathManager.GetBinaryPath("ffmpeg");
 
         // Assert — правило переименования ffmpeg→kt-ffmpeg + маппинг в подпапку ffmpeg

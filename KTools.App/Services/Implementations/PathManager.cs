@@ -334,7 +334,7 @@ public sealed class PathManager : IPathManager
             return customPath;
         }
 
-        // Замена имени в соответствии с соглашением именования K-Tools
+        // Замена имени в соответствии с соглашением именования KTools
         string targetName = binaryName.ToLowerInvariant() switch
         {
             "ffmpeg.exe" => "kt-ffmpeg.exe",
@@ -528,7 +528,7 @@ public sealed class PathManager : IPathManager
     /// Ищет бинарник в каталогах системного PATH (аналог where.exe, без запуска процессов).
     /// </summary>
     /// <param name="binaryName">Запрошенное имя бинарного файла.</param>
-    /// <param name="targetName">Имя после маппинга K-Tools (kt-ffmpeg.exe и т.д.).</param>
+    /// <param name="targetName">Имя после маппинга KTools (kt-ffmpeg.exe и т.д.).</param>
     /// <returns>Полный путь к первому найденному файлу или null.</returns>
     private static string? ResolveFromSystemPath(string binaryName, string targetName)
     {
@@ -588,7 +588,7 @@ public sealed class PathManager : IPathManager
     }
 
     /// <summary>
-    /// Возвращает системный псевдоним встроенного бинарника K-Tools
+    /// Возвращает системный псевдоним встроенного бинарника KTools
     /// (kt-ffmpeg.exe в PATH лежит как ffmpeg.exe).
     /// </summary>
     /// <param name="binaryName">Запрошенное имя бинарного файла.</param>

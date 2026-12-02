@@ -33,7 +33,7 @@ public delegate void ScriptProgressCallback(
 );
 
 /// <summary>
-/// Абстрактный базовый класс для всех скриптов обработки файлов в K-Tools.
+/// Абстрактный базовый класс для всех скриптов обработки файлов в KTools.
 /// Определяет контракт метаданных, зависимостей и асинхронного выполнения.
 /// </summary>
 public abstract class AbstractScript

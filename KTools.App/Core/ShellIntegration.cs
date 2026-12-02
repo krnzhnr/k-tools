@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -7,7 +7,7 @@ using Microsoft.Win32;
 namespace KTools_App.Core;
 
 /// <summary>
-/// Класс для интеграции K-Tools с контекстным меню Windows Проводника.
+/// Класс для интеграции KTools с контекстным меню Windows Проводника.
 /// Все комментарии и логи выполнены строго на русском языке.
 /// </summary>
 public static class ShellIntegration
@@ -37,7 +37,7 @@ public static class ShellIntegration
     };
 
     /// <summary>
-    /// Регистрирует K-Tools в контекстном меню проводника.
+    /// Регистрирует KTools в контекстном меню проводника.
     /// </summary>
     /// <param name="exePath">Полный путь к исполняемому файлу приложения.</param>
     /// <param name="scriptNames">Список названий скриптов для добавления в меню.</param>
@@ -94,7 +94,7 @@ public static class ShellIntegration
             if (mainKey == null) return true;
 
             var muiVerb = mainKey.GetValue("MUIVerb") as string;
-            if (muiVerb != "Открыть в K-Tools") return true;
+            if (muiVerb != "Открыть в KTools") return true;
 
             var extendedKey = mainKey.GetValue("ExtendedSubCommandsKey") as string;
             if (extendedKey != subKeyPath.Replace(@"Software\Classes\", "")) return true;
@@ -135,7 +135,7 @@ public static class ShellIntegration
     }
 
     /// <summary>
-    /// Удаляет K-Tools из контекстного меню проводника.
+    /// Удаляет KTools из контекстного меню проводника.
     /// </summary>
     public static void Unregister()
     {
@@ -150,7 +150,7 @@ public static class ShellIntegration
             using var mainKey = root.CreateSubKey(subKeyPath, true);
             if (mainKey == null) return;
 
-            mainKey.SetValue("MUIVerb", "Открыть в K-Tools");
+            mainKey.SetValue("MUIVerb", "Открыть в KTools");
             mainKey.SetValue("ExtendedSubCommandsKey", subKeyPath.Replace(@"Software\Classes\", ""));
             mainKey.SetValue("Icon", $"\"{exePath}\",0");
 

@@ -9,7 +9,7 @@ using KTools_App.Core;
 namespace KTools_App.Services.Contracts;
 
 /// <summary>
-/// Интерфейс менеджера внешних зависимостей приложения K-Tools.
+/// Интерфейс менеджера внешних зависимостей приложения KTools.
 /// </summary>
 public interface IDependencyManager
 {

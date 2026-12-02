@@ -67,7 +67,7 @@
                 <!-- Интеграция с контекстным меню Проводника -->
                 <community:SettingsCard
                     Padding="16,12,16,12"
-                    Description="Добавить пункт 'Открыть в K-Tools' с выбором скрипта в контекстное меню Проводника"
+                    Description="Добавить пункт 'Открыть в KTools' с выбором скрипта в контекстное меню Проводника"
                     Header="Интеграция с Проводником Windows">
                     <ToggleSwitch
                         x:Name="ContextMenuToggle"
@@ -501,7 +501,7 @@
                 <!-- Автоматическая проверка обновлений -->
                 <community:SettingsCard
                     Padding="16,12,16,12"
-                    Description="Выполнять поиск новой версии K-Tools на GitHub при каждом запуске"
+                    Description="Выполнять поиск новой версии KTools на GitHub при каждом запуске"
                     Header="Автоматический поиск обновлений">
                     <ToggleSwitch
                         x:Name="AutoCheckUpdatesToggle"
@@ -621,7 +621,7 @@
 
             <!-- Блок о программе -->
             <community:SettingsExpander
-                Header="K-Tools C# Edition"
+                Header="KTools C# Edition"
                 Description="© 2026. Все права защищены."
                 IsExpanded="False">
                 <community:SettingsExpander.HeaderIcon>

@@ -1,4 +1,4 @@
-﻿// -*- coding: utf-8 -*-
+// -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -21,7 +21,7 @@ public sealed class EmergencyLogSink
     public const int DefaultMaxInnerDepth = 3;
     public const int RememberedCrashIds = 16;
 
-    private const string ApplicationName = "K-Tools";
+    private const string ApplicationName = "KTools";
 
     private readonly LogRedactor _redactor;
     private readonly int _maxFileBytes;

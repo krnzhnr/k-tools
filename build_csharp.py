@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Скрипт сборки C#-версии K-Tools.
+"""Скрипт сборки C#-версии KTools.
 
 Выполняет компиляцию приложения на C# (.NET 10 / WinUI 3) в режиме self-contained
 и генерирует скрипт Inno Setup для создания автономного установщика.
@@ -799,7 +799,7 @@ def build_inno_installer(version: str, publish_dir: Path):
 
 def main():
     print("=" * 60)
-    print("      K-Tools (C# / WinUI 3) - Автоматическая сборка")
+    print("      KTools (C# / WinUI 3) - Автоматическая сборка")
     print("=" * 60)
 
     version = prompt_version_update()
@@ -819,7 +819,7 @@ def main():
     build_inno_installer(version, publish_dir)
 
     print("=" * 60)
-    print(f"[🎉] Сборка C# версии K-Tools v{version} успешно завершена!")
+    print(f"[🎉] Сборка C# версии KTools v{version} успешно завершена!")
     print("=" * 60)
 
 

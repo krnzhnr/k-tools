@@ -127,7 +127,7 @@ public class DependencyManager : IDependencyManager
 
         if (_httpClient.DefaultRequestHeaders.UserAgent.Count == 0)
         {
-            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("K-Tools-DependencyManager-WinUI3");
+            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("KTools-DependencyManager-WinUI3");
         }
 
         InitializeRegistry();
@@ -136,7 +136,7 @@ public class DependencyManager : IDependencyManager
     }
 
     /// <summary>
-    /// Инициализирует внутренний реестр зависимостей K-Tools.
+    /// Инициализирует внутренний реестр зависимостей KTools.
     /// </summary>
     private void InitializeRegistry()
     {
@@ -2667,7 +2667,7 @@ public class DependencyManager : IDependencyManager
             using var updateCheckTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(UpdateCheckHttpTimeoutSeconds));
             using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/krnzhnr/k-tools/releases/tags/deps-v1");
             request.Headers.UserAgent.Clear();
-            request.Headers.UserAgent.ParseAdd("K-Tools-DependencyManager-WinUI3");
+            request.Headers.UserAgent.ParseAdd("KTools-DependencyManager-WinUI3");
 
             using var response = await TrySendUpdateCheckAsync(request, updateCheckTimeout.Token, "deps");
             if (response == null)
@@ -2989,7 +2989,7 @@ public class DependencyManager : IDependencyManager
             using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/yt-dlp/yt-dlp-nightly-builds/releases/latest");
             // GitHub API требует User-Agent
             request.Headers.UserAgent.Clear();
-            request.Headers.UserAgent.ParseAdd("K-Tools-DependencyManager-WinUI3");
+            request.Headers.UserAgent.ParseAdd("KTools-DependencyManager-WinUI3");
 
             using var response = await TrySendUpdateCheckAsync(request, ytdlpTimeout.Token, "yt-dlp");
             if (response == null)
@@ -3276,7 +3276,7 @@ public class DependencyManager : IDependencyManager
             using var whisperTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(UpdateCheckHttpTimeoutSeconds));
             using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10");
             request.Headers.UserAgent.Clear();
-            request.Headers.UserAgent.ParseAdd("K-Tools-DependencyManager-WinUI3");
+            request.Headers.UserAgent.ParseAdd("KTools-DependencyManager-WinUI3");
 
             using var response = await TrySendUpdateCheckAsync(request, whisperTimeout.Token, "whisper");
             if (response == null)

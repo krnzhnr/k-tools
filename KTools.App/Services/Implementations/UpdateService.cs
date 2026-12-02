@@ -101,7 +101,7 @@ public sealed class UpdateService : IUpdateService
         // захардкоженные номера версий здесь запрещены (ишью #93).
         if (_httpClient.DefaultRequestHeaders.UserAgent.Count == 0)
         {
-            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd($"K-Tools-App/{AppVersion.Resolve()}");
+            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd($"KTools-App/{AppVersion.Resolve()}");
         }
     }
 
