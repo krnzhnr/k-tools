@@ -4,6 +4,8 @@ version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
+    # Обновления идут через develop (там живут пины), в main попадают мержем релиза.
+    target-branch: "develop"
     schedule:
       interval: "weekly"
     commit-message:
