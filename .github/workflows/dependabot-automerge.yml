@@ -10,12 +10,15 @@ jobs:
   automerge:
     if: github.actor == 'dependabot[bot]'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: write
       pull-requests: write
     steps:
-      - name: Влить обновление экшена, если CI зелёный
-        run: gh pr merge --auto --squash "$PR_URL"
+      - name: Дождаться CI и влить обновление экшена
+        run: |
+          gh pr checks "$PR_URL" --watch --fail-fast
+          gh pr merge "$PR_URL" --squash --delete-branch
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}
