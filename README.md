@@ -2,6 +2,14 @@
   <img src="assets-icon.png" width="128" height="128" alt="KTools icon" />
 </p>
 
+<p align="center">
+  <a href="https://github.com/krnzhnr/k-tools/releases/latest"><img src="https://img.shields.io/github/v/release/krnzhnr/k-tools?label=релиз" alt="Последний релиз" /></a>
+  <a href="https://github.com/krnzhnr/k-tools/releases"><img src="https://img.shields.io/github/downloads/krnzhnr/k-tools/total?label=скачивания" alt="Скачивания" /></a>
+  <a href="https://github.com/krnzhnr/k-tools/actions/workflows/csharp-release.yml"><img src="https://github.com/krnzhnr/k-tools/actions/workflows/csharp-release.yml/badge.svg" alt="Сборка" /></a>
+  <img src="https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet" alt=".NET 10" />
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/krnzhnr/k-tools?label=лицензия" alt="Лицензия MIT" /></a>
+</p>
+
 # KTools
 
 KTools (v2.3.1) — настольное приложение для Windows, предназначенное для пакетной обработки медиафайлов: перекодирования, ремуксинга, редактирования дорожек и метаданных. Реализовано на C# (.NET 10, WinUI 3).
