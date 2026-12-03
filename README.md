@@ -3,11 +3,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/krnzhnr/k-tools/releases/latest"><img src="https://img.shields.io/github/v/release/krnzhnr/k-tools?label=релиз" alt="Последний релиз" /></a>
-  <a href="https://github.com/krnzhnr/k-tools/releases"><img src="https://img.shields.io/github/downloads/krnzhnr/k-tools/total?label=скачивания" alt="Скачивания" /></a>
+  <a href="https://github.com/krnzhnr/k-tools/releases/latest"><img src="https://img.shields.io/github/v/release/krnzhnr/k-tools?label=%D1%80%D0%B5%D0%BB%D0%B8%D0%B7" alt="Последний релиз" /></a>
+  <a href="https://github.com/krnzhnr/k-tools/releases"><img src="https://img.shields.io/github/downloads/krnzhnr/k-tools/total?label=%D1%81%D0%BA%D0%B0%D1%87%D0%B8%D0%B2%D0%B0%D0%BD%D0%B8%D1%8F" alt="Скачивания" /></a>
   <a href="https://github.com/krnzhnr/k-tools/actions/workflows/csharp-release.yml"><img src="https://github.com/krnzhnr/k-tools/actions/workflows/csharp-release.yml/badge.svg" alt="Сборка" /></a>
   <img src="https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet" alt=".NET 10" />
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/krnzhnr/k-tools?label=лицензия" alt="Лицензия MIT" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/krnzhnr/k-tools?label=%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F" alt="Лицензия MIT" /></a>
 </p>
 
 # KTools
