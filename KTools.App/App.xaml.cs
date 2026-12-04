@@ -990,6 +990,12 @@ public partial class App : Application
             // При раннем закрытии опрос не запускается: проверяем останов перед запуском.
             // Ишью 139: экземпляр захватывается в корне композиции, в фоне локатор не используется.
             IHardwareCapabilityCache capabilityCache = Services.GetRequiredService<KTools_App.Encoders.IHardwareCapabilityCache>();
+
+            // Пробу может завершить не только отложенная задача ниже: вкладка настроек видео
+            // просит её раньше, чтобы не показывать пустую форму. Поэтому уведомление
+            // поднимается самим кэшем и одинаково работает при любом пути инициализации.
+            capabilityCache.CapabilitiesInitialized += (_, _) => NotifyHardwareCapabilitiesChanged();
+
             _ = Task.Run(async () =>
             {
                 try
@@ -1001,34 +1007,6 @@ public partial class App : Application
                     }
 
                     await capabilityCache.InitializeAsync().ConfigureAwait(false);
-
-                    // Проба завершена (из кэша или опросом): схема видео-скрипта,
-                    // построенная ранее только с CPU, устарела. Уведомляем интерфейс
-                    // для пересборки через существующий механизм смены набора ключей.
-                    try
-                    {
-                        var dispatcher = UiDispatcherQueue;
-                        if (dispatcher != null)
-                        {
-                            dispatcher.TryEnqueue(() =>
-                            {
-                                try
-                                {
-                                    WeakReferenceMessenger.Default.Send(new HardwareCapabilitiesChangedMessage());
-                                }
-                                catch (Exception)
-                                {
-                                }
-                            });
-                        }
-                        else
-                        {
-                            WeakReferenceMessenger.Default.Send(new HardwareCapabilitiesChangedMessage());
-                        }
-                    }
-                    catch (Exception)
-                    {
-                    }
                 }
                 catch (Exception)
                 {
@@ -2085,6 +2063,41 @@ public partial class App : Application
     public static void HandleActivation(AppActivationArguments args)
     {
         ProcessPendingArgsFiles();
+    }
+
+    /// <summary>
+    /// Сообщает интерфейсу о завершении пробы аппаратных возможностей.
+    /// Вызывается из события кэша, поэтому срабатывает при любом пути инициализации
+    /// (отложенная задача старта или запрос из вкладки настроек видео).
+    /// Отправка идёт через диспетчер UI: событие приходит с фонового потока.
+    /// </summary>
+    private static void NotifyHardwareCapabilitiesChanged()
+    {
+        try
+        {
+            var dispatcher = UiDispatcherQueue;
+            if (dispatcher != null)
+            {
+                dispatcher.TryEnqueue(() =>
+                {
+                    try
+                    {
+                        WeakReferenceMessenger.Default.Send(new HardwareCapabilitiesChangedMessage());
+                    }
+                    catch (Exception)
+                    {
+                        // Получатели могли быть уже выгружены: сообщение не критично.
+                    }
+                });
+                return;
+            }
+
+            WeakReferenceMessenger.Default.Send(new HardwareCapabilitiesChangedMessage());
+        }
+        catch (Exception)
+        {
+            // Уведомление интерфейса не должно влиять на работу приложения.
+        }
     }
 
     public static (string? Script, List<string> Files) ParseCommandLineArray(string[] args)

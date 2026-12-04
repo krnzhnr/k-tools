@@ -2,6 +2,7 @@
 using System;
 using System.IO;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -174,6 +175,188 @@ public class HardwareCapabilityCacheTests
         cache.IsNvencSupported.Should().BeFalse();
         cache.IsNvencTemporalAqSupported.Should().BeFalse();
         File.Exists(_cacheFile).Should().BeFalse();
+    }
+
+    [TestMethod]
+    public async Task InitializeAsync_FirstRun_RaisesEventAndBumpsGeneration()
+    {
+        // Arrange: пустой кэш, опрос успешен, подписчик считает уведомления.
+        _runnerMock.Setup(r => r.CheckNvencSupportAsync()).ReturnsAsync(true);
+        _runnerMock.Setup(r => r.CheckNvencTemporalAqSupportAsync()).ReturnsAsync(true);
+        var cache = CreateCache();
+        int notifications = 0;
+        cache.CapabilitiesInitialized += (_, _) => notifications++;
+
+        cache.IsInitialized.Should().BeFalse("до пробы значения недоступны");
+        cache.CapabilityGeneration.Should().Be(0);
+
+        // Act.
+        await cache.InitializeAsync();
+
+        // Assert: поколение сменилось, подписчик уведомлён, значения актуальны.
+        cache.IsInitialized.Should().BeTrue();
+        cache.CapabilityGeneration.Should().Be(1);
+        notifications.Should().Be(1);
+    }
+
+    [TestMethod]
+    public async Task InitializeAsync_SecondCall_DoesNotNotifyAgain()
+    {
+        // Arrange: проба уже выполнена.
+        _runnerMock.Setup(r => r.CheckNvencSupportAsync()).ReturnsAsync(true);
+        var cache = CreateCache();
+        await cache.InitializeAsync();
+        int notifications = 0;
+        cache.CapabilitiesInitialized += (_, _) => notifications++;
+
+        // Act: повторный вызов на уже инициализированном кэше.
+        await cache.InitializeAsync();
+
+        // Assert: лишней пересборки интерфейса не будет.
+        notifications.Should().Be(0);
+        cache.CapabilityGeneration.Should().Be(1);
+        _runnerMock.Verify(r => r.CheckNvencSupportAsync(), Times.Once);
+    }
+
+    [TestMethod]
+    public async Task InitializeAsync_RunnerThrows_StillRaisesEvent()
+    {
+        // Arrange: проба падает, но интерфейс обязан узнать, что ждать больше нечего.
+        _runnerMock.Setup(r => r.CheckNvencSupportAsync()).ThrowsAsync(new InvalidOperationException("проба невозможна"));
+        var cache = CreateCache();
+        int notifications = 0;
+        cache.CapabilitiesInitialized += (_, _) => notifications++;
+
+        // Act.
+        await cache.InitializeAsync();
+
+        // Assert: уведомление одно, значения остаются «только CPU».
+        notifications.Should().Be(1);
+        cache.CapabilityGeneration.Should().Be(1);
+        cache.IsNvencSupported.Should().BeFalse();
+    }
+
+    [TestMethod]
+    public async Task Invalidate_ThenInitialize_NotifiesWithNextGeneration()
+    {
+        // Arrange: первая проба выполнена и уведомила интерфейс.
+        _runnerMock.Setup(r => r.CheckNvencSupportAsync()).ReturnsAsync(true);
+        var cache = CreateCache();
+        await cache.InitializeAsync();
+        int generationAfterFirstProbe = cache.CapabilityGeneration;
+        int notifications = 0;
+        cache.CapabilitiesInitialized += (_, _) => notifications++;
+
+        // Act: сброс (например, после переустановки FFmpeg) и повторная проба.
+        cache.Invalidate();
+        await cache.InitializeAsync();
+
+        // Assert: сброс сам по себе молчит, повторная проба уведомляет новым поколением.
+        notifications.Should().Be(1);
+        cache.CapabilityGeneration.Should().Be(generationAfterFirstProbe + 1);
+        cache.IsInitialized.Should().BeTrue();
+    }
+
+    [TestMethod]
+    public async Task InitializeAsync_DiskCacheHit_AlsoNotifiesAndBumpsGeneration()
+    {
+        // Arrange: валидный кэш на диске — это тоже завершённая проба, интерфейс
+        // обязан узнать о ней, иначе форма, построенная до неё, останется без полей NVENC.
+        WriteCacheFile(nvenc: true, temporalAq: true, ffmpeg: _ffmpegVersion, driver: _driverVersion);
+        _runnerMock.Setup(r => r.CheckNvencSupportAsync()).ReturnsAsync(true);
+        var cache = CreateCache();
+        int notifications = 0;
+        cache.CapabilitiesInitialized += (_, _) => notifications++;
+
+        // Act.
+        await cache.InitializeAsync();
+
+        // Assert.
+        cache.IsInitialized.Should().BeTrue();
+        cache.CapabilityGeneration.Should().Be(1);
+        notifications.Should().Be(1);
+        _runnerMock.Verify(r => r.CheckNvencSupportAsync(), Times.Never);
+    }
+
+    [TestMethod]
+    public async Task InitializeAsync_ConcurrentCalls_ProbeOnceAndNotifyOnce()
+    {
+        // Arrange: два одновременных запроса пробы (отложенная задача старта и вкладка настроек).
+        // Первый опрос держим на гейте, чтобы второй запрос гарантированно встал на семафоре.
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _runnerMock.Setup(r => r.CheckNvencSupportAsync()).Returns(async () =>
+        {
+            await gate.Task.ConfigureAwait(false);
+            return true;
+        });
+        _runnerMock.Setup(r => r.CheckNvencTemporalAqSupportAsync()).ReturnsAsync(true);
+        var cache = CreateCache();
+        int notifications = 0;
+        cache.CapabilitiesInitialized += (_, _) => Interlocked.Increment(ref notifications);
+
+        // Act.
+        Task first = cache.InitializeAsync();
+        Task second = cache.InitializeAsync();
+        gate.SetResult(true);
+        await Task.WhenAll(first, second);
+
+        // Assert: опрос один, уведомление одно, поколение одно.
+        _runnerMock.Verify(r => r.CheckNvencSupportAsync(), Times.Once);
+        notifications.Should().Be(1);
+        cache.CapabilityGeneration.Should().Be(1);
+    }
+
+    [TestMethod]
+    public async Task InitializeAsync_AfterFailure_RetriesProbeOnNextCall()
+    {
+        // Arrange: первый опрос падает, второй удаётся — кэш обязан повторить пробу,
+        // иначе машина с рабочим NVENC осталась бы на CPU до перезапуска.
+        int attempts = 0;
+        _runnerMock.Setup(r => r.CheckNvencSupportAsync()).Returns(() =>
+        {
+            attempts++;
+            if (attempts == 1)
+            {
+                throw new InvalidOperationException("первый опрос недоступен");
+            }
+
+            return Task.FromResult(true);
+        });
+        _runnerMock.Setup(r => r.CheckNvencTemporalAqSupportAsync()).ReturnsAsync(true);
+        var cache = CreateCache();
+
+        // Act: первая проба неуспешна.
+        await cache.InitializeAsync();
+
+        // Assert: готовности нет, значения «только CPU».
+        cache.IsInitialized.Should().BeFalse("после сбоя проба повторится");
+        cache.IsNvencSupported.Should().BeFalse();
+
+        // Act: повторный вызов выполняет опрос заново.
+        await cache.InitializeAsync();
+
+        // Assert.
+        cache.IsInitialized.Should().BeTrue();
+        cache.IsNvencSupported.Should().BeTrue();
+        attempts.Should().Be(2);
+    }
+
+    [TestMethod]
+    public async Task Notify_OneSubscriberThrows_OtherSubscribersStillNotified()
+    {
+        // Arrange: первый подписчик падает — второй обязан получить уведомление.
+        WriteCacheFile(nvenc: true, temporalAq: true, ffmpeg: _ffmpegVersion, driver: _driverVersion);
+        var cache = CreateCache();
+        int notifications = 0;
+        cache.CapabilitiesInitialized += (_, _) => throw new InvalidOperationException("подписчик упал");
+        cache.CapabilitiesInitialized += (_, _) => Interlocked.Increment(ref notifications);
+
+        // Act.
+        await cache.InitializeAsync();
+
+        // Assert.
+        notifications.Should().Be(1);
+        cache.CapabilityGeneration.Should().Be(1);
     }
 
     private HardwareCapabilityCache CreateCache()

@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 
 using Microsoft.Win32;
@@ -75,7 +76,12 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
     private readonly Func<string>? _deviceFingerprintProvider;
     private readonly string? _cacheFilePathOverride;
     private readonly SemaphoreSlim _initLock = new(1, 1);
-    private bool _isInitialized = false;
+    private volatile bool _isInitialized = false;
+
+    /// <summary>
+    /// Номер поколения результата пробы (см. <see cref="CapabilityGeneration"/>).
+    /// </summary>
+    private int _generation;
 
     public HardwareCapabilityCache(IFFmpegRunner ffmpegRunner, ILogService logService)
         : this(ffmpegRunner, logService, pathManager: null)
@@ -113,8 +119,22 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
     public bool IsNvencTemporalAqSupported { get; private set; }
     public bool IsNvencAv1Supported { get; private set; }
 
+    /// <inheritdoc />
+    public bool IsInitialized => _isInitialized;
+
+    /// <inheritdoc />
+    public int CapabilityGeneration => Volatile.Read(ref _generation);
+
+    /// <inheritdoc />
+    public event EventHandler? CapabilitiesInitialized;
+
     public async Task InitializeAsync()
     {
+        // Уведомление об окончании опроса поднимается уже после снятия блокировки:
+        // подписчик, который в ответ захочет обратиться к кэшу, не должен попасть
+        // в собственный ждущий семафор.
+        bool notify = false;
+
         await _initLock.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -136,7 +156,6 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
                     IsNvencSupported = cachedNvenc;
                     IsNvencTemporalAqSupported = cachedTemporalAq;
                     IsNvencAv1Supported = cachedAv1;
-                    _isInitialized = true;
                     _logService.Write(
                         "encoder.capabilities.cache_hit",
                         LogLevel.Info,
@@ -147,6 +166,12 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
                             .Create("Verified", IsNvencSupported)
                             .With("Tool", "ffmpeg")
                             .With("Persisted", true));
+                    // Признак готовности ставится последним: если что-то выше бросит исключение,
+                    // кэш останется неинициализированным и следующий вызов повторит опрос.
+                    _isInitialized = true;
+                    // Попадание в кэш — это тоже завершённая проба: без уведомления
+                    // интерфейс, успевший построить схему до неё, остался бы без полей NVENC.
+                    notify = true;
                     return;
                 }
 
@@ -191,11 +216,16 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
                     IsNvencAv1Supported = false;
                 }
 
-                _isInitialized = true;
                 SaveCache();
+                // Признак готовности ставится последним: при сбое записи кэша опрос повторится.
+                _isInitialized = true;
+                notify = true;
             }
             catch (Exception ex)
             {
+                // Провал пробы тоже закрывает ожидание: интерфейс обязан узнать,
+                // что аппаратного ускорения в этом сеансе не будет.
+                notify = true;
                 _logService.Write(
                     "encoder.capabilities.init_failed",
                     LogLevel.Warning,
@@ -214,6 +244,51 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
         finally
         {
             _initLock.Release();
+
+            if (notify)
+            {
+                NotifyCapabilitiesInitialized();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Фиксирует новое поколение результата пробы и уведомляет подписчиков.
+    /// Метод вызывается ровно один раз на каждый завершённый опрос (успех или сбой),
+    /// чтобы интерфейс пересобрал зависимые от железа схемы настроек.
+    /// </summary>
+    private void NotifyCapabilitiesInitialized()
+    {
+        Interlocked.Increment(ref _generation);
+
+        EventHandler? handlers = CapabilitiesInitialized;
+        if (handlers == null)
+        {
+            return;
+        }
+
+        // Каждый подписчик изолирован: сбой одного не должен лишать уведомления остальных.
+        foreach (EventHandler handler in handlers.GetInvocationList())
+        {
+            try
+            {
+                handler(this, EventArgs.Empty);
+            }
+            catch (Exception ex)
+            {
+                // Сбой подписчика не влияет на результат пробы: значения уже зафиксированы,
+                // но событие обязано остаться в журнале по правилам диагностики.
+                _logService.Write(
+                    "encoder.capabilities.subscriber_failed",
+                    LogLevel.Debug,
+                    LogStatus.Failed,
+                    "Подписчик уведомления о завершении пробы завершился с ошибкой",
+                    ex,
+                    SourceName,
+                    properties: LogProps
+                        .Create("ErrorCode", "ENCODER_CAPABILITIES_SUBSCRIBER_FAILED")
+                        .With("Tool", "ffmpeg"));
+            }
         }
     }
 
