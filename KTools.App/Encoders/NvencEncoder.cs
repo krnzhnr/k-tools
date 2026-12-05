@@ -74,6 +74,32 @@ public class NvencEncoder : IVideoEncoder
         return cap.BuildCodecArguments(settings, context);
     }
 
+    /// <summary>
+    /// Возвращает scale_cuda-конвертацию в целевой пиксельный формат, когда включён
+    /// force_10bit и текущий кодек его поддерживает. Без force_10bit или у H.264 (только 8 бит)
+    /// конвертация не нужна — возвращается null и действует прежний CPU-путь.
+    /// Подкодек резолвится из настроек тем же правилом, что и в BuildEncoderArguments.
+    /// </summary>
+    public string? GetGpuFormatFilter(Dictionary<string, object> settings, EncoderSharedContext context)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(context);
+
+        if (!context.Force10Bit)
+        {
+            return null;
+        }
+
+        var cap = GetCapabilityProvider(settings);
+        if (!cap.Supports10Bit)
+        {
+            return null;
+        }
+
+        string pixFmt = GetPixelFormat(context);
+        return $"scale_cuda=format={pixFmt}";
+    }
+
     public Task<List<string>> BuildInputArgumentsAsync(MediaStructure mediaStructure, CancellationToken ct)
     {
         return _defaultCapabilities.BuildInputArgumentsAsync(mediaStructure, ct);

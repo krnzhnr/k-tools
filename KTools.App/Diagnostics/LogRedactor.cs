@@ -98,7 +98,7 @@ public sealed class LogRedactor
     {
         "ArgumentCount", "Attempt", "BitrateKbps", "Bytes", "CancelReason", "Changed", "Channel", "CommandHash",
         "Count", "CrashId", "DroppedCount", "DurationMs", "ElapsedMs", "ErrorCode", "Errors", "EventId", "ExitCode",
-        "ExitRequested", "Extension", "FileName", "Fingerprint", "Fps", "Group", "HttpMethod", "Index",
+        "ExitRequested", "Extension", "FileName", "Filter", "Fingerprint", "Fps", "Group", "HttpMethod", "Index",
         "InputFingerprint", "InputName", "IsAdmin", "ItemCount", "Key", "Level", "Lines", "MaxAttempts", "OutputName",
         "OutputTail", "OutputTruncated", "Percent", "Persisted", "Pid", "Platform", "ProcessId", "QueueSize", "Reason",
         "RelatedCrashId", "Retryable", "Schema", "ScriptId", "Succeeded", "Failed", "Cancelled", "Skipped", "Total",

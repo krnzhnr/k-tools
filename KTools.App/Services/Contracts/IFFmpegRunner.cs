@@ -108,6 +108,14 @@ public interface IFFmpegRunner
     Task<bool> CheckNvencAv1SupportAsync();
 
     /// <summary>
+    /// Проверить поддержку GPU-конвертации формата через scale_cuda.
+    /// Выполняется короткая функциональная проба цепочки hwupload_cuda + scale_cuda
+    /// на синтетике: успех доказывает и наличие фильтров в сборке FFmpeg,
+    /// и рабочее устройство CUDA. Неудача означает откат на CPU-конвертацию.
+    /// </summary>
+    Task<bool> CheckScaleCudaSupportAsync();
+
+    /// <summary>
     /// Выполнить зондирование и автоматическое определение обрезки черных полос (cropdetect).
     /// </summary>
     Task<string?> DetectCropAsync(

@@ -47,6 +47,14 @@ public interface IVideoEncoder
     List<string> BuildEncoderArguments(Dictionary<string, object> settings, EncoderSharedContext context);
 
     /// <summary>
+    /// Возвращает GPU-фильтр конвертации пиксельного формата для цепочки -vf
+    /// (например, "scale_cuda=format=p010le") или null, если конвертация не нужна
+    /// (исходник уже целевой битности) либо энкодер её не поддерживает.
+    /// Фильтр рассчитан на кадры в памяти GPU и вставляется первым в цепочку.
+    /// </summary>
+    string? GetGpuFormatFilter(Dictionary<string, object> settings, EncoderSharedContext context);
+
+    /// <summary>
     /// Асинхронно формирует входные аргументы FFmpeg (например, аппаратное декодирование -hwaccel).
     /// </summary>
     Task<List<string>> BuildInputArgumentsAsync(MediaStructure mediaStructure, CancellationToken ct);

@@ -118,6 +118,7 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
     public bool IsNvencSupported { get; private set; }
     public bool IsNvencTemporalAqSupported { get; private set; }
     public bool IsNvencAv1Supported { get; private set; }
+    public bool IsNvencScaleCudaSupported { get; private set; }
 
     /// <inheritdoc />
     public bool IsInitialized => _isInitialized;
@@ -151,11 +152,35 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
                     LogStatus.Running,
                     "Начинается опрос аппаратных возможностей кодирования",
                     source: SourceName);
-                if (TryLoadValidCache(out bool cachedNvenc, out bool cachedTemporalAq, out bool cachedAv1))
+                if (TryLoadValidCache(out bool cachedNvenc, out bool cachedTemporalAq, out bool cachedAv1, out bool? cachedScaleCuda))
                 {
                     IsNvencSupported = cachedNvenc;
                     IsNvencTemporalAqSupported = cachedTemporalAq;
                     IsNvencAv1Supported = cachedAv1;
+                    if (cachedScaleCuda.HasValue)
+                    {
+                        IsNvencScaleCudaSupported = cachedScaleCuda.Value;
+                    }
+                    else if (cachedNvenc)
+                    {
+                        // Кэш старого формата без пробы scale_cuda: добрать только её,
+                        // остальные значения валидны и повторного опроса не требуют.
+                        IsNvencScaleCudaSupported = await _ffmpegRunner.CheckScaleCudaSupportAsync().ConfigureAwait(false);
+                        _logService.Write(
+                            "encoder.capabilities.scale_cuda_detected",
+                            LogLevel.Debug,
+                            LogStatus.Succeeded,
+                            $"NVENC scale_cuda {(IsNvencScaleCudaSupported ? "доступен" : "недоступен")} (добрано поверх дискового кэша старого формата)",
+                            source: SourceName,
+                            properties: LogProps
+                                .Create("Verified", IsNvencScaleCudaSupported)
+                                .With("Filter", "scale_cuda"));
+                        SaveCache();
+                    }
+                    else
+                    {
+                        IsNvencScaleCudaSupported = false;
+                    }
                     _logService.Write(
                         "encoder.capabilities.cache_hit",
                         LogLevel.Info,
@@ -209,11 +234,22 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
                         properties: LogProps
                             .Create("Verified", IsNvencAv1Supported)
                             .With("Codec", "av1_nvenc"));
+                    IsNvencScaleCudaSupported = await _ffmpegRunner.CheckScaleCudaSupportAsync().ConfigureAwait(false);
+                    _logService.Write(
+                        "encoder.capabilities.scale_cuda_detected",
+                        LogLevel.Debug,
+                        LogStatus.Succeeded,
+                        $"NVENC scale_cuda {(IsNvencScaleCudaSupported ? "доступен" : "недоступен")}",
+                        source: SourceName,
+                        properties: LogProps
+                            .Create("Verified", IsNvencScaleCudaSupported)
+                            .With("Filter", "scale_cuda"));
                 }
                 else
                 {
                     IsNvencTemporalAqSupported = false;
                     IsNvencAv1Supported = false;
+                    IsNvencScaleCudaSupported = false;
                 }
 
                 SaveCache();
@@ -239,6 +275,7 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
                 IsNvencSupported = false;
                 IsNvencTemporalAqSupported = false;
                 IsNvencAv1Supported = false;
+                IsNvencScaleCudaSupported = false;
             }
         }
         finally
@@ -302,6 +339,7 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
         IsNvencSupported = false;
         IsNvencTemporalAqSupported = false;
         IsNvencAv1Supported = false;
+        IsNvencScaleCudaSupported = false;
         try
         {
             string cachePath = ResolveCacheFilePath();
@@ -367,11 +405,12 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
     /// формата без отпечатка считается недействительным.
     /// Никогда не бросает исключений: любая неполадка означает промах кэша.
     /// </summary>
-    private bool TryLoadValidCache(out bool nvenc, out bool temporalAq, out bool av1)
+    private bool TryLoadValidCache(out bool nvenc, out bool temporalAq, out bool av1, out bool? scaleCuda)
     {
         nvenc = false;
         temporalAq = false;
         av1 = false;
+        scaleCuda = null;
         try
         {
             string cachePath = ResolveCacheFilePath();
@@ -446,6 +485,7 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
             nvenc = snapshot.Nvenc;
             temporalAq = snapshot.TemporalAq;
             av1 = snapshot.Av1;
+            scaleCuda = snapshot.ScaleCuda;
             return true;
         }
         catch (Exception ex)
@@ -490,6 +530,7 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
                 Nvenc = IsNvencSupported,
                 TemporalAq = IsNvencTemporalAqSupported,
                 Av1 = IsNvencAv1Supported,
+                ScaleCuda = IsNvencScaleCudaSupported,
                 FfmpegVersion = ReadFfmpegVersion(),
                 DriverVersion = ReadDriverVersion(),
                 DeviceFingerprint = ReadDeviceFingerprint(),
@@ -766,6 +807,12 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
         public bool TemporalAq { get; set; }
 
         public bool Av1 { get; set; }
+
+        /// <summary>
+        /// Результат пробы scale_cuda. Null означает кэш старого формата без пробы:
+        /// такой кэш считается неполным и проба scale_cuda добрается отдельно.
+        /// </summary>
+        public bool? ScaleCuda { get; set; }
 
         public string FfmpegVersion { get; set; } = string.Empty;
 

@@ -95,6 +95,14 @@ public class CpuEncoder : IVideoEncoder
         return cap.BuildCodecArguments(settings, context);
     }
 
+    /// <summary>
+    /// Программный энкодер декодирует и конвертирует на CPU: GPU-фильтр не нужен.
+    /// </summary>
+    public string? GetGpuFormatFilter(Dictionary<string, object> settings, EncoderSharedContext context)
+    {
+        return null;
+    }
+
     public Task<List<string>> BuildInputArgumentsAsync(MediaStructure mediaStructure, CancellationToken ct)
     {
         return _defaultCapabilities.BuildInputArgumentsAsync(mediaStructure, ct);

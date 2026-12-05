@@ -45,6 +45,13 @@ public interface IHardwareCapabilityCache
     bool IsNvencAv1Supported { get; }
 
     /// <summary>
+    /// Возвращает true, если доступна GPU-конвертация формата через scale_cuda.
+    /// Проверяется функциональной пробой цепочки hwupload_cuda + scale_cuda:
+    /// при true конвертация в 10 бит идёт целиком на GPU, при false — на CPU.
+    /// </summary>
+    bool IsNvencScaleCudaSupported { get; }
+
+    /// <summary>
     /// Асинхронно инициализирует кэш, выполняя необходимые системные проверки.
     /// Должно вызываться один раз при старте приложения.
     /// </summary>
