@@ -177,7 +177,7 @@ public sealed class FFmpegRunner : AbstractProcessRunner, IFFmpegRunner
             LogStatus.Failed,
             $"FFmpeg завершился с ошибкой для '{LogProps.FileName(inputName)}'; ограниченный хвост вывода сохранён в журнале выполнения",
             source: SourceName,
-            context: executionContext?.ToLogContext(),
+            context: executionContext?.ToLogContext().WithProcess(result.ProcessId),
             properties: LogProps
                 .Create("Tool", "ffmpeg")
                 .With("InputName", LogProps.FileName(inputName))
@@ -775,6 +775,50 @@ public sealed class FFmpegRunner : AbstractProcessRunner, IFFmpegRunner
                 .With("Codec", "av1_nvenc")
                 .With("Verified", false)
                 .With("ErrorCode", "NVENC_AV1_NOT_AVAILABLE"));
+        return false;
+    }
+
+    /// <summary>
+    /// Проверить поддержку GPU-конвертации формата через scale_cuda.
+    /// Короткая функциональная проба цепочки hwupload_cuda + scale_cuda на синтетике:
+    /// успех доказывает и наличие фильтров в сборке FFmpeg, и рабочее устройство CUDA.
+    /// </summary>
+    public async Task<bool> CheckScaleCudaSupportAsync()
+    {
+        var probeResult = await RunProcessAsync(
+            "ffmpeg",
+            "-hide_banner -loglevel error -f lavfi -i \"nullsrc=size=64x64:rate=10:duration=0.2\" -vf \"hwupload_cuda,scale_cuda=format=p010le\" -f null -",
+            onOutputLine: null,
+            onErrorLine: null,
+            CancellationToken.None,
+            timeout: ProbeTimeout
+        );
+
+        if (probeResult.IsSuccess)
+        {
+            Log.Write(
+                "encoder.nvenc.scale_cuda_detected",
+                LogLevel.Info,
+                LogStatus.Succeeded,
+                "Обнаружена поддержка GPU-конвертации формата через scale_cuda, 10-битное кодирование пойдёт без участия CPU",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Tool", "ffmpeg")
+                    .With("Filter", "scale_cuda")
+                    .With("Verified", true));
+            return true;
+        }
+
+        Log.Write(
+            "encoder.nvenc.scale_cuda_not_detected",
+            LogLevel.Debug,
+            LogStatus.Skipped,
+            "GPU-конвертация формата недоступна (нет CUDA-устройства или фильтров в сборке FFmpeg), конвертация в 10 бит выполняется на CPU",
+            source: SourceName,
+            properties: LogProps
+                .Create("Tool", "ffmpeg")
+                .With("Filter", "scale_cuda")
+                .With("Verified", false));
         return false;
     }
 

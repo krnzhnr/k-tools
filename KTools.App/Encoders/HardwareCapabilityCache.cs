@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 
 using Microsoft.Win32;
@@ -75,7 +76,12 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
     private readonly Func<string>? _deviceFingerprintProvider;
     private readonly string? _cacheFilePathOverride;
     private readonly SemaphoreSlim _initLock = new(1, 1);
-    private bool _isInitialized = false;
+    private volatile bool _isInitialized = false;
+
+    /// <summary>
+    /// Номер поколения результата пробы (см. <see cref="CapabilityGeneration"/>).
+    /// </summary>
+    private int _generation;
 
     public HardwareCapabilityCache(IFFmpegRunner ffmpegRunner, ILogService logService)
         : this(ffmpegRunner, logService, pathManager: null)
@@ -112,9 +118,24 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
     public bool IsNvencSupported { get; private set; }
     public bool IsNvencTemporalAqSupported { get; private set; }
     public bool IsNvencAv1Supported { get; private set; }
+    public bool IsNvencScaleCudaSupported { get; private set; }
+
+    /// <inheritdoc />
+    public bool IsInitialized => _isInitialized;
+
+    /// <inheritdoc />
+    public int CapabilityGeneration => Volatile.Read(ref _generation);
+
+    /// <inheritdoc />
+    public event EventHandler? CapabilitiesInitialized;
 
     public async Task InitializeAsync()
     {
+        // Уведомление об окончании опроса поднимается уже после снятия блокировки:
+        // подписчик, который в ответ захочет обратиться к кэшу, не должен попасть
+        // в собственный ждущий семафор.
+        bool notify = false;
+
         await _initLock.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -131,12 +152,35 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
                     LogStatus.Running,
                     "Начинается опрос аппаратных возможностей кодирования",
                     source: SourceName);
-                if (TryLoadValidCache(out bool cachedNvenc, out bool cachedTemporalAq, out bool cachedAv1))
+                if (TryLoadValidCache(out bool cachedNvenc, out bool cachedTemporalAq, out bool cachedAv1, out bool? cachedScaleCuda))
                 {
                     IsNvencSupported = cachedNvenc;
                     IsNvencTemporalAqSupported = cachedTemporalAq;
                     IsNvencAv1Supported = cachedAv1;
-                    _isInitialized = true;
+                    if (cachedScaleCuda.HasValue)
+                    {
+                        IsNvencScaleCudaSupported = cachedScaleCuda.Value;
+                    }
+                    else if (cachedNvenc)
+                    {
+                        // Кэш старого формата без пробы scale_cuda: добрать только её,
+                        // остальные значения валидны и повторного опроса не требуют.
+                        IsNvencScaleCudaSupported = await _ffmpegRunner.CheckScaleCudaSupportAsync().ConfigureAwait(false);
+                        _logService.Write(
+                            "encoder.capabilities.scale_cuda_detected",
+                            LogLevel.Debug,
+                            LogStatus.Succeeded,
+                            $"NVENC scale_cuda {(IsNvencScaleCudaSupported ? "доступен" : "недоступен")} (добрано поверх дискового кэша старого формата)",
+                            source: SourceName,
+                            properties: LogProps
+                                .Create("Verified", IsNvencScaleCudaSupported)
+                                .With("Filter", "scale_cuda"));
+                        SaveCache();
+                    }
+                    else
+                    {
+                        IsNvencScaleCudaSupported = false;
+                    }
                     _logService.Write(
                         "encoder.capabilities.cache_hit",
                         LogLevel.Info,
@@ -147,6 +191,12 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
                             .Create("Verified", IsNvencSupported)
                             .With("Tool", "ffmpeg")
                             .With("Persisted", true));
+                    // Признак готовности ставится последним: если что-то выше бросит исключение,
+                    // кэш останется неинициализированным и следующий вызов повторит опрос.
+                    _isInitialized = true;
+                    // Попадание в кэш — это тоже завершённая проба: без уведомления
+                    // интерфейс, успевший построить схему до неё, остался бы без полей NVENC.
+                    notify = true;
                     return;
                 }
 
@@ -184,18 +234,34 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
                         properties: LogProps
                             .Create("Verified", IsNvencAv1Supported)
                             .With("Codec", "av1_nvenc"));
+                    IsNvencScaleCudaSupported = await _ffmpegRunner.CheckScaleCudaSupportAsync().ConfigureAwait(false);
+                    _logService.Write(
+                        "encoder.capabilities.scale_cuda_detected",
+                        LogLevel.Debug,
+                        LogStatus.Succeeded,
+                        $"NVENC scale_cuda {(IsNvencScaleCudaSupported ? "доступен" : "недоступен")}",
+                        source: SourceName,
+                        properties: LogProps
+                            .Create("Verified", IsNvencScaleCudaSupported)
+                            .With("Filter", "scale_cuda"));
                 }
                 else
                 {
                     IsNvencTemporalAqSupported = false;
                     IsNvencAv1Supported = false;
+                    IsNvencScaleCudaSupported = false;
                 }
 
-                _isInitialized = true;
                 SaveCache();
+                // Признак готовности ставится последним: при сбое записи кэша опрос повторится.
+                _isInitialized = true;
+                notify = true;
             }
             catch (Exception ex)
             {
+                // Провал пробы тоже закрывает ожидание: интерфейс обязан узнать,
+                // что аппаратного ускорения в этом сеансе не будет.
+                notify = true;
                 _logService.Write(
                     "encoder.capabilities.init_failed",
                     LogLevel.Warning,
@@ -209,11 +275,57 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
                 IsNvencSupported = false;
                 IsNvencTemporalAqSupported = false;
                 IsNvencAv1Supported = false;
+                IsNvencScaleCudaSupported = false;
             }
         }
         finally
         {
             _initLock.Release();
+
+            if (notify)
+            {
+                NotifyCapabilitiesInitialized();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Фиксирует новое поколение результата пробы и уведомляет подписчиков.
+    /// Метод вызывается ровно один раз на каждый завершённый опрос (успех или сбой),
+    /// чтобы интерфейс пересобрал зависимые от железа схемы настроек.
+    /// </summary>
+    private void NotifyCapabilitiesInitialized()
+    {
+        Interlocked.Increment(ref _generation);
+
+        EventHandler? handlers = CapabilitiesInitialized;
+        if (handlers == null)
+        {
+            return;
+        }
+
+        // Каждый подписчик изолирован: сбой одного не должен лишать уведомления остальных.
+        foreach (EventHandler handler in handlers.GetInvocationList())
+        {
+            try
+            {
+                handler(this, EventArgs.Empty);
+            }
+            catch (Exception ex)
+            {
+                // Сбой подписчика не влияет на результат пробы: значения уже зафиксированы,
+                // но событие обязано остаться в журнале по правилам диагностики.
+                _logService.Write(
+                    "encoder.capabilities.subscriber_failed",
+                    LogLevel.Debug,
+                    LogStatus.Failed,
+                    "Подписчик уведомления о завершении пробы завершился с ошибкой",
+                    ex,
+                    SourceName,
+                    properties: LogProps
+                        .Create("ErrorCode", "ENCODER_CAPABILITIES_SUBSCRIBER_FAILED")
+                        .With("Tool", "ffmpeg"));
+            }
         }
     }
 
@@ -227,6 +339,7 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
         IsNvencSupported = false;
         IsNvencTemporalAqSupported = false;
         IsNvencAv1Supported = false;
+        IsNvencScaleCudaSupported = false;
         try
         {
             string cachePath = ResolveCacheFilePath();
@@ -292,11 +405,12 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
     /// формата без отпечатка считается недействительным.
     /// Никогда не бросает исключений: любая неполадка означает промах кэша.
     /// </summary>
-    private bool TryLoadValidCache(out bool nvenc, out bool temporalAq, out bool av1)
+    private bool TryLoadValidCache(out bool nvenc, out bool temporalAq, out bool av1, out bool? scaleCuda)
     {
         nvenc = false;
         temporalAq = false;
         av1 = false;
+        scaleCuda = null;
         try
         {
             string cachePath = ResolveCacheFilePath();
@@ -371,6 +485,7 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
             nvenc = snapshot.Nvenc;
             temporalAq = snapshot.TemporalAq;
             av1 = snapshot.Av1;
+            scaleCuda = snapshot.ScaleCuda;
             return true;
         }
         catch (Exception ex)
@@ -415,6 +530,7 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
                 Nvenc = IsNvencSupported,
                 TemporalAq = IsNvencTemporalAqSupported,
                 Av1 = IsNvencAv1Supported,
+                ScaleCuda = IsNvencScaleCudaSupported,
                 FfmpegVersion = ReadFfmpegVersion(),
                 DriverVersion = ReadDriverVersion(),
                 DeviceFingerprint = ReadDeviceFingerprint(),
@@ -691,6 +807,12 @@ public class HardwareCapabilityCache : IHardwareCapabilityCache
         public bool TemporalAq { get; set; }
 
         public bool Av1 { get; set; }
+
+        /// <summary>
+        /// Результат пробы scale_cuda. Null означает кэш старого формата без пробы:
+        /// такой кэш считается неполным и проба scale_cuda добрается отдельно.
+        /// </summary>
+        public bool? ScaleCuda { get; set; }
 
         public string FfmpegVersion { get; set; } = string.Empty;
 

@@ -20,6 +20,20 @@ public class NvencAv1Capabilities : BaseNvencCapabilities
     /// </summary>
     public override bool SupportsLossless => false;
 
+    /// <summary>
+    /// Шкала QP у AV1 — qindex 0–255, значение уходит в драйвер как есть
+    /// (в исходниках FFmpeg для AV1 qmax = 255 против 51 у HEVC/H.264, без пересчёта).
+    /// Общей шкалы с HEVC нет: грубая отправная точка ×4 (AV1 ~95 ≈ HEVC 24 по PSNR
+    /// на тестовом материале 1440p), но на реальном контенте расходится —
+    /// зафиксировано, что AV1 100 даёт заметно ниже качество/битрейт, чем HEVC 24.
+    /// </summary>
+    public override int QpUiMaximum => 255;
+
+    /// <summary>
+    /// Подсказка шкалы qindex с ориентирами качества.
+    /// </summary>
+    public override string QpComment => "0 = авто (максимальное качество), фиксированный QP 0–255 по шкале qindex — общей шкалы с HEVC нет. Отправная точка: ×4 от QP HEVC (95–100 ≈ QP 24 по измерениям), но на реальном материале может сильно расходиться — проверяйте пробным кодированием";
+
     protected override List<SettingField> GetCodecSpecificSettings(Dictionary<string, object>? currentSettings)
     {
         return new List<SettingField>

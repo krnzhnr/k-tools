@@ -9,6 +9,7 @@ using CommunityToolkit.Mvvm.Messaging;
 using CommunityToolkit.WinUI.Controls;
 
 using KTools_App.Core;
+using KTools_App.Encoders;
 using KTools_App.Services.Contracts;
 using KTools_App.ViewModels;
 
@@ -37,6 +38,19 @@ public sealed partial class ScriptSettingsControl : UserControl
     private readonly ISettingsManager _settingsManager;
     private readonly IDialogService _dialogService;
     private readonly IWhisperModelManager? _whisperModelManager;
+    private readonly IHardwareCapabilityCache? _hardwareCache;
+
+    /// <summary>
+    /// Поколение результатов пробы, при котором построено текущее дерево настроек.
+    /// Расхождение с кэшем означает, что схема устарела и её нужно собрать заново.
+    /// </summary>
+    private int _builtCapabilityGeneration = -1;
+
+    /// <summary>
+    /// Признак, что проба аппаратных возможностей уже запрошена этим контролом:
+    /// повторные запросы при каждой пересборке схемы не нужны.
+    /// </summary>
+    private bool _hardwareProbeRequested;
 
     private class GroupVisual
     {
@@ -69,6 +83,7 @@ public sealed partial class ScriptSettingsControl : UserControl
         _settingsManager = App.Services.GetRequiredService<ISettingsManager>();
         _dialogService = App.Services.GetRequiredService<IDialogService>();
         _whisperModelManager = App.Services.GetService<IWhisperModelManager>();
+        _hardwareCache = App.Services.GetService<IHardwareCapabilityCache>();
 
         InitializeComponent();
 
@@ -153,6 +168,10 @@ public sealed partial class ScriptSettingsControl : UserControl
         // Мессенджер отписан в Unloaded: восстанавливаем приём сообщений (ишью #125).
         RegisterMessenger();
 
+        // Сообщение о завершении пробы могло прийти, пока вкладка была выгружена:
+        // сверяем поколение и при расхождении пересобираем дерево сразу.
+        RebuildIfCapabilitiesChanged();
+
         if (_activeScript != null)
         {
             _activeScript.FilesQueue.CollectionChanged -= OnFilesQueueCollectionChanged;
@@ -215,8 +234,68 @@ public sealed partial class ScriptSettingsControl : UserControl
                 return;
             }
 
-            string settingsGroup = _settingsManager.GetSafeGroupName(_activeScript.Name);
-            UpdateVisibility(settingsGroup);
+            RebuildIfCapabilitiesChanged();
+        });
+    }
+
+    /// <summary>
+    /// Пересобирает дерево настроек, если результаты пробы сменились после построения.
+    /// Раньше перестройка зависела только от смены набора ключей схемы: у полей, не
+    /// привязанных к кодеку, ключи не менялись, поэтому форма видео-кодирования оставалась
+    /// без полей энкодера до ручного переключения энкодера. Поколение пробы снимает
+    /// эту зависимость: любая завершённая проба делает построенную схему устаревшей.
+    /// </summary>
+    private void RebuildIfCapabilitiesChanged()
+    {
+        // Дерево ещё не построено (отложенная сборка): свежая схема возьмёт актуальные
+        // возможности при первом открытии вкладки, пересобирать нечего.
+        if (_activeScript == null || _builtScript == null || _pendingBuildScript != null)
+        {
+            return;
+        }
+
+        if (_hardwareCache == null || _hardwareCache.CapabilityGeneration == _builtCapabilityGeneration)
+        {
+            return;
+        }
+
+        _isSchemaRebuilding = true;
+        try
+        {
+            BuildSettingsUi(_activeScript);
+        }
+        finally
+        {
+            _isSchemaRebuilding = false;
+        }
+    }
+
+    /// <summary>
+    /// Поднимает пробу аппаратных возможностей, если она ещё не выполнялась.
+    /// Набор полей видео-кодирования зависит от поддержки NVENC, а отложенная на старте
+    /// проба иначе оставляет форму без полей энкодера до десяти секунд. Проба идемпотентна:
+    /// при дисковом кэше она занимает миллисекунды и не создаёт процессов.
+    /// </summary>
+    private void EnsureHardwareCapabilitiesProbe()
+    {
+        IHardwareCapabilityCache? cache = _hardwareCache;
+        if (cache == null || _hardwareProbeRequested || cache.IsInitialized)
+        {
+            return;
+        }
+
+        _hardwareProbeRequested = true;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await cache.InitializeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // Сбой опроса уже залогирован внутри кэша: форма остаётся в состоянии «только CPU».
+            }
         });
     }
 
@@ -362,6 +441,14 @@ public sealed partial class ScriptSettingsControl : UserControl
         _groupContainers.Clear();
         SettingsNavigationView.MenuItems.Clear();
 
+        // Набор полей зависит от пробы аппаратных возможностей (NVENC): просим её до чтения схемы.
+        EnsureHardwareCapabilitiesProbe();
+
+        // Поколение снимаем ДО чтения схемы: если проба завершится между этими шагами,
+        // дерево соберётся по старой схеме, а записанное поколение окажется старее
+        // фактического — и пересборка гарантированно произойдёт.
+        int generationBeforeBuild = _hardwareCache?.CapabilityGeneration ?? -1;
+
         string earlySettingsGroup = _settingsManager.GetSafeGroupName(script.Name);
 
         // Схему строим от живых настроек, а не от дефолтов: иначе после смены кодека
@@ -369,6 +456,8 @@ public sealed partial class ScriptSettingsControl : UserControl
         // кодироваться дефолтами. Ключи-селекторы присутствуют в схеме всегда,
         // поэтому одного прохода достаточно для верного разрешения.
         var fullSchema = script.GetFullSettingsSchema(ReadLiveSettingsSnapshot(script, earlySettingsGroup));
+
+        _builtCapabilityGeneration = generationBeforeBuild;
 
         if (fullSchema == null ||
             fullSchema.Count == 0)
@@ -774,7 +863,10 @@ public sealed partial class ScriptSettingsControl : UserControl
                         _childFieldToParentExpanderKey[childField.Key] = field.Key;
                     }
                     _generatedElements.Add((childField, childCard));
-                    groupVisual.Elements.Add(childCard);
+
+                    // В карточку группы дочерние элементы экспандера не добавляем: их видимостью
+                    // управляет сам экспандер, а принудительно выставленный Visible держал
+                    // карточку с одним заголовком даже когда все её поля были скрыты.
                 }
 
                 cardContentStack.Children.Add(expander);

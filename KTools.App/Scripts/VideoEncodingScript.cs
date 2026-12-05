@@ -1055,6 +1055,33 @@ public sealed class VideoEncodingScript : AbstractScript
                 ffmpegArgs.Add(string.Join(",", videoFilters));
             }
 
+            // ГПУ-конвертация пиксельного формата (например, 8→10 бит через scale_cuda):
+            // только когда цепочка пуста — кроп, ресайз и субтитры всё равно стаскивают
+            // кадр на CPU, и там конвертация уже идёт в том же проходе бесплатно.
+            // Проба scale_cuda не пройдена — действует прежний CPU-путь через -pix_fmt.
+            // Важно: -pix_fmt при GPU-пути убирается — иначе ffmpeg добавляет в конец
+            // программный format-фильтр и склейка cuda→CPU падает на инициализации.
+            // Декодеру приказывается держать кадры на GPU (-hwaccel_output_format cuda),
+            // иначе вход фильтра получит уже скачанный кадр и тоже упадёт.
+            bool gpuFormatUsed = false;
+            string? gpuFormatFilter = null;
+            if (videoFilters.Count == 0 && _encoderRegistry.IsGpuFormatConversionSupported)
+            {
+                gpuFormatFilter = encoderInstance.GetGpuFormatFilter(settings, encoderContext);
+            }
+            if (!string.IsNullOrEmpty(gpuFormatFilter))
+            {
+                int pixFmtIndex = ffmpegArgs.IndexOf("-pix_fmt");
+                if (pixFmtIndex >= 0 && pixFmtIndex + 1 < ffmpegArgs.Count)
+                {
+                    ffmpegArgs.RemoveRange(pixFmtIndex, 2);
+                }
+                ffmpegArgs.Add("-vf");
+                ffmpegArgs.Add(gpuFormatFilter);
+                gpuFormatUsed = true;
+                _logService.Write("scale_cuda.applied", LogLevel.Debug, LogStatus.Succeeded, $"Конвертация пиксельного формата выполняется на GPU: '{gpuFormatFilter}'", source: Name, properties: LogProps.Create("Value", gpuFormatFilter).With("Tool", "ffmpeg"));
+            }
+
             // Г) Маппинг и общие флаги
             ffmpegArgs.AddRange(new[] {
                 "-map", "0:v:0",
@@ -1076,8 +1103,14 @@ public sealed class VideoEncodingScript : AbstractScript
                 "-map_metadata", "-1"
             });
 
-            // Д) Аппаратное декодирование на входе
+            // Д) Аппаратное декодирование на входе.
+            // При GPU-конвертации кадры обязаны оставаться на GPU до самого энкодера,
+            // иначе scale_cuda получит скачанный кадр и упадёт на инициализации.
             var inputArgs = await encoderInstance.BuildInputArgumentsAsync(structure, CancellationToken);
+            if (gpuFormatUsed)
+            {
+                inputArgs.AddRange(new[] { "-hwaccel_output_format", "cuda" });
+            }
 
             // 8. Запуск процесса кодирования
             _logService.Write("script.video_encoding.ffmpeg_started", LogLevel.Debug, LogStatus.Running, $"Запущен FFmpeg для кодирования видео '{LogProps.FileName(filePath)}' -> '{LogProps.FileName(finalOutputFile)}'", source: Name, properties: LogProps.Create("Tool", "ffmpeg").With("InputName", LogProps.FileName(filePath)).With("OutputName", LogProps.FileName(finalOutputFile)));
@@ -1110,6 +1143,52 @@ public sealed class VideoEncodingScript : AbstractScript
             }
             finally
             {
+            }
+
+            // Рантайм-фолбэк: GPU-фильтр падает на этапе инициализации, если декодер
+            // отдал кадры из системной памяти (экзотический кодек без NVDEC).
+            // Падение быстрое (ни одного кадра), поэтому повтор тем же CPU-путём
+            // через -pix_fmt безопасен и выполняется ровно один раз.
+            if (!IsCancelled && gpuFormatUsed && success?.IsSuccess != true
+                && success?.OutputTail?.Contains("scale_cuda", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                int vfIndex = ffmpegArgs.IndexOf("-vf");
+                if (vfIndex >= 0 && vfIndex + 1 < ffmpegArgs.Count)
+                {
+                    ffmpegArgs.RemoveRange(vfIndex, 2);
+                }
+                // Возвращаем явный -pix_fmt: без него повтор закодировал бы в 8 бит,
+                // молча нарушив запрошенный force_10bit.
+                ffmpegArgs.AddRange(new[] { "-pix_fmt", encoderInstance.GetPixelFormat(encoderContext) });
+                // Убираем и требование держать кадры на GPU: повтор идёт CPU-путём,
+                // входной формат заново выберет сам декодер через авто-даунлоад.
+                int hwOutIndex = inputArgs.IndexOf("-hwaccel_output_format");
+                if (hwOutIndex >= 0 && hwOutIndex + 1 < inputArgs.Count)
+                {
+                    inputArgs.RemoveRange(hwOutIndex, 2);
+                }
+                gpuFormatUsed = false;
+                _logService.Write("scale_cuda.fallback_to_cpu", LogLevel.Warning, LogStatus.RetryScheduled, $"GPU-конвертация отклонена декодером, повторяется тем же CPU-путём: '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("Reason", "ScaleCudaInitFailed").With("Value", gpuFormatFilter ?? string.Empty));
+                progressCallback(fileIndex, totalCount, "Повтор CPU-путём...", 0.0);
+                success = await _ffmpegRunner.RunAsync(
+                    inputPath: filePath,
+                    outputPath: finalOutputFile,
+                    extraArgs: ffmpegArgs,
+                    inputArgs: inputArgs.Count > 0 ? inputArgs : null,
+                    overwrite: overwrite,
+                    totalDuration: structure.Duration,
+                    onProgress: progress =>
+                    {
+                        string msg = $"Кодирование | {progress.Percent:F1}%";
+                        if (progress.Fps.HasValue) msg += $" | FPS: {Convert.ToInt32(progress.Fps.Value)}";
+                        if (!string.IsNullOrEmpty(progress.Bitrate)) msg += $" | {progress.Bitrate}";
+                        if (progress.Speed.HasValue) msg += $" | Скорость: {progress.Speed.Value:F1}x";
+                        if (!string.IsNullOrEmpty(progress.Eta)) msg += $" | ETA: {progress.Eta}";
+
+                        progressCallback(fileIndex, totalCount, msg, progress.Percent, progress.Fps, progress.Bitrate);
+                    },
+                    cancellationToken: cts.Token
+                );
             }
             resultSucceeded = success?.IsSuccess == true;
             resultOutputFile = finalOutputFile;

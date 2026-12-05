@@ -38,6 +38,13 @@ public class VideoEncoderRegistry
         return GetAvailableEncoders().FirstOrDefault(e => e.StableId == stableId);
     }
 
+    /// <summary>
+    /// Возвращает true, если проба подтвердила рабочий scale_cuda:
+    /// конвертацию пиксельного формата можно держать целиком на GPU.
+    /// Иначе действует прежний CPU-путь через -pix_fmt (фолбэк без повторного запуска).
+    /// </summary>
+    public bool IsGpuFormatConversionSupported => _hardwareCache.IsNvencScaleCudaSupported;
+
     private bool IsEncoderSupported(IVideoEncoder encoder)
     {
         return encoder.IsSupported(_hardwareCache);
