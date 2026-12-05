@@ -302,6 +302,7 @@ public class VideoEncodingScaleCudaTests
             string secondJoined = string.Join(" ", captured[1].ExtraArgs);
             secondJoined.Should().NotContain("scale_cuda", "повтор обязан идти без GPU-фильтра");
             secondJoined.Should().Contain("-pix_fmt p010le", "повтор обязан вернуть -pix_fmt, иначе выйдет 8 бит вместо 10");
+            string.Join(" ", captured[1].InputArgs ?? new List<string>()).Should().NotContain("hwaccel_output_format", "повтор идёт CPU-путём: требование держать кадры на GPU снимается");
             _logService.EventsById("scale_cuda.fallback_to_cpu").Should().HaveCount(1, "откат обязан фиксироваться в журнале");
         }
         finally

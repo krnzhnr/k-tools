@@ -95,4 +95,28 @@ public class VideoEncodingQpScaleTests
         // Assert
         args.Should().ContainInOrder(new[] { "-qp", "23" });
     }
+
+    [TestMethod]
+    [DataRow("HEVC / H.265", 100, "51", "старый QP от AV1 обязан ужаться в шкалу HEVC")]
+    [DataRow("HEVC / H.265", -5, "0", "отрицательный QP обязан ужаться в ноль")]
+    [DataRow("AVC / H.264", 90, "51", "старый QP от AV1 обязан ужаться в шкалу H.264")]
+    [DataRow("AV1", 300, "255", "QP выше qindex обязан ужаться в 255")]
+    [DataRow("AV1", 90, "90", "валидный QP внутри шкалы не трогается")]
+    public void Nvenc_ConstQpOutOfRange_ClampsToCodecScale(string codec, int qp, string expected, string because)
+    {
+        // Arrange
+        var encoder = new NvencEncoder();
+        var settings = new Dictionary<string, object>
+        {
+            { "nvenc_codec", codec },
+            { "nvenc_rc", "constqp" },
+            { "v_qp", qp }
+        };
+
+        // Act
+        var args = encoder.BuildEncoderArguments(settings, Mkv);
+
+        // Assert
+        args.Should().ContainInOrder(new[] { "-qp", expected }, because);
+    }
 }

@@ -126,7 +126,9 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
 
             if (rc == "constqp")
             {
-                int qp = GetSettingValue(settings, "v_qp", 0);
+                // Кламп по шкале текущего подкодека: старая конфигурация AV1 (qp ~95-100),
+                // переключённая на HEVC (максимум 51), иначе дала бы невалидный -qp и падение FFmpeg.
+                int qp = Math.Clamp(GetSettingValue(settings, "v_qp", 0), 0, QpUiMaximum);
                 args.AddRange(new[] { "-qp", qp.ToString() });
             }
             else

@@ -1160,6 +1160,13 @@ public sealed class VideoEncodingScript : AbstractScript
                 // Возвращаем явный -pix_fmt: без него повтор закодировал бы в 8 бит,
                 // молча нарушив запрошенный force_10bit.
                 ffmpegArgs.AddRange(new[] { "-pix_fmt", encoderInstance.GetPixelFormat(encoderContext) });
+                // Убираем и требование держать кадры на GPU: повтор идёт CPU-путём,
+                // входной формат заново выберет сам декодер через авто-даунлоад.
+                int hwOutIndex = inputArgs.IndexOf("-hwaccel_output_format");
+                if (hwOutIndex >= 0 && hwOutIndex + 1 < inputArgs.Count)
+                {
+                    inputArgs.RemoveRange(hwOutIndex, 2);
+                }
                 gpuFormatUsed = false;
                 _logService.Write("scale_cuda.fallback_to_cpu", LogLevel.Warning, LogStatus.RetryScheduled, $"GPU-конвертация отклонена декодером, повторяется тем же CPU-путём: '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("Reason", "ScaleCudaInitFailed").With("Value", gpuFormatFilter ?? string.Empty));
                 progressCallback(fileIndex, totalCount, "Повтор CPU-путём...", 0.0);
