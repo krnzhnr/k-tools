@@ -41,6 +41,24 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
     /// </summary>
     public virtual bool SupportsLossless => true;
 
+    /// <summary>
+    /// Признак поддержки сплит-кодирования (-split_encode_mode) подкодека.
+    /// Есть у HEVC и AV1, отсутствует у H.264 (драйвер игнорирует флаг с предупреждением
+    /// о неиспользованной опции, поэтому поле скрыто, а флаг не передаётся).
+    /// </summary>
+    public virtual bool SupportsSplitEncode => true;
+
+    /// <summary>
+    /// Верхняя граница поля QP в интерфейсе. У HEVC и H.264 шкала QP 0–51,
+    /// у AV1 — шкала qindex 0–255 (одно и то же число даёт разное качество).
+    /// </summary>
+    public virtual int QpUiMaximum => 51;
+
+    /// <summary>
+    /// Подсказка шкалы QP для интерфейса с ориентирами качества.
+    /// </summary>
+    public virtual string QpComment => "0 = авто (максимальное качество), фиксированный QP 0–51. Ориентиры: 18–23 высокое качество, 28 среднее, 35 и выше с заметными потерями";
+
     public virtual string GetPixelFormat(bool force10Bit)
     {
         return (Supports10Bit && force10Bit) ? "p010le" : "yuv420p";
@@ -68,6 +86,10 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
     {
         var fields = GetCommonNvencSettings(hardwareCache, currentSettings);
         fields.AddRange(GetCodecSpecificSettings(currentSettings));
+        if (SupportsSplitEncode)
+        {
+            fields.Add(SplitEncodeModeHelper.CreateSettingField());
+        }
         return fields;
     }
 
@@ -175,6 +197,14 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
             {
                 args.AddRange(new[] { "-multipass", multipass });
             }
+        }
+
+        // Сплит-кодирование обслуживает параллелизм движков, а не rate control,
+        // поэтому действует и в lossless (связка lossless и split проверена кодированием).
+        // H.264 флаг не принимает: для него SupportsSplitEncode выключен.
+        if (SupportsSplitEncode)
+        {
+            SplitEncodeModeHelper.AppendArguments(settings, args);
         }
 
         AppendCodecSpecificArguments(settings, context, args);
@@ -304,7 +334,7 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
                 SettingType.Int,
                 0,
                 "Видео:Битрейт",
-                comment: "0 = авто, или фикс. QP (0-51). Меньше = лучше",
+                comment: QpComment,
                 column: 1,
                 colSpan: 1,
                 visibilityConditions: new List<SettingVisibilityCondition>
@@ -316,7 +346,7 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
                     new("lossless", "True")
                 },
                 minimum: 0,
-                maximum: 51
+                maximum: QpUiMaximum
             ),
             new SettingField(
                 "min_bitrate",
