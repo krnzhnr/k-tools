@@ -653,11 +653,14 @@ public sealed class VideoEncodingScript : AbstractScript
                 }
 
                 // Если по ключевым словам подходящих дорожек не найдено,
-                // действуем строго в соответствии с выбранной настройкой sub_not_found_action
+                // действуем строго в соответствии с выбранной настройкой sub_not_found_action.
+                // Сравнение терпимо к регистру и пробелам, чтобы выбор «Спрашивать»
+                // из сохранённых настроек всегда приводил к запросу.
                 if (targetSubTrack == null)
                 {
                     string notFoundAction = GetSettingValue(settings, "sub_not_found_action", "Пропускать хардсаб");
-                    if (notFoundAction == "Спрашивать" && subTracks.Count > 0 && _dialogService != null)
+                    bool askMode = string.Equals(notFoundAction?.Trim(), "Спрашивать", StringComparison.OrdinalIgnoreCase);
+                    if (askMode && subTracks.Count > 0 && _dialogService != null)
                     {
                         _logService.Write(
                             "script.video_encoding.subtitles_prompt",
@@ -692,7 +695,7 @@ public sealed class VideoEncodingScript : AbstractScript
                                 properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
                         }
                     }
-                    else
+                    else if (!askMode)
                     {
                         _logService.Write(
                             "script.video_encoding.subtitles_not_found_skipped",
@@ -700,7 +703,27 @@ public sealed class VideoEncodingScript : AbstractScript
                             LogStatus.Skipped,
                             $"Надписи по ключевым словам не найдены для файла '{LogProps.FileName(filePath)}', хардсаб пропущен",
                             source: Name,
-                            properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
+                            properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Value", notFoundAction));
+                    }
+                    else if (subTracks.Count == 0)
+                    {
+                        _logService.Write(
+                            "script.video_encoding.subtitles_not_found_skipped",
+                            LogLevel.Info,
+                            LogStatus.Skipped,
+                            $"В файле '{LogProps.FileName(filePath)}' нет дорожек субтитров, спрашивать не о чем: хардсаб пропущен",
+                            source: Name,
+                            properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Count", 0).With("Value", notFoundAction));
+                    }
+                    else
+                    {
+                        _logService.Write(
+                            "script.video_encoding.subtitles_prompt_unavailable",
+                            LogLevel.Warning,
+                            LogStatus.Skipped,
+                            $"Выбор дорожки субтитров для файла '{LogProps.FileName(filePath)}' недоступен: служба диалогов не подключена, хардсаб пропущен",
+                            source: Name,
+                            properties: LogProps.Create("ErrorCode", "DIALOG_UNAVAILABLE").With("InputName", LogProps.FileName(filePath)).With("Value", notFoundAction));
                     }
                 }
 

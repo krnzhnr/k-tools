@@ -1418,6 +1418,217 @@ public class VideoEncodingScriptTests
     }
 
     /// <summary>
+    /// Проверяет, что значение 'Спрашивать' с другим регистром и пробелами тоже приводит к запросу выбора дорожки.
+    /// </summary>
+    [TestMethod]
+    public async Task ExecuteSingleAsync_SubtitlesNotFound_AskModeValueCaseInsensitive_AsksUser()
+    {
+        // Arrange
+        string tempSourceFile = Path.Combine(Path.GetTempPath(), "test_ask_case.mkv");
+        File.WriteAllText(tempSourceFile, "dummy media");
+
+        var chosenTrack = new MediaTrack { TrackId = 1, TrackType = "subtitles", Codec = "ass", Name = "Full Dialogue" };
+        var structure = new MediaStructure { FilePath = tempSourceFile, Duration = 30.0 };
+        structure.Tracks.Add(new MediaTrack { TrackId = 0, TrackType = "video", Codec = "h264", Name = "Video" });
+        structure.Tracks.Add(chosenTrack);
+        _mediaProbeServiceMock.Setup(p => p.ProbeAsync(tempSourceFile, It.IsAny<CancellationToken>())).ReturnsAsync(structure);
+
+        var dialogMock = new Mock<IDialogService>();
+        dialogMock.Setup(d => d.ChooseSubtitleTrackAsync(
+                Path.GetFileName(tempSourceFile),
+                It.IsAny<IReadOnlyList<MediaTrack>>()))
+            .ReturnsAsync(chosenTrack);
+
+        var encoders = new List<KTools_App.Encoders.IVideoEncoder>
+        {
+            new KTools_App.Encoders.NvencEncoder(),
+            new KTools_App.Encoders.CpuEncoder()
+        };
+        var hardwareCacheMock = new Mock<KTools_App.Encoders.IHardwareCapabilityCache>();
+        hardwareCacheMock.Setup(c => c.IsNvencSupported).Returns(true);
+        var registry = new KTools_App.Encoders.VideoEncoderRegistry(encoders, hardwareCacheMock.Object);
+
+        var scriptWithDialog = new VideoEncodingScript(
+            _logServiceMock.Object,
+            _settingsManagerMock.Object,
+            _pathManagerMock.Object,
+            _ffmpegRunnerMock.Object,
+            _mediaProbeServiceMock.Object,
+            registry,
+            dialogMock.Object);
+
+        _ffmpegRunnerMock.Setup(r => r.ExtractSubtitleAsync(tempSourceFile, It.IsAny<int>(), It.IsAny<string>(), true, It.IsAny<CancellationToken>(), It.IsAny<ProcessExecutionContext>()))
+            .Callback<string, int, string, bool, CancellationToken, ProcessExecutionContext>((inP, idx, outP, rel, ct, ctx) => File.WriteAllText(outP, "[Events]\nDialogue: ..."))
+            .ReturnsAsync(MockBuilders.ProcessSucceeded());
+
+        List<string>? capturedExtraArgs = null;
+        _ffmpegRunnerMock.Setup(r => r.RunAsync(
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<List<string>>(), It.IsAny<List<string>>(),
+            It.IsAny<bool>(), It.IsAny<double>(), It.IsAny<Action<ProgressInfo>>(), It.IsAny<CancellationToken>()
+        )).Callback<string, string, List<string>, List<string>, bool, double, Action<ProgressInfo>, CancellationToken, ProcessExecutionContext>(
+            (inP, outP, extArgs, inArgs, ovr, dur, prog, ct, ctx) => capturedExtraArgs = extArgs
+        ).ReturnsAsync(MockBuilders.ProcessSucceeded());
+
+        var settings = new Dictionary<string, object>
+        {
+            { "encoder", "NVENC" },
+            { "burn_in_subtitles", true },
+            { "sub_not_found_action", "  спрашивать " }
+        };
+
+        try
+        {
+            // Act
+            await scriptWithDialog.ExecuteSingleAsync(tempSourceFile, settings, Path.GetTempPath(), (idx, total, status, pct, fps, bit) => { }, 0, 1);
+
+            // Assert
+            dialogMock.Verify(d => d.ChooseSubtitleTrackAsync(Path.GetFileName(tempSourceFile), It.IsAny<IReadOnlyList<MediaTrack>>()), Times.Once);
+            _ffmpegRunnerMock.Verify(r => r.ExtractSubtitleAsync(tempSourceFile, It.IsAny<int>(), It.IsAny<string>(), true, It.IsAny<CancellationToken>(), It.IsAny<ProcessExecutionContext>()), Times.Once);
+        }
+        finally
+        {
+            if (File.Exists(tempSourceFile)) File.Delete(tempSourceFile);
+        }
+    }
+
+    /// <summary>
+    /// Проверяет, что при режиме 'Спрашивать' и полном отсутствии дорожек субтитров запрос не показывается:
+    /// выбирать не из чего, хардсаб пропускается без извлечения.
+    /// </summary>
+    [TestMethod]
+    public async Task ExecuteSingleAsync_SubtitlesNotFound_AskMode_NoTracks_DoesNotAskAndSkips()
+    {
+        // Arrange
+        string tempSourceFile = Path.Combine(Path.GetTempPath(), "test_ask_no_tracks.mkv");
+        File.WriteAllText(tempSourceFile, "dummy media");
+
+        var structure = new MediaStructure { FilePath = tempSourceFile, Duration = 30.0 };
+        structure.Tracks.Add(new MediaTrack { TrackId = 0, TrackType = "video", Codec = "h264", Name = "Video" });
+        structure.Tracks.Add(new MediaTrack { TrackId = 1, TrackType = "audio", Codec = "aac", Name = "Audio" });
+        _mediaProbeServiceMock.Setup(p => p.ProbeAsync(tempSourceFile, It.IsAny<CancellationToken>())).ReturnsAsync(structure);
+
+        var dialogMock = new Mock<IDialogService>();
+        dialogMock.Setup(d => d.ChooseSubtitleTrackAsync(
+                Path.GetFileName(tempSourceFile),
+                It.IsAny<IReadOnlyList<MediaTrack>>()))
+            .ReturnsAsync((MediaTrack?)null);
+
+        var encoders = new List<KTools_App.Encoders.IVideoEncoder>
+        {
+            new KTools_App.Encoders.NvencEncoder(),
+            new KTools_App.Encoders.CpuEncoder()
+        };
+        var hardwareCacheMock = new Mock<KTools_App.Encoders.IHardwareCapabilityCache>();
+        hardwareCacheMock.Setup(c => c.IsNvencSupported).Returns(true);
+        var registry = new KTools_App.Encoders.VideoEncoderRegistry(encoders, hardwareCacheMock.Object);
+
+        var scriptWithDialog = new VideoEncodingScript(
+            _logServiceMock.Object,
+            _settingsManagerMock.Object,
+            _pathManagerMock.Object,
+            _ffmpegRunnerMock.Object,
+            _mediaProbeServiceMock.Object,
+            registry,
+            dialogMock.Object);
+
+        List<string>? capturedExtraArgs = null;
+        _ffmpegRunnerMock.Setup(r => r.RunAsync(
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<List<string>>(), It.IsAny<List<string>>(),
+            It.IsAny<bool>(), It.IsAny<double>(), It.IsAny<Action<ProgressInfo>>(), It.IsAny<CancellationToken>()
+        )).Callback<string, string, List<string>, List<string>, bool, double, Action<ProgressInfo>, CancellationToken, ProcessExecutionContext>(
+            (inP, outP, extArgs, inArgs, ovr, dur, prog, ct, ctx) => capturedExtraArgs = extArgs
+        ).ReturnsAsync(MockBuilders.ProcessSucceeded());
+
+        var settings = new Dictionary<string, object>
+        {
+            { "encoder", "NVENC" },
+            { "burn_in_subtitles", true },
+            { "sub_not_found_action", "Спрашивать" }
+        };
+
+        try
+        {
+            // Act
+            await scriptWithDialog.ExecuteSingleAsync(tempSourceFile, settings, Path.GetTempPath(), (idx, total, status, pct, fps, bit) => { }, 0, 1);
+
+            // Assert
+            dialogMock.Verify(d => d.ChooseSubtitleTrackAsync(It.IsAny<string>(), It.IsAny<IReadOnlyList<MediaTrack>>()), Times.Never);
+            _ffmpegRunnerMock.Verify(r => r.ExtractSubtitleAsync(tempSourceFile, It.IsAny<int>(), It.IsAny<string>(), true, It.IsAny<CancellationToken>(), It.IsAny<ProcessExecutionContext>()), Times.Never);
+            capturedExtraArgs.Should().NotBeNull();
+            capturedExtraArgs.Should().NotContain(s => s.Contains("subtitles="));
+            _logServiceMock.Verify(l => l.Write(
+                "script.video_encoding.subtitles_not_found_skipped",
+                LogLevel.Info,
+                LogStatus.Skipped,
+                It.Is<string>(m => m.Contains("нет дорожек субтитров")),
+                It.IsAny<Exception>(),
+                It.IsAny<string>(),
+                It.IsAny<LogContext>(),
+                It.IsAny<IReadOnlyDictionary<string, object?>>()), Times.Once);
+        }
+        finally
+        {
+            if (File.Exists(tempSourceFile)) File.Delete(tempSourceFile);
+        }
+    }
+
+    /// <summary>
+    /// Проверяет, что при режиме 'Спрашивать', но без подключённой службы диалогов кодирование
+    /// продолжается без запроса и без исключения: хардсаб пропускается.
+    /// </summary>
+    [TestMethod]
+    public async Task ExecuteSingleAsync_SubtitlesNotFound_AskMode_NoDialogService_SkipsWithoutThrow()
+    {
+        // Arrange
+        string tempSourceFile = Path.Combine(Path.GetTempPath(), "test_ask_no_dialog.mkv");
+        File.WriteAllText(tempSourceFile, "dummy media");
+
+        var structure = new MediaStructure { FilePath = tempSourceFile, Duration = 30.0 };
+        structure.Tracks.Add(new MediaTrack { TrackId = 0, TrackType = "video", Codec = "h264", Name = "Video" });
+        structure.Tracks.Add(new MediaTrack { TrackId = 1, TrackType = "subtitles", Codec = "ass", Name = "Full Dialogue" });
+        _mediaProbeServiceMock.Setup(p => p.ProbeAsync(tempSourceFile, It.IsAny<CancellationToken>())).ReturnsAsync(structure);
+
+        List<string>? capturedExtraArgs = null;
+        _ffmpegRunnerMock.Setup(r => r.RunAsync(
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<List<string>>(), It.IsAny<List<string>>(),
+            It.IsAny<bool>(), It.IsAny<double>(), It.IsAny<Action<ProgressInfo>>(), It.IsAny<CancellationToken>()
+        )).Callback<string, string, List<string>, List<string>, bool, double, Action<ProgressInfo>, CancellationToken, ProcessExecutionContext>(
+            (inP, outP, extArgs, inArgs, ovr, dur, prog, ct, ctx) => capturedExtraArgs = extArgs
+        ).ReturnsAsync(MockBuilders.ProcessSucceeded());
+
+        var settings = new Dictionary<string, object>
+        {
+            { "encoder", "NVENC" },
+            { "burn_in_subtitles", true },
+            { "sub_not_found_action", "Спрашивать" }
+        };
+
+        try
+        {
+            // Act: базовый _script собран без службы диалогов.
+            await _script.ExecuteSingleAsync(tempSourceFile, settings, Path.GetTempPath(), (idx, total, status, pct, fps, bit) => { }, 0, 1);
+
+            // Assert
+            _ffmpegRunnerMock.Verify(r => r.ExtractSubtitleAsync(tempSourceFile, It.IsAny<int>(), It.IsAny<string>(), true, It.IsAny<CancellationToken>(), It.IsAny<ProcessExecutionContext>()), Times.Never);
+            capturedExtraArgs.Should().NotBeNull();
+            capturedExtraArgs.Should().NotContain(s => s.Contains("subtitles="));
+            _logServiceMock.Verify(l => l.Write(
+                "script.video_encoding.subtitles_prompt_unavailable",
+                LogLevel.Warning,
+                LogStatus.Skipped,
+                It.IsAny<string>(),
+                It.IsAny<Exception>(),
+                It.IsAny<string>(),
+                It.IsAny<LogContext>(),
+                It.IsAny<IReadOnlyDictionary<string, object?>>()), Times.Once);
+        }
+        finally
+        {
+            if (File.Exists(tempSourceFile)) File.Delete(tempSourceFile);
+        }
+    }
+
+    /// <summary>
     /// Создаёт структуру с одной видеодорожкой заданного разрешения для тестов масштабирования.
     /// </summary>
     private MediaStructure CreateScaleStructure(string file, string resolution)
