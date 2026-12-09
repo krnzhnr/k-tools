@@ -1,6 +1,4 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
-
 using Microsoft.UI.Xaml.Data;
 
 namespace KTools_App.Converters;

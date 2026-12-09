@@ -1,7 +1,4 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-
 using KTools_App.Models;
 
 namespace KTools_App.Diagnostics;

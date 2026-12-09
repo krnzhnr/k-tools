@@ -1,11 +1,5 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
+﻿// -*- coding: utf-8 -*-
 using System.Text.RegularExpressions;
-using System.Threading;
-using System.Threading.Tasks;
 
 using KTools_App.Core;
 using KTools_App.Diagnostics;
@@ -460,7 +454,7 @@ public sealed class TrackExtractorScript : AbstractScript
 
             double duration = structure.Duration;
 
-            var cts = CreateLinkedCancellationSource(cancellationToken);
+            using var cts = CreateLinkedCancellationSource(cancellationToken);
 
             Action<ProgressInfo> onProgress = p =>
             {

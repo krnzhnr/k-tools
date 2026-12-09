@@ -1,8 +1,4 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.ComponentModel;
-
 using KTools_App.ViewModels;
 
 using Microsoft.Extensions.DependencyInjection;

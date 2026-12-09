@@ -1,6 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-
+﻿// -*- coding: utf-8 -*-
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using CommunityToolkit.Mvvm.Messaging;

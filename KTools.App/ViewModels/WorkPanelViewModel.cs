@@ -1,13 +1,6 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
+﻿// -*- coding: utf-8 -*-
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
-using System.IO;
-using System.Linq;
-using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -17,7 +10,6 @@ using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Models;
 using KTools_App.Services.Contracts;
-using KTools_App.UI.Controls;
 
 using ExecutionContext = KTools_App.Models.ExecutionContext;
 
@@ -858,12 +850,10 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
 
         AppendJournalText(
             script,
-            $"Начало обработки: {filesList.Count} файлов.",
-            session.BatchContext);
+            $"Начало обработки: {filesList.Count} файлов.");
         AppendJournalText(
             script,
-            $"🚀 Запуск скрипта '{script.Name}' для {filesList.Count} файлов.",
-            session.BatchContext);
+            $"🚀 Запуск скрипта '{script.Name}' для {filesList.Count} файлов.");
         WriteQueueEvent(
             "exec.queue.started",
             LogLevel.Info,
@@ -1051,7 +1041,6 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
             session,
             index,
             total,
-            $"Обработка файла {index + 1} из {total}",
             0.0);
         WriteItemEvent(
             fileItem,
@@ -1089,7 +1078,6 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
                         session,
                         index,
                         total,
-                        $"Файл {index + 1} из {total} ({percentValue:F0}%)",
                         percentValue,
                         fps,
                         bitrate);
@@ -1238,7 +1226,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
             return;
         }
 
-        AppendJournalMessages(session.Script, context, result);
+        AppendJournalMessages(session.Script, result);
         WriteItemEvent(fileItem, context, ItemEventId(result.Status), ItemLevel(result.Status), result.LogStatus, "Элемент очереди завершён", result, result.DurationMs);
         if (!IsItemDetached(fileItem))
         {
@@ -1254,7 +1242,6 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
             session,
             index,
             total,
-            $"Файл {index + 1} из {total} завершён",
             100.0);
     }
 
@@ -1414,7 +1401,6 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
             {
                 ExecutionStatus.Succeeded => CleanupState.Completed,
                 ExecutionStatus.Cancelled => CleanupState.Partial,
-                ExecutionStatus.Skipped => CleanupState.NotRequired,
                 _ => CleanupState.Partial
             };
             ExecutionResult queueResult = ExecutionResult.Create(
@@ -1428,10 +1414,10 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
             {
                 session.LastQueueResult = queueResult;
             }
-            AppendJournalText(script, finalStatus, batch);
+            AppendJournalText(script, finalStatus);
             if (aggregateStatus == ExecutionStatus.Succeeded)
             {
-                AppendJournalText(script, "🎉 Все файлы успешно обработаны.", batch);
+                AppendJournalText(script, "🎉 Все файлы успешно обработаны.");
             }
             WriteQueueEvent(
                 "exec.queue.ended",
@@ -1524,7 +1510,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
             session.LastQueueResult = queueResult;
         }
 
-        AppendJournalText(script, queueResult.Messages[0], session.BatchContext);
+        AppendJournalText(script, queueResult.Messages[0]);
         WriteQueueEvent(
             "exec.queue.empty",
             LogLevel.Error,
@@ -1654,26 +1640,25 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         return _queueExecution.EnsureSession(script, items);
     }
 
-    private void AppendJournalText(AbstractScript script, string message, ExecutionContext? context)
+    private void AppendJournalText(AbstractScript script, string message)
     {
         script.AppendToLog($"{message}{Environment.NewLine}");
         script.RaiseStateChanged();
     }
 
-    private void AppendJournalMessages(AbstractScript script, ExecutionContext context, ExecutionResult result)
+    private void AppendJournalMessages(AbstractScript script, ExecutionResult result)
     {
         if (result.Messages.Count == 0)
         {
             AppendJournalText(
                 script,
-                result.Status == ExecutionStatus.Succeeded ? "Элемент завершён." : "Элемент не завершён.",
-                context);
+                result.Status == ExecutionStatus.Succeeded ? "Элемент завершён." : "Элемент не завершён.");
             return;
         }
 
         foreach (string message in result.Messages)
         {
-            AppendJournalText(script, message, context);
+            AppendJournalText(script, message);
         }
     }
 
@@ -1938,7 +1923,6 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         QueueExecutionSession session,
         int fileIndex,
         int totalCount,
-        string status,
         double filePercent,
         double? fps = null,
         string? bitrate = null)
@@ -2505,6 +2489,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         if (disposing)
         {
             WeakReferenceMessenger.Default.UnregisterAll(this);
+            _probeCts.Dispose();
         }
 
         _disposed = true;

@@ -1,6 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-
+﻿// -*- coding: utf-8 -*-
 using KTools_App.Diagnostics;
 
 namespace KTools_App;
@@ -126,6 +124,12 @@ public readonly struct AppEventId : IEquatable<AppEventId>
         return new AppEventId(value);
     }
 
+    // CA2225: именованная альтернатива неявного приведения — метод From(string);
+    // правило ищет буквально FromString/ToAppEventId и свой From не узнаёт.
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Usage",
+        "CA2225:Operator overloads have named alternates",
+        Justification = "Альтернатива оператору — AppEventId.From(string) с валидацией формата; дублирующий FromString не нужен.")]
     public static implicit operator AppEventId(string value) => From(value);
 
     public static bool operator ==(AppEventId left, AppEventId right) => left.Equals(right);

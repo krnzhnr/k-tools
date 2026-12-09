@@ -1,6 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-
+﻿// -*- coding: utf-8 -*-
 namespace KTools_App.Services.Contracts;
 
 /// <summary>

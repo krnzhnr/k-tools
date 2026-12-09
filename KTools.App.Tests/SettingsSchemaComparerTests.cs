@@ -1,7 +1,6 @@
 // -*- coding: utf-8 -*-
-using System.Collections.Generic;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using FluentAssertions;
+
 using KTools_App.Core;
 
 namespace KTools_App.Tests;
@@ -66,6 +65,6 @@ public class SettingsSchemaComparerTests
         // Act & Assert
         SettingsSchemaComparer.HasSameKeys(schema, new[] { "a", "b", "c" }).Should().BeFalse();
         SettingsSchemaComparer.HasSameKeys(schema, new[] { "a" }).Should().BeFalse();
-        SettingsSchemaComparer.HasSameKeys(schema, new string[0]).Should().BeFalse();
+        SettingsSchemaComparer.HasSameKeys(schema, Array.Empty<string>()).Should().BeFalse();
     }
 }

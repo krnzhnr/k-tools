@@ -1,11 +1,9 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
 using System.Text;
 using System.Text.Json;
+
 using FluentAssertions;
+
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Tests.TestHelpers;
@@ -62,7 +60,7 @@ public class LogServiceJsonlTests
 
         string[] lines = ReadLinesShared(service.CurrentLogFile!);
         lines.Should().HaveCount(count, "одно событие — одна физическая строка");
-        lines.Should().OnlyContain(line => line.StartsWith("{", StringComparison.Ordinal) && line.EndsWith("}", StringComparison.Ordinal));
+        lines.Should().OnlyContain(line => line.Length > 1 && line[0] == '{' && line.EndsWith('}'));
         lines.Should().OnlyHaveUniqueItems();
     }
 

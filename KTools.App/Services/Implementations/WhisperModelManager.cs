@@ -1,12 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Net.Http;
-using System.Threading;
-using System.Threading.Tasks;
-
+﻿// -*- coding: utf-8 -*-
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
@@ -537,7 +529,7 @@ public sealed class WhisperModelManager : IWhisperModelManager
                     ["Stage"] = "vad_download",
                     ["HostLabel"] = SafeHostLabel(VadModelDownloadUrl)
                 });
-            using var response = await _httpClient.GetAsync(VadModelDownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            using var response = await _httpClient.GetAsync(new Uri(VadModelDownloadUrl), HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             response.EnsureSuccessStatusCode();
 
             await using (var contentStream = await response.Content.ReadAsStreamAsync(cancellationToken))

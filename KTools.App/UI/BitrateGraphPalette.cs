@@ -1,10 +1,8 @@
-// -*- coding: utf-8 -*-
-using System;
+﻿// -*- coding: utf-8 -*-
+using Microsoft.UI;
 
 using Windows.UI;
 using Windows.UI.ViewManagement;
-
-using Microsoft.UI;
 
 namespace KTools_App.UI;
 

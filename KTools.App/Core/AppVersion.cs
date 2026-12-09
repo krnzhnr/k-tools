@@ -1,5 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
+﻿// -*- coding: utf-8 -*-
 using System.Reflection;
 
 namespace KTools_App.Core;

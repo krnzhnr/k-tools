@@ -1,12 +1,6 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 using FluentAssertions;
+
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Tests.TestHelpers;

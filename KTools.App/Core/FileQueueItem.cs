@@ -1,9 +1,6 @@
-// -*- coding: utf-8 -*-
-using System;
+﻿// -*- coding: utf-8 -*-
 using System.ComponentModel;
 using System.Globalization;
-using System.IO;
-using System.Linq;
 using System.Runtime.CompilerServices;
 
 using KTools_App.Models;
@@ -524,7 +521,6 @@ public sealed class FileQueueItem : INotifyPropertyChanged
     private static readonly SolidColorBrush FailedBrush = new(Microsoft.UI.ColorHelper.FromArgb(255, 232, 17, 35));     // Красный
     private static readonly SolidColorBrush CancelledBrush = new(Microsoft.UI.ColorHelper.FromArgb(255, 128, 128, 128)); // Серый
     private static readonly SolidColorBrush SecondaryFallbackBrush = new(Microsoft.UI.ColorHelper.FromArgb(255, 150, 150, 150)); // Нейтральный вторичный
-    private static readonly SolidColorBrush TertiaryFallbackBrush = new(Microsoft.UI.ColorHelper.FromArgb(255, 120, 120, 120));
 
     /// <summary>
     /// Цвет иконки статуса.

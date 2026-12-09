@@ -1,9 +1,5 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
+﻿// -*- coding: utf-8 -*-
 using System.Collections.ObjectModel;
-using System.IO;
-using System.Linq;
 using System.Text.Json.Serialization;
 
 using KTools_App.Core;

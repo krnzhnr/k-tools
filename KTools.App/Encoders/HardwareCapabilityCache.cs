@@ -1,18 +1,13 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
 using System.Diagnostics;
 using System.Globalization;
-using System.IO;
-using System.Linq;
 using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
-
-using Microsoft.Win32;
 
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
+
+using Microsoft.Win32;
 
 namespace KTools_App.Encoders;
 

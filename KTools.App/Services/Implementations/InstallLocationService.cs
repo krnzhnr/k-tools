@@ -1,7 +1,5 @@
-// -*- coding: utf-8 -*-
-using System;
+﻿// -*- coding: utf-8 -*-
 using System.Diagnostics;
-using System.IO;
 using System.Reflection;
 
 using KTools_App.Core;

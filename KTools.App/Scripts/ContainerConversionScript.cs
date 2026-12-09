@@ -1,11 +1,5 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
+﻿// -*- coding: utf-8 -*-
 using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
 
 using KTools_App.Core;
 using KTools_App.Diagnostics;
@@ -234,7 +228,7 @@ public sealed class ContainerConversionScript : AbstractScript
             extraArgs.Add("dump_extra");
         }
 
-        var cts = CreateLinkedCancellationSource(cancellationToken);
+        using var cts = CreateLinkedCancellationSource(cancellationToken);
 
         var ffmpegTask = _ffmpegRunner.RunAsync(
             inputPath: filePath,

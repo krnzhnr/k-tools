@@ -1,6 +1,4 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
 using System.Text;
 
 using KTools_App.Core;

@@ -1,8 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
+﻿// -*- coding: utf-8 -*-
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -87,11 +83,6 @@ public sealed class AssParser : IAssParser
     // Регулярное выражение для удаления ASS-тегов форматирования.
     private static readonly Regex TagPattern = new(
         @"\{[^}]*\}",
-        RegexOptions.Compiled);
-
-    // Регулярное выражение для поиска слов в верхнем регистре (от 2-х букв).
-    private static readonly Regex CapsPattern = new(
-        @"\b[A-ZА-ЯЁ]{2,}\b",
         RegexOptions.Compiled);
 
 

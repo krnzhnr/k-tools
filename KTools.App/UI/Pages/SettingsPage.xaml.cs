@@ -1,6 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-
+﻿// -*- coding: utf-8 -*-
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
@@ -165,81 +163,6 @@ public partial class SettingsPage : Page
             await _dialogService.ShowMessageAsync(
                 "Ошибка выбора директории",
                 "Не удалось открыть окно выбора папки. Подробности записаны в журнал.");
-        }
-    }
-
-    /// <summary>
-    /// Обработчик клика по переменной форматирования. Копирует ее значение в буфер обмена
-    /// и показывает временный статус «Скопировано!».
-    /// </summary>
-    private void CopyVariableButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is Button btn && btn.CommandParameter is string varText)
-        {
-            try
-            {
-                var dataPackage = new Windows.ApplicationModel.DataTransfer.DataPackage();
-                dataPackage.SetText(varText);
-                Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(dataPackage);
-
-                Grid btnGrid;
-                FrameworkElement normalContent;
-                TextBlock copiedContent;
-
-                if (btn.Content is Grid existingGrid && existingGrid.Tag?.ToString() == "CopiedWrapperGrid")
-                {
-                    btnGrid = existingGrid;
-                    normalContent = (FrameworkElement)btnGrid.Children[0];
-                    copiedContent = (TextBlock)btnGrid.Children[1];
-                }
-                else
-                {
-                    btnGrid = new Grid { Tag = "CopiedWrapperGrid", HorizontalAlignment = HorizontalAlignment.Stretch };
-                    normalContent = (FrameworkElement)btn.Content;
-
-                    // Безопасное получение ресурса темы с проверкой типа
-                    Microsoft.UI.Xaml.Media.Brush? accentBrush = null;
-                    if (Application.Current.Resources.TryGetValue("AccentTextFillColorPrimaryBrush", out var brushObj))
-                    {
-                        accentBrush = brushObj as Microsoft.UI.Xaml.Media.Brush;
-                    }
-
-                    copiedContent = new TextBlock
-                    {
-                        Text = "Скопировано!",
-                        FontSize = 12,
-                        FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                        HorizontalAlignment = HorizontalAlignment.Center,
-                        VerticalAlignment = VerticalAlignment.Center,
-                        Visibility = Visibility.Collapsed
-                    };
-                    if (accentBrush != null)
-                    {
-                        copiedContent.Foreground = accentBrush;
-                    }
-
-                    btn.Content = null;
-                    btnGrid.Children.Add(normalContent);
-                    btnGrid.Children.Add(copiedContent);
-                    btn.Content = btnGrid;
-                }
-
-                normalContent.Opacity = 0;
-                copiedContent.Visibility = Visibility.Visible;
-
-                var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-                timer.Tick += (s2, ev) =>
-                {
-                    copiedContent.Visibility = Visibility.Collapsed;
-                    normalContent.Opacity = 1;
-                    timer.Stop();
-                };
-                timer.Start();
-            }
-            catch (Exception ex)
-            {
-                App.Services.GetRequiredService<ILogService>().Write("ui.clipboard.write_failed", LogLevel.Warning, LogStatus.Failed, "Значение не скопировано в буфер обмена", ex, nameof(SettingsPage), properties: LogProps.Create("ErrorCode", "CLIPBOARD_WRITE_FAILED"));
-            }
         }
     }
 

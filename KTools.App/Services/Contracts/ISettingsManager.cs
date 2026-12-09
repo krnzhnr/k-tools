@@ -1,8 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.Threading.Tasks;
-
+﻿// -*- coding: utf-8 -*-
 using KTools_App.Core;
 
 namespace KTools_App.Services.Contracts;

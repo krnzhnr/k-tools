@@ -1,10 +1,6 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
+﻿// -*- coding: utf-8 -*-
 using System.Collections.ObjectModel;
 using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
 
 using KTools_App.Diagnostics;
 using KTools_App.Models;
@@ -79,6 +75,12 @@ public abstract class AbstractScript
     /// <summary>
     /// Декларативная схема параметров настроек скрипта.
     /// </summary>
+    // CA1721: свойство отдаёт схему без контекста, метод GetSettingsSchema —
+    // схему с учётом текущих значений настроек. Это разные контракты, не дубль.
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Naming",
+        "CA1721:Property names should not match get methods",
+        Justification = "SettingsSchema и GetSettingsSchema(currentSettings) возвращают разные вещи: декларацию и схему с применёнными значениями.")]
     public virtual List<SettingField> SettingsSchema => new();
 
     public virtual List<SettingField> GetSettingsSchema(Dictionary<string, object>? currentSettings = null)

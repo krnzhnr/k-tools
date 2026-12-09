@@ -1,13 +1,15 @@
 // -*- coding: utf-8 -*-
 using System.Collections.ObjectModel;
+
 using FluentAssertions;
-using Moq;
+
 using KTools_App.Core;
-using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
 using KTools_App.Tests.TestHelpers;
 using KTools_App.UI.Controls;
 using KTools_App.ViewModels;
+
+using Moq;
 
 namespace KTools_App.Tests.ViewModels;
 

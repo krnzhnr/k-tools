@@ -1,14 +1,7 @@
-// -*- coding: utf-8 -*-
-using System;
+﻿// -*- coding: utf-8 -*-
 using System.Buffers;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Net.Http;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Threading;
-using System.Threading.Tasks;
 
 using KTools_App.Core;
 using KTools_App.Diagnostics;
@@ -309,7 +302,7 @@ public sealed class UpdateService : IUpdateService
     {
         // Скачиваем файл с отслеживанием прогресса
         using (var response = await _httpClient.GetAsync(
-            target.Url,
+            new Uri(target.Url),
             HttpCompletionOption.ResponseHeadersRead,
             cancellationToken))
         {
@@ -562,7 +555,7 @@ public sealed class UpdateService : IUpdateService
     /// </summary>
     private async Task<List<GitHubReleaseDto>> FetchReleasesAsync(CancellationToken cancellationToken)
     {
-        var response = await _httpClient.GetAsync(GitHubApiUrl, cancellationToken);
+        var response = await _httpClient.GetAsync(new Uri(GitHubApiUrl), cancellationToken);
         response.EnsureSuccessStatusCode();
 
         string json = await response.Content.ReadAsStringAsync(cancellationToken);
@@ -677,7 +670,7 @@ public sealed class UpdateService : IUpdateService
                 return null;
             }
 
-            string body = await _httpClient.GetStringAsync(checksumAsset.BrowserDownloadUrl, cancellationToken);
+            string body = await _httpClient.GetStringAsync(new Uri(checksumAsset.BrowserDownloadUrl), cancellationToken);
             foreach (string rawLine in body.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
             {
                 string line = rawLine.Trim().TrimStart('*');

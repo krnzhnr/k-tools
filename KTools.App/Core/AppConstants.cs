@@ -1,10 +1,5 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.Linq;
-
 using Microsoft.UI;
-using Microsoft.UI.Xaml.Controls;
 
 using Windows.UI;
 

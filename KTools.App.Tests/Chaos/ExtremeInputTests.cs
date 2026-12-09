@@ -1,19 +1,15 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Threading;
-using System.Threading.Tasks;
 using FluentAssertions;
-using Moq;
-using KTools_App;
+
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Models;
 using KTools_App.Services.Contracts;
-using ExecutionContext = KTools_App.Models.ExecutionContext;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using KTools_App.Tests.TestHelpers;
+
+using Moq;
+
+using ExecutionContext = KTools_App.Models.ExecutionContext;
 
 namespace KTools_App.Tests.Chaos;
 

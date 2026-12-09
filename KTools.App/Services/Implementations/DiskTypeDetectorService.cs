@@ -1,7 +1,5 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
 using System.Collections.Concurrent;
-using System.IO;
 using System.Runtime.InteropServices;
 
 using KTools_App.Core;
@@ -216,6 +214,7 @@ public sealed class DiskTypeDetectorService : IDiskTypeDetectorService
         public bool IncursSeekPenalty;
     }
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(
         string lpFileName,
@@ -226,6 +225,7 @@ public sealed class DiskTypeDetectorService : IDiskTypeDetectorService
         uint dwFlagsAndAttributes,
         IntPtr hTemplateFile);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool DeviceIoControl(
         IntPtr hDevice,

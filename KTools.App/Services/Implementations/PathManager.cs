@@ -1,8 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-
+﻿// -*- coding: utf-8 -*-
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
 
@@ -710,6 +706,7 @@ public sealed class PathManager : IPathManager
         return path;
     }
 
+    [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
     [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "GetShortPathNameW", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
     private static extern uint GetShortPathName(string lpszLongPath, System.Text.StringBuilder lpszShortPath, uint cchBuffer);
 

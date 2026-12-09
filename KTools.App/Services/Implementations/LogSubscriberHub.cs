@@ -1,9 +1,5 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.Threading;
+﻿// -*- coding: utf-8 -*-
 using System.Threading.Channels;
-using System.Threading.Tasks;
 
 using KTools_App.Diagnostics;
 

@@ -1,5 +1,4 @@
 // -*- coding: utf-8 -*-
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using FluentAssertions;
 
 using KTools_App.Infrastructure;

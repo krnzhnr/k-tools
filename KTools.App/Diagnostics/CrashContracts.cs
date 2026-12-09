@@ -1,9 +1,4 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Threading;
-using System.Threading.Tasks;
-
-using KTools_App.Core;
+﻿using KTools_App.Core;
 
 namespace KTools_App.Diagnostics;
 

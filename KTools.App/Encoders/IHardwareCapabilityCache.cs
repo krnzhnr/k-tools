@@ -1,6 +1,4 @@
-// -*- coding: utf-8 -*-
-using System.Threading.Tasks;
-
+﻿// -*- coding: utf-8 -*-
 namespace KTools_App.Encoders;
 
 /// <summary>

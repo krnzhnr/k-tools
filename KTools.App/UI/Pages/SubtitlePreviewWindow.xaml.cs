@@ -1,6 +1,4 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
 using KTools_App.Core;
@@ -30,6 +28,7 @@ public sealed class SubtitlePreviewWindow : Window
         uint uIdSubclass,
         IntPtr dwRefData);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport(
         "comctl32.dll",
         CharSet = CharSet.Auto,
@@ -41,6 +40,7 @@ public sealed class SubtitlePreviewWindow : Window
         uint uIdSubclass,
         IntPtr dwRefData);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport(
         "comctl32.dll",
         CharSet = CharSet.Auto,
@@ -52,7 +52,7 @@ public sealed class SubtitlePreviewWindow : Window
         IntPtr wParam,
         IntPtr lParam);
 
-    private SubclassProc? _subclassProcDelegate;
+    private readonly SubclassProc? _subclassProcDelegate;
     /// <summary>
     /// Инициализирует новый экземпляр класса SubtitlePreviewWindow.
     /// </summary>

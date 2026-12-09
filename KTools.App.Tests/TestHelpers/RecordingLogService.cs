@@ -1,8 +1,6 @@
 // -*- coding: utf-8 -*-
-using System;
 using System.Collections.Concurrent;
-using System.Collections.Generic;
-using System.Linq;
+
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;

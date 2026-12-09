@@ -1,6 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
+﻿// -*- coding: utf-8 -*-
 using System.Globalization;
 
 using CommunityToolkit.Mvvm.ComponentModel;

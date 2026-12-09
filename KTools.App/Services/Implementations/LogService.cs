@@ -1,18 +1,11 @@
-// -*- coding: utf-8 -*-
-using System;
+﻿// -*- coding: utf-8 -*-
 using System.Buffers;
-using System.Collections.Generic;
-using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Globalization;
-using System.IO;
-using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Threading;
 using System.Threading.Channels;
-using System.Threading.Tasks;
 
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
@@ -100,7 +93,7 @@ public sealed class LogService : ILogService, IDisposable
     private bool _sessionStarted;
     private string _effectiveDirectory = string.Empty;
     private string _requestedDirectory = string.Empty;
-    private string _baseFileName = string.Empty;
+    private readonly string _baseFileName = string.Empty;
 
     public LogService()
         : this(null)
@@ -367,7 +360,7 @@ public sealed class LogService : ILogService, IDisposable
         }
         catch (Exception)
         {
-            WriteLegacyFallback(level, status, message, source);
+            WriteLegacyFallback(level, status, source);
         }
     }
 
@@ -722,7 +715,7 @@ public sealed class LogService : ILogService, IDisposable
         return AppVersion.Resolve();
     }
 
-    private void WriteLegacyFallback(LogLevel level, LogStatus status, string message, string source)
+    private void WriteLegacyFallback(LogLevel level, LogStatus status, string source)
     {
         try
         {

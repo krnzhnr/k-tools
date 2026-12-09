@@ -1,9 +1,5 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
+﻿// -*- coding: utf-8 -*-
 using System.Text;
-using System.Threading;
 
 using KTools_App.Core;
 

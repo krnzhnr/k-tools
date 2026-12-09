@@ -1,11 +1,5 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
+﻿// -*- coding: utf-8 -*-
 using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
 
 using KTools_App.Core;
 using KTools_App.Diagnostics;
@@ -483,7 +477,7 @@ public sealed class AudioEncodingScript : AbstractScript
         _logService.Write("media.metadata.detected", LogLevel.Debug, LogStatus.Succeeded, $"Медиафайл '{originalName}': длительность {duration:F2} с, аудиоканалов: {audioChannels}", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("DurationMs", duration * 1000d).With("AudioChannels", audioChannels));
 
         // 7. Подготавливаем процесс кодирования
-        var cts = CreateLinkedCancellationSource(cancellationToken);
+        using var cts = CreateLinkedCancellationSource(cancellationToken);
         ProcessResult? success = null;
 
         if (targetFormat.Equals("QAAC", StringComparison.OrdinalIgnoreCase))

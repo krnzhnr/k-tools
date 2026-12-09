@@ -1,20 +1,12 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
+﻿// -*- coding: utf-8 -*-
 using System.Diagnostics;
-using System.IO;
-using System.Linq;
-using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
 
 using KTools_App.Diagnostics;
 using KTools_App.Encoders;
 using KTools_App.Services.Contracts;
 
-using SharpCompress.Common;
 using SharpCompress.Compressors.Xz;
 using SharpCompress.Readers;
 
@@ -925,7 +917,6 @@ public class DependencyManager : IDependencyManager
     }
 
     private readonly Dictionary<string, bool> _updatesAvailable = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string> _installedVersionsCache = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Проверяет, доступно ли обновление для указанной зависимости.
@@ -1607,7 +1598,7 @@ public class DependencyManager : IDependencyManager
                     ["FileName"] = dep.ArchiveName
                 });
             var downloadToken = _activeDownloads[key].Token;
-            using (var response = await _httpClient.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead, downloadToken))
+            using (var response = await _httpClient.GetAsync(new Uri(downloadUrl), HttpCompletionOption.ResponseHeadersRead, downloadToken))
             {
                 response.EnsureSuccessStatusCode();
                 long? totalBytes = response.Content.Headers.ContentLength;

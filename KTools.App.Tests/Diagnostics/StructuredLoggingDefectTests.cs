@@ -1,12 +1,5 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Text;
 using System.Text.RegularExpressions;
-using System.Threading;
-using System.Threading.Tasks;
 
 using FluentAssertions;
 
@@ -14,10 +7,7 @@ using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Infrastructure;
 using KTools_App.Models;
-using KTools_App.Services.Contracts;
 using KTools_App.Tests.TestHelpers;
-
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace KTools_App.Tests.Diagnostics;
 
@@ -688,7 +678,7 @@ public sealed class StructuredLoggingDefectTests
         string source = File.ReadAllText(Path.Combine(AppSourceDirectory, "Services", "Implementations", "LogService.cs"));
 
         // Arrange
-        var calls = Regex.Matches(source, @"ApplyRetentionIfBudgetAged\(").Count;
+        var calls = Regex.Count(source, @"ApplyRetentionIfBudgetAged\(");
 
         // Assert
         calls.Should().BeGreaterThan(1, "проверка бюджета каталога между ротациями обязана быть задействована, а не мертва");
@@ -887,51 +877,6 @@ public sealed class StructuredLoggingDefectTests
         }
 
         return found;
-    }
-    private static string ExtractBalancedBody(string text, int bodyStart)
-    {
-        int depth = 0;
-        int i = bodyStart;
-        while (i < text.Length)
-        {
-            char c = text[i];
-            if (c == '"' || c == '\'')
-            {
-                char quote = c;
-                i++;
-                while (i < text.Length)
-                {
-                    if (text[i] == '\\')
-                    {
-                        i += 2;
-                        continue;
-                    }
-
-                    if (text[i] == quote)
-                    {
-                        break;
-                    }
-
-                    i++;
-                }
-            }
-            else if (c == '{')
-            {
-                depth++;
-            }
-            else if (c == '}')
-            {
-                depth--;
-                if (depth == 0)
-                {
-                    return text[bodyStart..i];
-                }
-            }
-
-            i++;
-        }
-
-        return text[bodyStart..];
     }
 
     /// <summary>
@@ -1158,12 +1103,6 @@ public sealed class StructuredLoggingDefectTests
         }
 
         return source[bodyStart..];
-    }
-
-    private static string FirstLine(string statement)
-    {
-        string line = statement.Split('\n')[0].Trim();
-        return line.Length > 160 ? line[..160] : line;
     }
 
     private static string Relative(string path)

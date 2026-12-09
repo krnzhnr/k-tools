@@ -1,13 +1,10 @@
 // -*- coding: utf-8 -*-
-using System;
-
 using FluentAssertions;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+using KTools_App.UI;
 
 using Windows.UI;
 using Windows.UI.ViewManagement;
-
-using KTools_App.UI;
 
 namespace KTools_App.Tests;
 

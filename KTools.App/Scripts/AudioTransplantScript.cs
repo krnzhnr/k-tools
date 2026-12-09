@@ -1,21 +1,12 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
+﻿// -*- coding: utf-8 -*-
 using System.Globalization;
-using System.IO;
-using System.Linq;
 using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
 
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Infrastructure;
 using KTools_App.Models;
 using KTools_App.Services.Contracts;
-using KTools_App.UI;
-
-using Microsoft.UI.Dispatching;
 
 using ExecutionContext = KTools_App.Models.ExecutionContext;
 

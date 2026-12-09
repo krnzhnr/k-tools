@@ -1,8 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.Threading;
-
+﻿// -*- coding: utf-8 -*-
 using KTools_App.Models;
 
 namespace KTools_App.Core;

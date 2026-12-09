@@ -1,17 +1,13 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
 using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
+
 using FluentAssertions;
-using Moq;
+
 using KTools_App.Core;
-using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
 using KTools_App.Tests.TestHelpers;
+
+using Moq;
 
 namespace KTools_App.Tests.Settings;
 
@@ -23,8 +19,6 @@ namespace KTools_App.Tests.Settings;
 [TestClass]
 public class SettingsMutableReferenceTests
 {
-    private const int DebounceSettleMilliseconds = 900;
-
     private Mock<IPathManager> _pathManagerMock = null!;
     private RecordingLogService _logService = null!;
     private string _tempSettingsDir = null!;

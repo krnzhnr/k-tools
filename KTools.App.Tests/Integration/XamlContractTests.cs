@@ -1,12 +1,8 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
 using System.Reflection;
 using System.Text.RegularExpressions;
+
 using FluentAssertions;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace KTools_App.Tests.Integration;
 
@@ -536,7 +532,7 @@ public class XamlContractTests
             "без костылей лёгкой стилизации: состояния берутся из штатного стиля кнопки");
         mainWindowXaml.Should().NotContain("InfoBarSuccessSeverityBackgroundBrush",
             "без тонированного фона: нейтральный хром кнопки плюс зелёная иконка");
-        int solidSuccessUses = Regex.Matches(mainWindowXaml, "SystemFillColorSuccessBrush").Count;
+        int solidSuccessUses = Regex.Count(mainWindowXaml, "SystemFillColorSuccessBrush");
         solidSuccessUses.Should().Be(1,
             "зелёная кисть только у иконки пилюли, как у иконок истории расчётов");
 

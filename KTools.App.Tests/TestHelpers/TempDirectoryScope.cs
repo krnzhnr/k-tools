@@ -1,6 +1,4 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.IO;
 using System.Text;
 
 namespace KTools_App.Tests.TestHelpers;

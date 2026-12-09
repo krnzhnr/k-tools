@@ -1,11 +1,6 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
+﻿// -*- coding: utf-8 -*-
 using System.Collections.ObjectModel;
 using System.Diagnostics;
-using System.IO;
-using System.Linq;
-using System.Threading.Tasks;
 
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -14,7 +9,6 @@ using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Models;
 using KTools_App.Services.Contracts;
-using KTools_App.UI.Pages;
 
 namespace KTools_App.ViewModels;
 

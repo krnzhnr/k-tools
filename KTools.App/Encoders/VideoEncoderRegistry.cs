@@ -1,8 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.Linq;
-
+﻿// -*- coding: utf-8 -*-
 namespace KTools_App.Encoders;
 
 /// <summary>

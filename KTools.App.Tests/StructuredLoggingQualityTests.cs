@@ -1,15 +1,11 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
 using System.Text.RegularExpressions;
+
 using FluentAssertions;
+
 using KTools_App.Core;
 using KTools_App.Diagnostics;
-using KTools_App.Services.Contracts;
 using KTools_App.Tests.TestHelpers;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace KTools_App.Tests;
 

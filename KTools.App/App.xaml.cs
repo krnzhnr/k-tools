@@ -1,8 +1,4 @@
-using System;
-using System.Collections.Generic;
-using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
+﻿using System.Text;
 
 using CommunityToolkit.Mvvm.Messaging;
 
@@ -49,7 +45,7 @@ public partial class App : Application
     /// Имя переменной окружения для явного переопределения минимального уровня журналирования.
     /// </summary>
     public const string MinLevelEnvironmentVariable = "KTOOLS_LOG_MIN_LEVEL";
-    internal static readonly LogLevel ReleaseMinLevel = LogLevel.Info;
+    internal const LogLevel ReleaseMinLevel = LogLevel.Info;
     internal static readonly TimeSpan ProcessTerminationTimeout = TimeSpan.FromSeconds(3);
 
     /// <summary>
@@ -2001,14 +1997,17 @@ public partial class App : Application
         }
     }
 
+    [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
     private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
+    [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
 
+    [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
     private static extern bool IsIconic(IntPtr hWnd);

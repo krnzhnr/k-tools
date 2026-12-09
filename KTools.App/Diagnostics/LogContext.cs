@@ -1,6 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
+﻿// -*- coding: utf-8 -*-
 using System.Globalization;
 
 namespace KTools_App.Diagnostics;
@@ -91,7 +89,7 @@ public sealed class LogContext
             result!["Attempt"] = attempt.Value;
         }
 
-        return result is null || result.Count == 0 ? EmptyProperties : result;
+        return result.Count == 0 ? EmptyProperties : result;
 
         static void Add(Dictionary<string, object?> target, string key, string? value)
         {

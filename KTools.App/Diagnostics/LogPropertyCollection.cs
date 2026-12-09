@@ -1,7 +1,5 @@
-// -*- coding: utf-8 -*-
-using System;
+﻿// -*- coding: utf-8 -*-
 using System.Collections;
-using System.Collections.Generic;
 
 namespace KTools_App.Diagnostics;
 

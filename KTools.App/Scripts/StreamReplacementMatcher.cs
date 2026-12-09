@@ -1,9 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-
+﻿// -*- coding: utf-8 -*-
 using KTools_App.Core;
 
 namespace KTools_App.Scripts;

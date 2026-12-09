@@ -1,12 +1,7 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
+﻿// -*- coding: utf-8 -*-
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
-using System.IO;
-using System.Linq;
-using System.Threading.Tasks;
 
 using CommunityToolkit.Mvvm.ComponentModel;
 
@@ -16,7 +11,6 @@ using KTools_App.Infrastructure;
 using KTools_App.Models;
 using KTools_App.Services.Contracts;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 
@@ -569,7 +563,7 @@ public sealed class SubtitlePreviewLine : ObservableObject
     {
         if (IsOriginallyEmpty)
         {
-            if (_isChecked != false || _status != "Пустая" || _statusColor != "#ff85c0" || _isTextStrikethrough != true || _finalText != string.Empty)
+            if (_isChecked != false || _status != "Пустая" || _statusColor != "#ff85c0" || _isTextStrikethrough != true || !string.IsNullOrEmpty(_finalText))
             {
                 _isChecked = false;
                 _status = "Пустая";

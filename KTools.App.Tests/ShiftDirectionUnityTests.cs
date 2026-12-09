@@ -1,17 +1,13 @@
 // -*- coding: utf-8 -*-
-using System.Collections.Generic;
+using FluentAssertions;
 
 using KTools_App.Core;
-using KTools_App.Infrastructure;
 using KTools_App.Scripts;
 using KTools_App.Services.Contracts;
 using KTools_App.Tests.TestHelpers;
 using KTools_App.UI.Pages;
 
-using Microsoft.VisualStudio.TestTools.UnitTesting;
-
 using Moq;
-using FluentAssertions;
 
 namespace KTools_App.Tests;
 

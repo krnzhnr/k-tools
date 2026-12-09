@@ -1,10 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
-
+﻿// -*- coding: utf-8 -*-
 using CommunityToolkit.Mvvm.Messaging;
 using CommunityToolkit.WinUI.Controls;
 
@@ -392,7 +386,7 @@ public sealed partial class ScriptSettingsControl : UserControl
         string settingsGroup = _settingsManager.GetSafeGroupName(script.Name);
         if (_settingsManager.GetSetting(settingsGroup, "lossless", false))
         {
-            ApplyFastestPresetOnLossless(settingsGroup);
+            ApplyFastestPresetOnLossless();
         }
     }
 
@@ -587,7 +581,7 @@ public sealed partial class ScriptSettingsControl : UserControl
 
         if (_settingsManager.GetSetting(settingsGroup, "lossless", false))
         {
-            ApplyFastestPresetOnLossless(settingsGroup);
+            ApplyFastestPresetOnLossless();
         }
 
         _builtScript = script;
@@ -740,7 +734,7 @@ public sealed partial class ScriptSettingsControl : UserControl
                     }
                     else if (field.Key == "lossless")
                     {
-                        ApplyFastestPresetOnLossless(settingsGroup);
+                        ApplyFastestPresetOnLossless();
                     }
                     UpdatePreview();
                 };
@@ -1167,7 +1161,7 @@ public sealed partial class ScriptSettingsControl : UserControl
                         UpdateVisibility(settingsGroup);
                         if (field.Key == "encoder" && _settingsManager.GetSetting(settingsGroup, "lossless", false))
                         {
-                            ApplyFastestPresetOnLossless(settingsGroup);
+                            ApplyFastestPresetOnLossless();
                         }
 
                         UpdatePreview();
@@ -1975,7 +1969,7 @@ public sealed partial class ScriptSettingsControl : UserControl
                 else if (key.Equals(BitrateAutoMode.MaxBitrateKey(prefix), StringComparison.OrdinalIgnoreCase))
                 {
                     int bufSize = newValue * 2;
-                    UpdateIntSettingAndUI(settingsGroup, BitrateAutoMode.BufsizeKey(prefix), bufSize);
+                    UpdateIntSettingAndUI(BitrateAutoMode.BufsizeKey(prefix), bufSize);
                 }
             }
         }
@@ -1994,12 +1988,12 @@ public sealed partial class ScriptSettingsControl : UserControl
         int vBr = targetBitrate ?? _settingsManager.GetSetting(settingsGroup, BitrateAutoMode.TargetBitrateKey(prefix), 4000);
         var (minBr, maxBr, bufSize) = BitrateAutoMode.ComputeBounds(vBr);
 
-        UpdateIntSettingAndUI(settingsGroup, BitrateAutoMode.MinBitrateKey(prefix), minBr);
-        UpdateIntSettingAndUI(settingsGroup, BitrateAutoMode.MaxBitrateKey(prefix), maxBr);
-        UpdateIntSettingAndUI(settingsGroup, BitrateAutoMode.BufsizeKey(prefix), bufSize);
+        UpdateIntSettingAndUI(BitrateAutoMode.MinBitrateKey(prefix), minBr);
+        UpdateIntSettingAndUI(BitrateAutoMode.MaxBitrateKey(prefix), maxBr);
+        UpdateIntSettingAndUI(BitrateAutoMode.BufsizeKey(prefix), bufSize);
     }
 
-    private void ApplyFastestPresetOnLossless(string settingsGroup)
+    private void ApplyFastestPresetOnLossless()
     {
         var presetsToSync = new[] { ("nvenc_preset", "p1"), ("x265_preset", "ultrafast"), ("x264_preset", "ultrafast") };
         foreach (var (key, fastest) in presetsToSync)
@@ -2071,7 +2065,7 @@ public sealed partial class ScriptSettingsControl : UserControl
         }
     }
 
-    private void UpdateIntSettingAndUI(string settingsGroup, string key, int value)
+    private void UpdateIntSettingAndUI(string key, int value)
     {
         ViewModel.CommitSetting(key, value);
 

@@ -1,9 +1,5 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
+﻿// -*- coding: utf-8 -*-
 using System.ComponentModel;
-using System.IO;
-using System.Linq;
 
 using KTools_App.Core;
 using KTools_App.Diagnostics;

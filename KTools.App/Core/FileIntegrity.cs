@@ -1,6 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.IO;
+﻿// -*- coding: utf-8 -*-
 using System.Security.Cryptography;
 
 namespace KTools_App.Core;

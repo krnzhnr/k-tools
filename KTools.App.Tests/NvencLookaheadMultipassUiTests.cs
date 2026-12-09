@@ -1,7 +1,6 @@
 // -*- coding: utf-8 -*-
-using System.Collections.Generic;
 using FluentAssertions;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
+
 using KTools_App.Core;
 using KTools_App.Encoders;
 

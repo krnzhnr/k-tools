@@ -1,5 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
+﻿// -*- coding: utf-8 -*-
 using System.Globalization;
 
 using KTools_App.Core;

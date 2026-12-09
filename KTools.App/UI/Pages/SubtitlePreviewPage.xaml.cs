@@ -1,10 +1,7 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
 using System.ComponentModel;
-using System.Linq;
 
 using KTools_App.Infrastructure;
-using KTools_App.Services.Contracts;
 using KTools_App.ViewModels;
 
 using Microsoft.Extensions.DependencyInjection;
@@ -23,6 +20,11 @@ namespace KTools_App.UI.Pages;
 /// </summary>
 public sealed partial class SubtitlePreviewPage : Page
 {
+    // Курсор «рука»: InputSystemCursor живёт всё время работы страницы,
+    // поэтому создаётся один раз, а не на каждое наведение указателя.
+    private static readonly Microsoft.UI.Input.InputSystemCursor HandCursor =
+        Microsoft.UI.Input.InputSystemCursor.Create(Microsoft.UI.Input.InputSystemCursorShape.Hand);
+
     private IAssParser _assParser => App.Services.GetRequiredService<IAssParser>();
     /// <summary>
     /// Предоставляет доступ к элементу заголовка окна для интеграции с TitleBar.
@@ -465,27 +467,6 @@ public sealed partial class SubtitlePreviewPage : Page
         OwnerWindow?.Close();
     }
 
-    /// <summary>
-    /// Ищет файл иконки сначала в корне каталога приложения (установленная версия),
-    /// затем в подпапке Assets (dev-сборка). Возвращает абсолютный путь или null.
-    /// </summary>
-    private static string? ResolveIconPath(string baseDirectory, string fileName)
-    {
-        string rootPath = System.IO.Path.Combine(baseDirectory, fileName);
-        if (System.IO.File.Exists(rootPath))
-        {
-            return rootPath;
-        }
-
-        string assetsPath = System.IO.Path.Combine(baseDirectory, "Assets", fileName);
-        if (System.IO.File.Exists(assetsPath))
-        {
-            return assetsPath;
-        }
-
-        return null;
-    }
-
     private void AddPatternButton_Click(object sender, RoutedEventArgs e)
     {
         var vm = new PatternItemViewModel(string.Empty, true, true);
@@ -526,9 +507,8 @@ public sealed partial class SubtitlePreviewPage : Page
     {
         if (sender is UIElement element)
         {
-            var cursor = Microsoft.UI.Input.InputSystemCursor.Create(Microsoft.UI.Input.InputSystemCursorShape.Hand);
             typeof(UIElement).GetProperty("ProtectedCursor", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)
-                ?.SetValue(element, cursor);
+                ?.SetValue(element, HandCursor);
         }
     }
 }

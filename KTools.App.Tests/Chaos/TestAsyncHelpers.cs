@@ -1,7 +1,4 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.Threading.Tasks;
-
 namespace KTools_App.Tests.Chaos;
 
 /// <summary>

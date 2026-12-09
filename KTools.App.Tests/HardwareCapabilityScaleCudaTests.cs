@@ -1,14 +1,12 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.IO;
 using System.Text.Json;
-using System.Threading.Tasks;
+
 using FluentAssertions;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
-using Moq;
-using KTools_App.Core;
+
 using KTools_App.Encoders;
 using KTools_App.Services.Contracts;
+
+using Moq;
 
 namespace KTools_App.Tests;
 
@@ -26,9 +24,9 @@ public class HardwareCapabilityScaleCudaTests
     private Mock<IPathManager> _pathManagerMock = null!;
     private string _tempDir = null!;
     private string _cacheFile = null!;
-    private string _ffmpegVersion = "9.0";
-    private string _driverVersion = "621.24";
-    private string _deviceFingerprint = "NVIDIA GeForce RTX 5070 Ti";
+    private readonly string _ffmpegVersion = "9.0";
+    private readonly string _driverVersion = "621.24";
+    private readonly string _deviceFingerprint = "NVIDIA GeForce RTX 5070 Ti";
 
     [TestInitialize]
     public void Setup()

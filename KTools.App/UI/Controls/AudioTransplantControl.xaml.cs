@@ -1,11 +1,4 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
-
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Scripts;
@@ -102,45 +95,6 @@ public sealed partial class AudioTransplantControl : UserControl
         _logService = App.Services.GetRequiredService<ILogService>();
     }
 
-    /// <summary>
-    /// Полный сброс состояния полей формы в памяти при запуске/перезапуске скрипта.
-    /// </summary>
-    private void ResetFormState()
-    {
-        _isUpdatingUi = true;
-        CancelSourceProbe();
-        CancelDestProbe();
-        try
-        {
-            SourcePathTextBox.Text = string.Empty;
-            DestPathTextBox.Text = string.Empty;
-            SubtitlesPathTextBox.Text = string.Empty;
-
-            SourceTrackComboBox.Items.Clear();
-            SourceTrackComboBox.PlaceholderText = "Сначала выберите файл источника...";
-
-            DestTrackComboBox.Items.Clear();
-            DestTrackComboBox.PlaceholderText = "Сначала выберите целевое видео...";
-
-            UpdateShiftStatusText(0);
-
-            if (_activeScript is AudioTransplantScript script)
-            {
-                script.SourceFilePath = string.Empty;
-                script.DestFilePath = string.Empty;
-                script.SubtitlesFilePath = string.Empty;
-                script.ShiftMs = 0;
-                script.SourceTrackIndex = 0;
-                script.DestTrackIndex = 0;
-                script.FilesQueue.Clear();
-            }
-        }
-        finally
-        {
-            _isUpdatingUi = false;
-        }
-    }
-
     #region Drag & Drop обработчики
 
     private void Card_DragOver(object sender, DragEventArgs e)
@@ -203,7 +157,7 @@ public sealed partial class AudioTransplantControl : UserControl
 
     private async void BrowseSource_Click(object sender, RoutedEventArgs e)
     {
-        string? file = await PickSingleFileAsync("Медиафайлы", new[] { ".mkv", ".mp4", ".avi", ".m2ts", ".ts", ".wav", ".flac", ".mp3", ".aac", ".ac3", ".dts", ".mka" });
+        string? file = await PickSingleFileAsync(new[] { ".mkv", ".mp4", ".avi", ".m2ts", ".ts", ".wav", ".flac", ".mp3", ".aac", ".ac3", ".dts", ".mka" });
         if (!string.IsNullOrEmpty(file))
         {
             SourcePathTextBox.Text = file;
@@ -212,7 +166,7 @@ public sealed partial class AudioTransplantControl : UserControl
 
     private async void BrowseDest_Click(object sender, RoutedEventArgs e)
     {
-        string? file = await PickSingleFileAsync("Видеоконтейнеры", new[] { ".mkv", ".mp4", ".avi", ".m2ts", ".ts", ".webm" });
+        string? file = await PickSingleFileAsync(new[] { ".mkv", ".mp4", ".avi", ".m2ts", ".ts", ".webm" });
         if (!string.IsNullOrEmpty(file))
         {
             DestPathTextBox.Text = file;
@@ -221,7 +175,7 @@ public sealed partial class AudioTransplantControl : UserControl
 
     private async void BrowseSubtitles_Click(object sender, RoutedEventArgs e)
     {
-        string? file = await PickSingleFileAsync("Файлы субтитров", new[] { ".ass", ".srt", ".vtt", ".ssa" });
+        string? file = await PickSingleFileAsync(new[] { ".ass", ".srt", ".vtt", ".ssa" });
         if (!string.IsNullOrEmpty(file))
         {
             SubtitlesPathTextBox.Text = file;
@@ -233,7 +187,7 @@ public sealed partial class AudioTransplantControl : UserControl
         SubtitlesPathTextBox.Text = string.Empty;
     }
 
-    private static async Task<string?> PickSingleFileAsync(string description, string[] extensions)
+    private static async Task<string?> PickSingleFileAsync(string[] extensions)
     {
         var picker = new FileOpenPicker();
         InitPickerWindow(picker);

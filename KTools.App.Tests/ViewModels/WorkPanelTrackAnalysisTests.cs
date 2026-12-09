@@ -1,8 +1,5 @@
 // -*- coding: utf-8 -*-
-using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.Threading;
-using System.Threading.Tasks;
 
 using FluentAssertions;
 
@@ -11,8 +8,6 @@ using KTools_App.Services.Contracts;
 using KTools_App.Tests.Chaos;
 using KTools_App.Tests.TestHelpers;
 using KTools_App.ViewModels;
-
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 using Moq;
 

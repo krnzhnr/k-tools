@@ -1,9 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
-
+﻿// -*- coding: utf-8 -*-
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
 

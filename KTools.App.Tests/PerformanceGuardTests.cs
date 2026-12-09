@@ -1,24 +1,20 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
-using System.IO;
-using System.Linq;
 using System.Reflection;
 using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
+
 using FluentAssertions;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
-using Moq;
+
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Infrastructure;
 using KTools_App.Models;
 using KTools_App.Services.Contracts;
-using KTools_App.ViewModels;
 using KTools_App.Tests.TestHelpers;
+using KTools_App.ViewModels;
+
+using Moq;
 
 namespace KTools_App.Tests;
 
@@ -137,14 +133,14 @@ public class PerformanceGuardTests
         object session = prepare!.Invoke(vm, new object[] { script, filesList })!;
 
         // Act: два файла по 25% и 75% => средний прогресс очереди 50%
-        method!.Invoke(vm, new object[] { session, 0, 2, "тест", 25.0, 0.0, "" });
-        method.Invoke(vm, new object[] { session, 1, 2, "тест", 75.0, 0.0, "" });
+        method!.Invoke(vm, new object[] { session, 0, 2, 25.0, 0.0, "" });
+        method.Invoke(vm, new object[] { session, 1, 2, 75.0, 0.0, "" });
 
         // Assert
         script.SavedGlobalProgress.Should().BeApproximately(50.0, 0.001);
 
         // Act: обновление значения одного файла не должно «размножать» сумму
-        method.Invoke(vm, new object[] { session, 0, 2, "тест", 40.0, 0.0, "" });
+        method.Invoke(vm, new object[] { session, 0, 2, 40.0, 0.0, "" });
 
         // Assert: (40 + 75) / 2 = 57.5
         script.SavedGlobalProgress.Should().BeApproximately(57.5, 0.001);
@@ -618,12 +614,6 @@ public class PerformanceGuardTests
         }
 
         return null;
-    }
-
-    private static string GetRepositoryRoot()
-    {
-        return TryGetRepositoryRoot()
-            ?? throw new DirectoryNotFoundException("Не удалось найти корень репозитория с файлом KTools.slnx.");
     }
 
     private static string GetRepositoryFile(params string[] relativeParts)

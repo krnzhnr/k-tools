@@ -1,6 +1,4 @@
-// -*- coding: utf-8 -*-
-using System.Collections.Generic;
-
+﻿// -*- coding: utf-8 -*-
 namespace KTools_App.Core;
 
 /// <summary>

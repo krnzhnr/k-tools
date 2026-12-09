@@ -1,20 +1,17 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.Messaging;
+
 using FluentAssertions;
-using Moq;
+
 using KTools_App.Core;
 using KTools_App.Encoders;
 using KTools_App.Infrastructure;
 using KTools_App.Services.Contracts;
-using KTools_App.Services.Implementations;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using KTools_App.Tests.TestHelpers;
+
+using Microsoft.Extensions.DependencyInjection;
+
+using Moq;
 
 namespace KTools_App.Tests.Chaos;
 

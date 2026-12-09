@@ -1,7 +1,7 @@
 // -*- coding: utf-8 -*-
 using FluentAssertions;
+
 using KTools_App.UI.Controls;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace KTools_App.Tests;
 

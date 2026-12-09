@@ -1,8 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.Linq;
-
+﻿// -*- coding: utf-8 -*-
 using CommunityToolkit.Mvvm.Messaging;
 
 using KTools_App.Core;

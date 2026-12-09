@@ -1,7 +1,4 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
-using System.IO;
-
 namespace KTools_App.Core;
 
 /// <summary>

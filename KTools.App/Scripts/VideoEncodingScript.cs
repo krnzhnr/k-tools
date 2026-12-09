@@ -1,15 +1,7 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
+﻿// -*- coding: utf-8 -*-
 using System.Collections.Specialized;
-using System.Diagnostics;
 using System.Globalization;
-using System.IO;
-using System.Linq;
 using System.Text;
-using System.Text.RegularExpressions;
-using System.Threading;
-using System.Threading.Tasks;
 
 using KTools_App.Core;
 using KTools_App.Diagnostics;
@@ -17,6 +9,7 @@ using KTools_App.Encoders;
 using KTools_App.Infrastructure;
 using KTools_App.Models;
 using KTools_App.Services.Contracts;
+
 using ExecutionContext = KTools_App.Models.ExecutionContext;
 
 namespace KTools_App.Scripts;
@@ -2230,68 +2223,6 @@ public sealed class VideoEncodingScript : AbstractScript
         clean = clean.Replace("`", "\\`");
 
         return clean;
-    }
-
-    /// <summary>
-    /// Вычисляет список доступных в системе CUVID декодеров.
-    /// </summary>
-    private async Task<HashSet<string>> GetAvailableCuvidDecodersAsync(CancellationToken cancellationToken = default)
-    {
-        var decoders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        string ffmpegPath = _pathManager.GetBinaryPath("ffmpeg");
-        if (string.IsNullOrWhiteSpace(ffmpegPath) || !File.Exists(ffmpegPath))
-        {
-            _logService.Write("encoder.cuvid.detection_skipped", LogLevel.Warning, LogStatus.Skipped, "kt-ffmpeg не найден, определение доступных CUVID-декодеров пропущено", source: Name, properties: LogProps.Create("ErrorCode", "FFMPEG_BINARY_MISSING").With("Codec", "h264_cuvid"));
-            return decoders;
-        }
-
-        try
-        {
-            using var process = new System.Diagnostics.Process
-            {
-                StartInfo = new System.Diagnostics.ProcessStartInfo
-                {
-                    FileName = ffmpegPath,
-                    Arguments = "-decoders",
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true
-                }
-            };
-            process.Start();
-            ActiveProcessTracker.Register(process);
-
-            try
-            {
-                using var reader = process.StandardOutput;
-                string? line;
-                while ((line = await reader.ReadLineAsync(cancellationToken)) != null)
-                {
-                    if (line.Contains("_cuvid", StringComparison.OrdinalIgnoreCase))
-                    {
-                        // Извлекаем название декодера (обычно второе слово в строке)
-                        var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                        foreach (var part in parts)
-                        {
-                            if (part.Contains("_cuvid", StringComparison.OrdinalIgnoreCase))
-                            {
-                                decoders.Add(part.Trim());
-                            }
-                        }
-                    }
-                }
-                await process.WaitForExitAsync(cancellationToken);
-            }
-            finally
-            {
-                ActiveProcessTracker.Unregister(process);
-            }
-        }
-        catch (Exception ex)
-        {
-            _logService.Write("encoder.cuvid.detection_failed", LogLevel.Warning, LogStatus.PartiallySucceeded, "Доступные CUVID-декодеры определить не удалось, будет использован режим по умолчанию", ex, Name, properties: LogProps.Create("ErrorCode", "CUVID_DETECTION_FAILED").With("Codec", "h264_cuvid"));
-        }
-        return decoders;
     }
 
     private static bool SafeGetBool(object? obj)

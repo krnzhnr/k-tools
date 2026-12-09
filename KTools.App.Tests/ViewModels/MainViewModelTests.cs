@@ -1,18 +1,16 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading.Tasks;
+using CommunityToolkit.Mvvm.Messaging;
+
 using FluentAssertions;
-using Moq;
-using KTools_App;
+
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
 using KTools_App.Tests.TestHelpers;
 using KTools_App.UI.Pages;
 using KTools_App.ViewModels;
-using CommunityToolkit.Mvvm.Messaging;
+
+using Moq;
 
 namespace KTools_App.Tests.ViewModels;
 

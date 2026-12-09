@@ -1,8 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.Linq;
-
+﻿// -*- coding: utf-8 -*-
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using CommunityToolkit.Mvvm.Messaging;
@@ -11,8 +7,6 @@ using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
 using KTools_App.UI.Pages;
-
-using Microsoft.Extensions.DependencyInjection;
 
 namespace KTools_App.ViewModels;
 

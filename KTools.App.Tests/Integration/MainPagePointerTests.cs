@@ -1,10 +1,9 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.IO;
 using System.Reflection;
+
 using FluentAssertions;
+
 using Microsoft.UI.Input;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace KTools_App.Tests.Integration;
 

@@ -1,12 +1,7 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
+﻿// -*- coding: utf-8 -*-
 using System.Diagnostics;
 using System.Globalization;
-using System.IO;
 using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 
 using KTools_App.Core;
 using KTools_App.Diagnostics;
@@ -340,8 +335,12 @@ public sealed class DirectProcessRunner
 
         try
         {
-            Task stdoutTask = PumpAsync(process.StandardOutput, stdoutBuffer, onOutputLine, isCancellationRequested, process, () => cancelled = true);
-            Task stderrTask = PumpAsync(process.StandardError, stderrBuffer, onErrorLine, isCancellationRequested, process, () => cancelled = true);
+            // CA2025: задачи чтения потоков завершаются (Task.WhenAll с Swallow) до удаления
+            // Process в finally; анализатор не прослеживает это через PumpAsync.
+#pragma warning disable CA2025
+            Task stdoutTask = PumpAsync(process.StandardOutput, stdoutBuffer, onOutputLine, isCancellationRequested, () => cancelled = true);
+            Task stderrTask = PumpAsync(process.StandardError, stderrBuffer, onErrorLine, isCancellationRequested, () => cancelled = true);
+#pragma warning restore CA2025
 
             bool timedOut = false;
             try
@@ -589,7 +588,6 @@ public sealed class DirectProcessRunner
         ProcessOutputBuffer buffer,
         Action<string>? lineSink,
         Func<bool>? isCancellationRequested,
-        Process process,
         Action markCancelled)
     {
         var accumulator = new System.Text.StringBuilder();

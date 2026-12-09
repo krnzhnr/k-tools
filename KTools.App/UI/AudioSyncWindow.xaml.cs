@@ -1,9 +1,4 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
-using System.Numerics;
-using System.Threading;
-using System.Threading.Tasks;
-
 using KTools_App.Services.Contracts;
 
 using Microsoft.Graphics.Canvas.UI.Xaml;
@@ -39,6 +34,10 @@ public sealed partial class AudioSyncWindow : Window
 
     private double _userShiftMs = 0.0;
     private const double AacPrimingDelayMs = 21.333333333333332; // 1024 / 48000 * 1000
+
+    // Формат текста подписи шкалы времени: Win2D-объект создаётся один раз,
+    // а не заново на каждой отрисовке кадра.
+    private static readonly Microsoft.Graphics.Canvas.Text.CanvasTextFormat ScaleTextFormat = new() { FontSize = 10 };
 
     /// <summary>
     /// Результат сдвига (в мс), с учетом компенсации AAC (-21.33 мс).
@@ -258,7 +257,7 @@ public sealed partial class AudioSyncWindow : Window
                 ? $"{ts.Minutes:D2}:{ts.Seconds:D2}.{ts.Milliseconds:D3}"
                 : $"-{ts.Minutes:D2}:{ts.Seconds:D2}.{ts.Milliseconds:D3}";
 
-            ds.DrawText(timeStr, x + 4, 4, ColorHelper.FromArgb(120, 200, 210, 225), new Microsoft.Graphics.Canvas.Text.CanvasTextFormat { FontSize = 10 });
+            ds.DrawText(timeStr, x + 4, 4, ColorHelper.FromArgb(120, 200, 210, 225), ScaleTextFormat);
         }
     }
 

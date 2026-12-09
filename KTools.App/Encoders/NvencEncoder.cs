@@ -1,13 +1,6 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.Globalization;
-using System.Threading;
-using System.Threading.Tasks;
-
 using KTools_App.Core;
 using KTools_App.Encoders.Capabilities;
-using KTools_App.Models;
 
 namespace KTools_App.Encoders;
 

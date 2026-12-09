@@ -1,6 +1,4 @@
-﻿using System;
-
-using KTools_App.Services.Contracts;
+﻿using KTools_App.Services.Contracts;
 
 namespace KTools_App.Diagnostics;
 

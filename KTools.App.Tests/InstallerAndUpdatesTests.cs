@@ -1,9 +1,7 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.IO;
 using FluentAssertions;
+
 using KTools_App.Services.Implementations;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace KTools_App.Tests;
 
