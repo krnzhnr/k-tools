@@ -7,6 +7,13 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!--
+      Тестовый проект намеренно вне режима latest-all: правила качества рассчитаны на
+      промышленный код и в тестах дают шум без пользы (моки без Dispose, литералы в
+      Assert, намеренно бросаемые исключения, длинные имена тестов по RULES.md).
+      Промышленный код — KTools.App — остаётся под строгим режимом из Directory.Build.props.
+    -->
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
     <NoWarn>$(NoWarn);CS1591;NETSDK1206;SA1208;SA1505;MVVMTK0045;CA1806;CS8602;CS0105</NoWarn>
     <!-- Тестовой сборке не нужны PRI-ресурсы WinAppSDK: их генерация падает на
          локализованных dll MSTest-адаптера (warning PRI263 при full rebuild). -->

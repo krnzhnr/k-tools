@@ -169,9 +169,74 @@ csharp_style_pattern_matching_over_is_with_cast_check = true:suggestion
 dotnet_style_coalesce_expression = true:suggestion
 dotnet_style_null_propagation = true:suggestion
 
-# Diagnostic severities (as requested)
-dotnet_diagnostic.IDE0005.severity = suggestion  # Remove unnecessary usings (понижено до suggestion на время миграции)
-dotnet_diagnostic.IDE0044.severity = suggestion  # Make field readonly (понижено до suggestion на время миграции)
-dotnet_diagnostic.IDE0051.severity = suggestion  # Remove unused private members (понижено до suggestion)
-dotnet_diagnostic.IDE0060.severity = suggestion  # Remove unused parameter (понижено до suggestion)
-dotnet_diagnostic.CA1716.severity = none        # Identifiers should not match keywords (VB.NET compatibility is not needed)
+# Стиль кода участвует в сборке (EnforceCodeStyleInBuild) и ломает её наравне с
+# анализаторами: чистим механическое через `dotnet format`, а не понижаем до suggestion.
+dotnet_diagnostic.IDE0005.severity = error  # Remove unnecessary usings
+dotnet_diagnostic.IDE0044.severity = error  # Make field readonly
+dotnet_diagnostic.IDE0051.severity = error  # Remove unused private members
+dotnet_diagnostic.IDE0060.severity = error  # Remove unused parameter
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Строгий режим: исключения. Правило «по умолчанию всё ломает сборку» живёт в
+# Directory.Build.props. Здесь только то, что для WinUI-приложения либо вредно
+# советом, либо не относится к реальным дефектам. Каждая строка — с причиной;
+# без причины сюда ничего не добавляется.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Правила дизайна публичных библиотек (.NET Framework Design Guidelines).
+# KTools — exe, его сборку не переиспользуют извне, поэтому «сделайте List<T>
+# интерфейсом», «верните Uri вместо string», «не вкладывайте типы» — не дефекты,
+# а изменение формы API без пользы и с риском для XAML-привязок.
+dotnet_diagnostic.CA1002.severity = none  # Do not expose generic lists
+dotnet_diagnostic.CA1003.severity = none  # Generic event handler delegates
+dotnet_diagnostic.CA1034.severity = none  # Do not nest types
+dotnet_diagnostic.CA1054.severity = none  # URIs should not be strings (parameters)
+dotnet_diagnostic.CA1056.severity = none  # URIs should not be strings (properties)
+dotnet_diagnostic.CA1819.severity = none  # Properties should not return arrays
+dotnet_diagnostic.CA2227.severity = none  # Collection properties should be read only
+
+# Вредный совет именно для UI-приложения: ConfigureAwait(false) уводит продолжение
+# с UI-потока, после чего любой доступ к DependencyObject/WinRT даёт
+# RPC_E_WRONG_THREAD. Правило написано для библиотек, а не для WinUI-exe.
+dotnet_diagnostic.CA2007.severity = none  # Consider calling ConfigureAwait
+
+# XAML-разметка, x:Bind, DI-контейнер и активация WinRT-типов требуют public.
+# «Сделайте тип internal» — не дефект, а несовместимость с платформой.
+dotnet_diagnostic.CA1515.severity = none  # Consider making public types internal
+
+# Осознанные долги: правило верное, но объём правок не влезает в один заход.
+# severity = suggestion → диагностика видна в IDE и в `dotnet format analyzers`,
+# но сборку не блокирует. Каждое правило вынимается из карантина отдельной задачей.
+dotnet_diagnostic.CA1031.severity = suggestion  # Do not catch general exception types
+dotnet_diagnostic.CA1062.severity = suggestion  # Validate arguments of public methods
+dotnet_diagnostic.CA1307.severity = suggestion  # Specify StringComparison
+dotnet_diagnostic.CA1308.severity = suggestion  # Normalize strings to uppercase
+dotnet_diagnostic.CA1849.severity = suggestion  # Call async methods when in an async method
+dotnet_diagnostic.SYSLIB1054.severity = suggestion  # Use LibraryImport instead of DllImport
+dotnet_diagnostic.SYSLIB1096.severity = suggestion  # Use GeneratedComInterface instead of ComImport
+
+dotnet_diagnostic.CA1716.severity = none  # Identifiers should not match keywords (VB.NET compatibility is not needed)
+dotnet_diagnostic.CA1030.severity = none  # Use events where appropriate (RaiseStateChanged — осознанно метод)
+
+# IDE0060 проверяет только непубличные методы: параметр публичной сигнатуры — часть
+# контракта (симметрия вызовов, совместимость), и его удаление ломает API ради нуля пользы.
+dotnet_code_quality_unused_parameters = non_public
+
+# ReleaseNotes: Random выбирает emoji-арт для «Что нового». Криптостойкость здесь
+# не нужна, совет CA5394 (заменить на RandomNumberGenerator) к задаче не относится.
+[**/ReleaseNotes.cs]
+dotnet_diagnostic.CA5394.severity = none
+
+# Тестовый проект: два правила дают там только ложные срабатывания.
+# CA2201 — тесты краш-жизненного цикла намеренно бросают зарезервированные
+#   исключения (AccessViolationException, ApplicationException), чтобы проверить обработку.
+# CA2241 — FluentAssertions принимает причину как обычную строку, а правило считает её
+#   строкой формата и ругается на фигурные скобки в тексте вроде "{autodesktop}\KTools".
+[KTools.App.Tests/**.cs]
+dotnet_diagnostic.CA2201.severity = none
+dotnet_diagnostic.CA2241.severity = none
+# IDE0005 требует GenerateDocumentationFile=true; тестовой сборке XML-документация не нужна.
+dotnet_diagnostic.IDE0005.severity = none
+
+
+

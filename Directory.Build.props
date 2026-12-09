@@ -1,0 +1,16 @@
+<Project>
+  <!--
+    Строгий режим анализа для всего решения: любое нарушение анализатора ломает
+    сборку. Исключения живут только в корневом .editorconfig, каждое — с причиной.
+    Значения заданы здесь, а не в отдельных csproj: свойство из csproj перебило бы
+    Directory.Build.props, и половина проектов молча осталась бы в мягком режиме.
+  -->
+  <PropertyGroup>
+    <AnalysisLevel>latest-all</AnalysisLevel>
+    <WarningLevel>9999</WarningLevel>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <CodeAnalysisTreatWarningsAsErrors>true</CodeAnalysisTreatWarningsAsErrors>
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <RunAnalyzersDuringBuild>true</RunAnalyzersDuringBuild>
+  </PropertyGroup>
+</Project>
