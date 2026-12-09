@@ -82,6 +82,16 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
     /// Пересоздаётся только при смене контекста панели (другой скрипт или другая
     /// коллекция файлов): возврат на экран с другой вкладки анализ не прерывает.
     /// </summary>
+    // CA2213: страница WorkPanel кэшируется фреймом, поэтому Dispose() вызывается на
+    // каждом Unloaded, а ViewModel продолжает жить и принимает файлы снова.
+    // Освобождать источник здесь нельзя: при повторном входе StartAsyncAnalysis взял бы
+    // Token у погашенного CTS, получил ObjectDisposedException, и анализ дорожек вставал
+    // бы навсегда. Источник пересоздаётся в ResetProbeCts и живёт столько же, сколько
+    // приложение, поэтому утечкой это не является.
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Usage",
+        "CA2213:Disposable fields should be disposed",
+        Justification = "Кэшированная страница: Dispose() не финал жизни ViewModel; освобождённый CTS ломает повторный вход.")]
     private CancellationTokenSource _probeCts = new();
 
     /// <summary>
@@ -2250,7 +2260,20 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
             }
 
             source = _probeCts;
-            token = source.Token;
+            try
+            {
+                token = source.Token;
+            }
+            catch (ObjectDisposedException)
+            {
+                // Источник погашен (страница выгружена, контекст сменён): поднимаем новый,
+                // иначе добавление файла падало бы исключением из CollectionChanged
+                // и очередь не получала бы анализ вовсе.
+                source = new CancellationTokenSource();
+                _probeCts = source;
+                token = source.Token;
+            }
+
             _pendingProbes[item] = source;
         }
 
@@ -2489,7 +2512,6 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         if (disposing)
         {
             WeakReferenceMessenger.Default.UnregisterAll(this);
-            _probeCts.Dispose();
         }
 
         _disposed = true;
