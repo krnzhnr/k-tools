@@ -48,13 +48,16 @@ public static class Program
             if (instance.IsCurrent)
             {
                 instance.Activated += OnInstanceActivated;
-                Application.Start(p =>
-                {
-                    DispatcherQueueSynchronizationContext context = new(
-                        DispatcherQueue.GetForCurrentThread());
-                    SynchronizationContext.SetSynchronizationContext(context);
-                    _ = new App();
-                });
+                StartApplication();
+                return SuccessExitCode;
+            }
+
+            // Смоук-прогон (tools/smoke.py) не участвует в single-instance: иначе при
+            // запущенном KTools он молча передал бы аргументы основному экземпляру
+            // и завершился без отчёта.
+            if (SelfTest.SelfTestRunner.IsRequested)
+            {
+                StartApplication();
                 return SuccessExitCode;
             }
 
@@ -73,6 +76,20 @@ public static class Program
             ProgramDiagnostics.WriteFailure(SingleInstanceStage, ex, SingleInstanceFailedCode);
             return HandoffFailedExitCode;
         }
+    }
+
+    /// <summary>
+    /// Запускает цикл WinUI с контекстом синхронизации UI-диспетчера.
+    /// </summary>
+    private static void StartApplication()
+    {
+        Application.Start(p =>
+        {
+            DispatcherQueueSynchronizationContext context = new(
+                DispatcherQueue.GetForCurrentThread());
+            SynchronizationContext.SetSynchronizationContext(context);
+            _ = new App();
+        });
     }
 
     /// <summary>

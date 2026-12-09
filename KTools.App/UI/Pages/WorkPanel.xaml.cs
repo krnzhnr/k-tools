@@ -72,6 +72,27 @@ public sealed partial class WorkPanel : Page
     public WorkPanelViewModel ViewModel { get; }
 
     /// <summary>
+    /// Смоук-проба (tools/smoke.py): готов ли список файлов панели к добавлению.
+    /// </summary>
+    internal bool IsFileListReadyForSelfTest => FileList is not null;
+
+    /// <summary>
+    /// Смоук-проба: добавляет файлы тем же путём, что и дроп, — через FileListControl.AddFiles.
+    /// </summary>
+    /// <param name="paths">Пути добавляемых файлов.</param>
+    /// <returns>Признак того, что список файлов уже создан и принял пути.</returns>
+    internal bool TryAddFilesForSelfTest(IReadOnlyList<string> paths)
+    {
+        if (FileList is null)
+        {
+            return false;
+        }
+
+        FileList.AddFiles(paths);
+        return true;
+    }
+
+    /// <summary>
     /// Инициализирует новый экземпляр WorkPanel, разрешая зависимости через DI.
     /// </summary>
     public WorkPanel()

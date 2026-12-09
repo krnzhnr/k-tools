@@ -2179,6 +2179,12 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
     }
 
     /// <summary>
+    /// Смоук-проба (tools/smoke.py): доступ к признаку «зонд завершился без структуры».
+    /// </summary>
+    /// <param name="item">Элемент очереди.</param>
+    internal bool IsProbeFailedForSelfTest(FileQueueItem item) => IsProbeFailed(item);
+
+    /// <summary>
     /// Запоминает или снимает признак «зонд завершился без структуры».
     /// </summary>
     private void SetProbeFailed(FileQueueItem item, bool failed)
@@ -2512,6 +2518,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         if (disposing)
         {
             WeakReferenceMessenger.Default.UnregisterAll(this);
+            _probeCts.Dispose();
         }
 
         _disposed = true;

@@ -1061,6 +1061,14 @@ public partial class App : Application
 
             window.Activate();
 
+            // Смоук-прогон (tools/smoke.py) стартует после обычного запуска окна:
+            // в штатном режиме аргумента нет и вызов ничего не делает. Зависимости
+            // передаются из корня композиции: локатор в SelfTest не используется (ишью 139).
+            SelfTest.SelfTestRunner.TryStart(
+                window,
+                Services.GetRequiredService<IScriptRegistry>(),
+                Services.GetRequiredService<INavigationService>());
+
             // Зафиксированный порядок старта (PERF-01): логгер → настройки → окно → Activate() →
             // фон (система, shell, pending-args, watcher). До первого кадра на UI-потоке выполняются
             // только дешёвые шаги; опрос дисков, реестр shell и чтение PendingArgs уходят в фон,
