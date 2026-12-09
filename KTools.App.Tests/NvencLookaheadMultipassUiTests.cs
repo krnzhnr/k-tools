@@ -9,13 +9,14 @@ namespace KTools_App.Tests;
 
 /// <summary>
 /// Тесты issue #115: ключи nv_lookahead/nv_multipass читаются построителем CLI,
-/// поэтому обязаны существовать как поля настроек с блокировкой при lossless.
+/// поэтому обязаны существовать как поля настроек; multipass блокируется при lossless,
+/// а lookahead доступен и в lossless — без него нет вставки IDR на смене сцен.
 /// </summary>
 [TestClass]
 public class NvencLookaheadMultipassUiTests
 {
     [TestMethod]
-    public void GetEncoderSettings_NvLookaheadField_ExposesIntRangeWithLosslessDisable()
+    public void GetEncoderSettings_NvLookaheadField_ExposesIntRangeWithoutLosslessDisable()
     {
         // Arrange
         var encoder = new NvencEncoder();
@@ -29,9 +30,10 @@ public class NvencLookaheadMultipassUiTests
         field!.Type.Should().Be(SettingType.Int);
         field.Minimum.Should().Be(0);
         field.Maximum.Should().Be(32);
-        var losslessCond = field.DisableConditions?.Find(c => c.Key == "lossless");
-        losslessCond.Should().NotBeNull("lookahead обслуживает rate control и обязан блокироваться при lossless");
-        losslessCond!.Values.Should().Contain("True");
+        // Предпросмотр нужен и в lossless для вставки IDR на смене сцен,
+        // поэтому блокировки при lossless быть не должно (multipass ниже — должен).
+        field.DisableConditions?.Find(c => c.Key == "lossless").Should().BeNull(
+            "lookahead в lossless обслуживает детектор сцен и не обязан блокироваться");
     }
 
     [TestMethod]

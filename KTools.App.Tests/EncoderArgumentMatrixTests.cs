@@ -558,11 +558,12 @@ public class EncoderArgumentMatrixTests
     [TestMethod]
     [DataRow("HEVC / H.265")]
     [DataRow("AVC / H.264")]
-    public void Nvenc_Lossless_OmitsLookaheadMultipassAndBRefMode(string codec)
+    public void Nvenc_Lossless_KeepsLookaheadForScenecut_OmitsMultipassAndBRefMode(string codec)
     {
         // Arrange: в lossless работает constqp с фиксированным qp, а значит нет rate control,
-        // которому служат lookahead и multipass. B-пирамида там тоже не нужна.
-        // Все три параметра лишь замедляют кодирование, поэтому в lossless не передаются.
+        // которому служат multipass и B-пирамида — они лишь замедляют кодирование и не передаются.
+        // Lookahead наоборот нужен и в lossless: без него NVENC не вставляет IDR на смене сцен
+        // (детектор сцен работает только при включённом предпросмотре).
         var encoder = new NvencEncoder();
         var settings = NvencSettings(codec, new Dictionary<string, object>());
         var context = new EncoderSharedContext(IsLossless: true, Force10Bit: false, ContainerExtension: ".mkv");
@@ -572,9 +573,31 @@ public class EncoderArgumentMatrixTests
 
         // Assert
         args.Should().ContainInOrder("-rc", "constqp");
-        args.Should().NotContain("-rc-lookahead", $"lossless не должен нести lookahead ({codec})");
+        args.Should().ContainInOrder("-tune", "lossless");
+        args.Should().ContainInOrder("-qp", "0");
+        args.Should().ContainInOrder("-rc-lookahead", "8");
         args.Should().NotContain("-multipass", $"lossless не должен нести multipass ({codec})");
         args.Should().NotContain("-b_ref_mode", $"lossless не должен нести B-пирамиду ({codec})");
+        args.Should().NotContain("-spatial-aq", $"lossless не должен нести AQ ({codec})");
+        args.Should().NotContain("-temporal-aq", $"lossless не должен нести AQ ({codec})");
+    }
+
+    [TestMethod]
+    [DataRow("HEVC / H.265")]
+    [DataRow("AVC / H.264")]
+    public void Nvenc_Lossless_LookaheadZero_OmitsRcLookaheadFlag(string codec)
+    {
+        // Arrange: явный ноль возвращает прежнее поведение без детектора сцен
+        // (нужен владельцам старых GPU с нехваткой видеопамяти).
+        var encoder = new NvencEncoder();
+        var settings = NvencSettings(codec, new Dictionary<string, object> { { "nv_lookahead", 0 } });
+        var context = new EncoderSharedContext(IsLossless: true, Force10Bit: false, ContainerExtension: ".mkv");
+
+        // Act
+        var args = encoder.BuildEncoderArguments(settings, context);
+
+        // Assert
+        args.Should().NotContain("-rc-lookahead");
     }
 
     [TestMethod]

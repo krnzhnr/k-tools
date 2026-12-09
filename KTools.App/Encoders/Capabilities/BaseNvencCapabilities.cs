@@ -159,18 +159,25 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
             }
         }
 
-        // Lookahead и multipass обслуживают rate control, которого в lossless нет
-        // (фиксированный constqp с qp 0), поэтому в нём они только замедляют кодирование.
+        // Lookahead в lossless тоже нужен: детектор смены сцен NVENC работает только
+        // при включённом предпросмотре, без него кодировщик идёт фиксированным GOP
+        // без IDR на склейках, и перемотка ныряет на 10 секунд назад через тяжёлые
+        // P-цепочки. На безпотерьность предпросмотр не влияет: qp зафиксирован,
+        // квантование не меняется, от сцены зависит только тип кадра.
         // Дефолты сознательно умеренные (8/qres): lookahead 32 и fullres на старых
         // и малопамятных GPU приводят к нехватке видеопамяти; владельцы новых карт
         // при желании поднимают значения вручную, флаговая схема их поддерживает.
+        // Ноль отключает предпросмотр и возвращает прежнее поведение без детектора сцен.
+        int lookahead = GetSettingValue(settings, "nv_lookahead", 8);
+        if (lookahead > 0)
+        {
+            args.AddRange(new[] { "-rc-lookahead", Math.Clamp(lookahead, 0, 32).ToString() });
+        }
+
+        // Multipass обслуживает rate control, которого в lossless нет
+        // (фиксированный constqp с qp 0), поэтому в нём он только замедляет кодирование.
         if (!context.IsLossless)
         {
-            int lookahead = GetSettingValue(settings, "nv_lookahead", 8);
-            if (lookahead > 0)
-            {
-                args.AddRange(new[] { "-rc-lookahead", Math.Clamp(lookahead, 0, 32).ToString() });
-            }
 
             bool spatialAq = GetSettingValue(settings, "nv_spatial_aq", true);
             if (spatialAq)
@@ -463,13 +470,9 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
                 SettingType.Int,
                 lookaheadDefault,
                 "Видео:Расширенные параметры",
-                comment: "Число кадров предпросмотра для rate control (0 — выключено; большие значения требуют больше видеопамяти, на старых GPU оставляйте 0–8)",
+                comment: "Число кадров предпросмотра (0 — выключено; в lossless нужен для вставки ключевых кадров на смене сцен, иначе перемотка идёт через весь GOP; большие значения требуют больше видеопамяти, на старых GPU оставляйте 0–8)",
                 column: 0,
                 colSpan: 1,
-                disableConditions: new List<SettingDisableCondition>
-                {
-                    new("lossless", "True")
-                },
                 minimum: 0,
                 maximum: 32
             ),
