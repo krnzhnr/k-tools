@@ -133,8 +133,10 @@ public class WorkPanelMessengerUnsubscribeIssue125Tests : IsolatedMessengerTestB
         WeakReferenceMessenger.Default.IsRegistered<OutputPathRememberingChangedMessage>(vm)
             .Should().BeTrue("повторный вход восстанавливает сброс пути");
 
-        vm.OutputPath = "C:\\результаты";
+        vm.OutputPath = "C:/результаты";
         WeakReferenceMessenger.Default.Send(new OutputPathRememberingChangedMessage(false));
-        vm.OutputPath.Should().BeEmpty("обработчик после реактивации снова сбрасывает путь");
+        vm.OutputPath.Should().Be(
+            "C:/результаты",
+            "обработчик после реактивации жив, но текущий путь не стирает — тогл управляет только записью на диск");
     }
 }

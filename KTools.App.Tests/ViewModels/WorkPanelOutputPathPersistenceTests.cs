@@ -316,12 +316,14 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
     }
 
     /// <summary>
-    /// Запоминание выключено: даже внутрисессионная память скрипта не подставляется.
+    /// Запоминание выключено: путь из памяти скрипта подставляется — тогл
+    /// управляет только записью на диск, внутрисессионное поведение от него
+    /// не зависит.
     /// </summary>
     [TestMethod]
-    public void RestoreState_WhenRememberingDisabled_IgnoresInMemoryPath()
+    public void RestoreState_WhenRememberingDisabled_RestoresInMemoryPath()
     {
-        // Arrange — в памяти скрипта остался путь от прежней сессии
+        // Arrange — в памяти скрипта остался путь, тогл выключен
         var store = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             [WorkPanelViewModel.DefaultOutputPathSettingsGroup + "/" + WorkPanelViewModel.RememberOutputPathsSettingsKey] = false
@@ -329,22 +331,23 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
         var settingsMock = CreateStoreSettingsMock(store);
         var log = MockBuilders.CreateLogServiceMock().Object;
         var script = CreateScript(settingsMock.Object, log);
-        script.SavedOutputPath = "C:\\output\\results";
+        script.SavedOutputPath = "C:/out/data";
         var vm = CreateViewModel(settingsMock.Object, log);
 
         // Act
         vm.Initialize(script, new ObservableCollection<FileQueueItem>());
 
-        // Assert — никакого запомненного пути, каждый файл пойдёт в свою папку
-        vm.OutputPath.Should().BeEmpty("при выключенном запоминании путь не подставляется вообще");
-        script.SavedOutputPath.Should().BeEmpty("память скрипта очищается, иначе путь всплывёт позже");
+        // Assert — путь живёт в рамках сессии независимо от тогла
+        vm.OutputPath.Should().Be("C:/out/data", "выключенный тогл не отменяет внутрисессионный путь скрипта");
+        script.SavedOutputPath.Should().Be("C:/out/data", "память скрипта сохраняется для следующих входов");
     }
 
     /// <summary>
-    /// Выключение тогла в настройках сразу сбрасывает текущий путь в открытой панели.
+    /// Переключение тогла не трогает текущий путь: выключение лишь прекращает
+    /// запись на диск, включение запоминает текущий путь.
     /// </summary>
     [TestMethod]
-    public void RememberingDisabledMessage_ClearsCurrentOutputPath()
+    public void RememberingDisabledMessage_KeepsCurrentOutputPath()
     {
         // Arrange — запоминание включено, путь установлен
         using var dir = new TempDirectoryScope();
@@ -356,12 +359,20 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
         vm.OutputPath = dir.RootPath;
         vm.OutputPath.Should().Be(dir.RootPath, "предусловие: путь выбран");
 
-        // Act — настройка уже записана, затем приходит уведомление
+        // Act — тогл выключен (значение записано, затем приходит уведомление)
         store[WorkPanelViewModel.DefaultOutputPathSettingsGroup + "/" + WorkPanelViewModel.RememberOutputPathsSettingsKey] = false;
         CommunityToolkit.Mvvm.Messaging.WeakReferenceMessenger.Default
             .Send(new OutputPathRememberingChangedMessage(false));
 
+        // Assert — путь в поле остаётся, файлы идут туда до выхода из сессии
+        vm.OutputPath.Should().Be(dir.RootPath, "выключение запоминания не стирает текущий путь");
+
+        // Act — тогл включён: текущий путь сразу запоминается на диск
+        store[WorkPanelViewModel.DefaultOutputPathSettingsGroup + "/" + WorkPanelViewModel.RememberOutputPathsSettingsKey] = true;
+        CommunityToolkit.Mvvm.Messaging.WeakReferenceMessenger.Default
+            .Send(new OutputPathRememberingChangedMessage(true));
+
         // Assert
-        vm.OutputPath.Should().BeEmpty("выключение запоминания сразу возвращает пустое поле");
+        store[SettingsKey].Should().Be(dir.RootPath, "включение запоминания записывает текущий путь");
     }
 }

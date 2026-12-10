@@ -9,6 +9,7 @@ using KTools_App.ViewModels;
 
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 
@@ -65,6 +66,12 @@ public sealed partial class ScriptSettingsControl : UserControl
     private readonly Dictionary<string, CancellationTokenSource> _whisperDownloadSources = new(StringComparer.OrdinalIgnoreCase);
     private AbstractScript? _pendingBuildScript;
     private AbstractScript? _builtScript;
+
+    /// <summary>
+    /// Счётчик построений дерева настроек: растёт при каждой пересборке
+    /// (смена энкодера, завершение пробы аппаратных возможностей).
+    /// </summary>
+    private int _settingsBuildCount;
 
     /// <summary>
     /// Страховка от повторной перестройки схемы внутри одного прохода обновления видимости.
@@ -369,6 +376,384 @@ public sealed partial class ScriptSettingsControl : UserControl
     }
 
     /// <summary>
+    /// Смоук-хук: признак того, что дерево настроек построено для активного скрипта
+    /// и отложенная сборка завершена. Только поиск и чтение, видимых изменений
+    /// в интерфейс не вносит.
+    /// </summary>
+    internal bool IsSettingsUIBuiltForSelfTest
+        => _pendingBuildScript is null && _builtScript is not null && ReferenceEquals(_builtScript, _activeScript);
+
+    /// <summary>
+    /// Смоук-хук: поколение построения дерева настроек.
+    /// Прогон замечает пересборку (смена энкодера) и перечитывает схему,
+    /// иначе держался бы за устаревшие контролы.
+    /// </summary>
+    internal int SettingsBuildGenerationForSelfTest => _settingsBuildCount;
+
+    /// <summary>
+    /// Смоук-хук: число записей построенной схемы (верхнеуровневые поля и дочерние
+    /// карточки экспандеров считаются отдельно). Ноль означает пустую вкладку.
+    /// </summary>
+    internal int SettingsControlCountForSelfTest => _generatedElements.Count;
+
+    /// <summary>
+    /// Смоук-хук: число построенных элементов с указанным ключом схемы.
+    /// Больше одного означает задвоение записей (пересборка без очистки).
+    /// </summary>
+    /// <param name="key">Ключ пункта схемы.</param>
+    internal int CountSettingElementsForSelfTest(string key)
+    {
+        int count = 0;
+        foreach ((SettingField field, _) in _generatedElements)
+        {
+            if (field.Key.Equals(key, StringComparison.OrdinalIgnoreCase))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    /// <summary>
+    /// Смоук-хук: ключ родительского экспандера дочернего пункта схемы.
+    /// Дочерние карточки материализуются лениво: без раскрытого экспандера
+    /// их нет в живом дереве, хотя запись в схеме существует.
+    /// </summary>
+    /// <param name="key">Ключ дочернего пункта схемы.</param>
+    internal string? FindParentExpanderKeyForSelfTest(string key)
+    {
+        return _childFieldToParentExpanderKey.TryGetValue(key, out string? parentKey)
+            ? parentKey
+            : null;
+    }
+
+    /// <summary>
+    /// Смоук-хук: находит корневой элемент построенного пункта схемы по ключу
+    /// (верхнеуровневое поле или дочернее поле экспандера).
+    /// </summary>
+    /// <param name="key">Ключ пункта схемы.</param>
+    /// <returns>Корневой элемент пункта или null, если пункт не построен.</returns>
+    internal FrameworkElement? FindSettingElementForSelfTest(string key)
+    {
+        foreach ((SettingField field, FrameworkElement element) in _generatedElements)
+        {
+            if (field.Key.Equals(key, StringComparison.OrdinalIgnoreCase))
+            {
+                return element;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Смоук-хук: находит внутренний контрол ввода пункта схемы внутри его корневого
+    /// элемента (переключатель, список, поле ввода). Верхнеуровневый флажок сам
+    /// является контролом и возвращается напрямую.
+    /// </summary>
+    /// <typeparam name="T">Тип искомого контрола.</typeparam>
+    /// <param name="key">Ключ пункта схемы.</param>
+    /// <returns>Контрол ввода или null, если пункт не построен.</returns>
+    internal T? FindSettingInputForSelfTest<T>(string key)
+        where T : DependencyObject
+    {
+        FrameworkElement? element = FindSettingElementForSelfTest(key);
+        if (element is null)
+        {
+            return null;
+        }
+
+        if (element is T direct)
+        {
+            return direct;
+        }
+
+        return FindChildElement<T>(element);
+    }
+
+    /// <summary>
+    /// Смоук-хук: возвращает тумблер экспандера напрямую из его содержимого.
+    /// Обход дерева его не находит без применённого шаблона, а свойство доступно всегда.
+    /// </summary>
+    /// <param name="key">Ключ пункта-экспандера.</param>
+    /// <returns>Тумблер или null, если пункт не построен или без тумблера.</returns>
+    internal ToggleSwitch? FindExpanderToggleForSelfTest(string key)
+    {
+        if (FindSettingElementForSelfTest(key) is SettingsExpander expander)
+        {
+            return expander.Content as ToggleSwitch;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Смоук-хук: раскрывает экспандер пункта схемы.
+    /// Тумблер включает карточки, но не раскрывает содержимое: ввод пользователя
+    /// идёт в раскрытый экспандер, прогон повторяет тот же путь.
+    /// </summary>
+    /// <param name="key">Ключ пункта-экспандера.</param>
+    /// <returns>Признак того, что экспандер найден и раскрыт.</returns>
+    internal bool ExpandSettingExpanderForSelfTest(string key)
+    {
+        if (FindSettingElementForSelfTest(key) is SettingsExpander expander)
+        {
+            expander.IsExpanded = true;
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Смоук-хук: прокручивает вид к последней материализованной карточке
+    /// раскрытого экспандера. Дети лежат в виртуализованном ItemsRepeater:
+    /// карточки за пределами области просмотра выгружены из дерева, а
+    /// BringIntoView отцепленного элемента не работает. Подталкивание самой
+    /// дальней живой карточки к нижнему краю заставляет репитер достраивать
+    /// следующие — «лестницей», как при скролле колесом.
+    /// </summary>
+    /// <param name="key">Ключ пункта-экспандера.</param>
+    /// <returns>Признак того, что найден элемент для прокрутки.</returns>
+    internal bool ScrollExpanderContentForSelfTest(string key)
+    {
+        if (FindSettingElementForSelfTest(key) is not SettingsExpander expander)
+        {
+            return false;
+        }
+
+        double deepest = double.NegativeInfinity;
+        FrameworkElement? anchor = null;
+        CollectDeepestRealizedCard(expander, expander, ref anchor, ref deepest);
+        if (anchor is null)
+        {
+            return false;
+        }
+
+        // Нижний край: после прокрутки репитер материализует карточки ниже опорной.
+        var options = new BringIntoViewOptions
+        {
+            VerticalAlignmentRatio = 1.0,
+            AnimationDesired = false
+        };
+        anchor.StartBringIntoView(options);
+        return true;
+    }
+
+    /// <summary>
+    /// Смоук-хук (вспомогательный): рекурсивно ищет самую нижнюю по вертикали
+    /// живую карточку внутри экспандера. Отцепленные узлы пропускаются.
+    /// </summary>
+    private void CollectDeepestRealizedCard(
+        DependencyObject node,
+        DependencyObject root,
+        ref FrameworkElement? anchor,
+        ref double deepest)
+    {
+        if (node is FrameworkElement frameworkNode && frameworkNode.IsLoaded)
+        {
+            try
+            {
+                double y = frameworkNode.TransformToVisual((FrameworkElement)root).TransformPoint(default).Y;
+                if (y > deepest)
+                {
+                    deepest = y;
+                    anchor = frameworkNode;
+                }
+            }
+            catch (ArgumentException)
+            {
+                // Отцепленный узел без координат: пропускаем.
+            }
+        }
+
+        int count;
+        try
+        {
+            count = VisualTreeHelper.GetChildrenCount(node);
+        }
+        catch (ArgumentException)
+        {
+            return;
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            DependencyObject child;
+            try
+            {
+                child = VisualTreeHelper.GetChild(node, i);
+            }
+            catch (ArgumentException)
+            {
+                continue;
+            }
+
+            CollectDeepestRealizedCard(child, root, ref anchor, ref deepest);
+        }
+    }
+
+    /// <summary>
+    /// Смоук-хук: возвращает живые варианты выпадающего списка пункта схемы.
+    /// </summary>
+    /// <param name="key">Ключ пункта схемы.</param>
+    /// <returns>Тексты вариантов или пустой список, если список не построен.</returns>
+    internal IReadOnlyList<string> GetSettingOptionsForSelfTest(string key)
+    {
+        ComboBox? combo = FindSettingInputForSelfTest<ComboBox>(key);
+        if (combo is null)
+        {
+            return Array.Empty<string>();
+        }
+
+        var options = new List<string>(combo.Items.Count);
+        foreach (object item in combo.Items)
+        {
+            options.Add(item?.ToString() ?? string.Empty);
+        }
+
+        return options;
+    }
+
+    /// <summary>
+    /// Смоук-хук: группа настроек активного скрипта в модели представления.
+    /// Прогон сверяет её с группой менеджера: правки обязаны сохраняться
+    /// в ту же секцию, которую читает проверка.
+    /// </summary>
+    internal string SettingsGroupForSelfTest => ViewModel.SettingsGroup;
+
+    /// <summary>
+    /// Смоук-хук: ставит фокус в поле ввода пункта схемы.
+    /// Прогон идёт путём потери фокуса: программная установка текста событие
+    /// изменения не поднимает, а обработчик потери фокуса читает текст напрямую.
+    /// </summary>
+    /// <param name="key">Ключ пункта схемы.</param>
+    /// <returns>Признак того, что фокус принят.</returns>
+    internal bool FocusSettingTextForSelfTest(string key)
+    {
+        TextBox? textBox = FindSettingInputForSelfTest<TextBox>(key);
+        if (textBox is null)
+        {
+            return false;
+        }
+
+        return textBox.Focus(FocusState.Programmatic);
+    }
+
+    /// <summary>
+    /// Смоук-хук: уводит фокус из поля ввода на корень контрола, поднимая
+    /// настоящее событие потери фокуса с фиксацией значения.
+    /// </summary>
+    /// <returns>Признак того, что фокус принят.</returns>
+    internal bool BlurSettingInputForSelfTest()
+    {
+        IsTabStop = true;
+        return Focus(FocusState.Programmatic);
+    }
+
+    /// <summary>
+    /// Смоук-хук: фиксирует текст поля тем же вызовом сохранения, что и обработчик
+    /// потери фокуса. Запасной путь, если окно прогона не принимает фокус.
+    /// </summary>
+    /// <param name="key">Ключ пункта схемы.</param>
+    internal void CommitTextSettingForSelfTest(string key)
+    {
+        TextBox? textBox = FindSettingInputForSelfTest<TextBox>(key);
+        if (textBox is not null)
+        {
+            ViewModel.CommitSetting(key, textBox.Text);
+        }
+    }
+
+    /// <summary>
+    /// Смоук-хук: показывает вкладку группы настроек по её имени (как клик
+    /// пользователя): поля невыбранной вкладки скрыты предком и не принимают ввод.
+    /// </summary>
+    /// <param name="mainGroup">Имя главной группы вкладки.</param>
+    /// <returns>Признак того, что вкладка найдена и выбрана.</returns>
+    internal bool ShowSettingsGroupForSelfTest(string mainGroup)
+    {
+        foreach (NavigationViewItem item in SettingsNavigationView.MenuItems.OfType<NavigationViewItem>())
+        {
+            if (string.Equals(item.Tag?.ToString(), mainGroup, StringComparison.OrdinalIgnoreCase))
+            {
+                SettingsNavigationView.SelectedItem = item;
+                foreach (KeyValuePair<string, FrameworkElement> pair in _groupContainers)
+                {
+                    pair.Value.Visibility = pair.Key.Equals(mainGroup, StringComparison.OrdinalIgnoreCase)
+                        ? Visibility.Visible
+                        : Visibility.Collapsed;
+                }
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Смоук-хук: фиксирует staged-правки текстовых полей тем же вызовом слоя
+    /// сохранения, что и обработчик потери фокуса. Прогон проверяет путь
+    /// сохранения значения, а не подписку фокуса.
+    /// </summary>
+    internal void FlushStagedForSelfTest() => ViewModel.FlushStaged();
+
+    /// <summary>
+    /// Смоук-хук: нажимает кнопку добавления строки списка ключевых слов настоящим
+    /// путём автоматизации (поднимается событие Click и выполняется сохранение списка).
+    /// </summary>
+    /// <param name="key">Ключ пункта схемы.</param>
+    /// <returns>Признак того, что кнопка найдена и нажата.</returns>
+    internal bool AddKeywordRowForSelfTest(string key)
+    {
+        FrameworkElement? element = FindSettingElementForSelfTest(key);
+        if (element is null)
+        {
+            return false;
+        }
+
+        Button? addButton = FindChildElement<Button>(
+            element,
+            static button => button.Content is StackPanel);
+        if (addButton is null)
+        {
+            return false;
+        }
+
+        new ButtonAutomationPeer(addButton).Invoke();
+        return true;
+    }
+
+    /// <summary>
+    /// Смоук-хук: нажимает кнопку удаления последней строки списка ключевых слов
+    /// настоящим путём автоматизации (поднимается событие Click и выполняется
+    /// сохранение списка).
+    /// </summary>
+    /// <param name="key">Ключ пункта схемы.</param>
+    /// <returns>Признак того, что кнопка найдена и нажата.</returns>
+    internal bool RemoveLastKeywordRowForSelfTest(string key)
+    {
+        FrameworkElement? element = FindSettingElementForSelfTest(key);
+        if (element is null)
+        {
+            return false;
+        }
+
+        List<Button> deleteButtons = FindChildElements<Button>(
+            element,
+            static button => button.Content is FontIcon);
+        if (deleteButtons.Count == 0)
+        {
+            return false;
+        }
+
+        new ButtonAutomationPeer(deleteButtons[^1]).Invoke();
+        return true;
+    }
+
+    /// <summary>
     /// Переключает подписку на очередь файлов и модель представления настроек на новый скрипт,
     /// применяя побочные настройки (пресеты lossless). Не строит визуальное дерево.
     /// </summary>
@@ -427,6 +812,7 @@ public sealed partial class ScriptSettingsControl : UserControl
     /// </summary>
     private void BuildSettingsUi(AbstractScript script)
     {
+        _settingsBuildCount++;
         _whisperActionControls.Clear();
         SettingsContainer.Children.Clear();
         _generatedElements.Clear();
@@ -2706,6 +3092,68 @@ public sealed partial class ScriptSettingsControl : UserControl
         }
 
         _previewPanel.Children.Add(previewStack);
+    }
+
+    private static List<T> FindChildElements<T>(DependencyObject? parent, Func<T, bool>? predicate = null)
+        where T : DependencyObject
+    {
+        var found = new List<T>();
+        CollectChildElements(parent, predicate, found);
+        return found;
+    }
+
+    private static void CollectChildElements<T>(DependencyObject? parent, Func<T, bool>? predicate, List<T> found)
+        where T : DependencyObject
+    {
+        if (parent is null)
+        {
+            return;
+        }
+
+        if (parent is Panel panel)
+        {
+            foreach (DependencyObject child in panel.Children)
+            {
+                if (child is T typed && (predicate is null || predicate(typed)))
+                {
+                    found.Add(typed);
+                }
+
+                CollectChildElements(child, predicate, found);
+            }
+
+            return;
+        }
+
+        if (parent is ContentControl contentControl && contentControl.Content is DependencyObject content)
+        {
+            if (content is T typedContent && (predicate is null || predicate(typedContent)))
+            {
+                found.Add(typedContent);
+            }
+
+            CollectChildElements(content, predicate, found);
+            return;
+        }
+
+        try
+        {
+            int count = VisualTreeHelper.GetChildrenCount(parent);
+            for (int i = 0; i < count; i++)
+            {
+                DependencyObject child = VisualTreeHelper.GetChild(parent, i);
+                if (child is T typed && (predicate is null || predicate(typed)))
+                {
+                    found.Add(typed);
+                }
+
+                CollectChildElements(child, predicate, found);
+            }
+        }
+        catch (Exception)
+        {
+            // Дерево изменилось во время обхода: возвращаем уже найденное.
+        }
     }
 
     private static T? FindChildElement<T>(DependencyObject parent, Func<T, bool>? predicate = null) where T : DependencyObject

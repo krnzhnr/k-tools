@@ -1067,7 +1067,8 @@ public partial class App : Application
             SelfTest.SelfTestRunner.TryStart(
                 window,
                 Services.GetRequiredService<IScriptRegistry>(),
-                Services.GetRequiredService<INavigationService>());
+                Services.GetRequiredService<INavigationService>(),
+                Services.GetRequiredService<ISettingsManager>());
 
             // Зафиксированный порядок старта (PERF-01): логгер → настройки → окно → Activate() →
             // фон (система, shell, pending-args, watcher). До первого кадра на UI-потоке выполняются

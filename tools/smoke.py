@@ -10,7 +10,7 @@
 Примеры:
     python tools/smoke.py                     # Debug-сборка из репозитория
     python tools/smoke.py --exe "...exe" --timeout 300
-    python tools/smoke.py --report smoke.json --keep-open
+    python tools/smoke.py --report smoke.json
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ def default_exe() -> Path:
     return REPO_ROOT / DEFAULT_RELATIVE_EXE
 
 
-def run_smoke(exe: Path, timeout: float) -> tuple[int, dict | None, str]:
+def run_smoke(exe: Path, timeout: float, full: bool = False) -> tuple[int, dict | None, str]:
     report_path = Path(tempfile.gettempdir()) / f"ktools-selftest-{os.getpid()}.json"
     if report_path.exists():
         report_path.unlink()
@@ -41,8 +41,11 @@ def run_smoke(exe: Path, timeout: float) -> tuple[int, dict | None, str]:
         return 2, None, f"исполняемый файл не найден: {exe}"
 
     started = time.monotonic()
+    args = [str(exe), "--selftest", f"--selftest-out={report_path}"]
+    if full:
+        args.append("--selftest-full")
     process = subprocess.Popen(
-        [str(exe), "--selftest", f"--selftest-out={report_path}"],
+        args,
         cwd=str(exe.parent),
     )
 
@@ -74,11 +77,12 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Смоук-прогон KTools на живом приложении")
     parser.add_argument("--exe", type=Path, default=default_exe(), help="путь к KTools.App.exe")
     parser.add_argument("--timeout", type=float, default=180.0, help="лимит на весь прогон, секунды")
+    parser.add_argument("--full", action="store_true", help="полный обход настроек (все скрипты, минуты)")
     parser.add_argument("--report", type=Path, default=None, help="куда сохранить JSON-отчёт")
     parser.add_argument("--quiet", action="store_true", help="печатать только вердикт")
     args = parser.parse_args(argv)
 
-    code, report, note = run_smoke(args.exe, args.timeout)
+    code, report, note = run_smoke(args.exe, args.timeout, args.full)
 
     if report is None:
         print(f"СМОУК НЕ ВЫПОЛНЕН: {note}", file=sys.stderr)

@@ -93,6 +93,33 @@ public sealed partial class WorkPanel : Page
     }
 
     /// <summary>
+    /// Смоук-проба (tools/smoke.py, шаг settings-roundtrip): доступ к контролу настроек
+    /// для проверки живого пути изменения значений и восстановления снапшота.
+    /// </summary>
+    internal ScriptSettingsControl SettingsControlForSelfTest => _settingsControl;
+
+    /// <summary>
+    /// Смоук-проба (tools/smoke.py, шаг output-dir-persist): поле ввода выходной
+    /// директории. Прогон печатает в него тем же путём, что и пользователь, —
+    /// через текстовое поле, а не свойство модели.
+    /// </summary>
+    internal TextBox? OutputPathBoxForSelfTest => OutputPathTextBox;
+
+    /// <summary>
+    /// Смоук-проба: очищает очередь тем же путём, что и кнопка очистки списка, —
+    /// через FileListControl.Clear.
+    /// </summary>
+    internal void ClearFilesForSelfTest()
+    {
+        if (FileList is null)
+        {
+            return;
+        }
+
+        FileList.Clear();
+    }
+
+    /// <summary>
     /// Инициализирует новый экземпляр WorkPanel, разрешая зависимости через DI.
     /// </summary>
     public WorkPanel()
@@ -971,6 +998,15 @@ public sealed partial class WorkPanel : Page
         // текст журнала и прокручивать его здесь не нужно: актуальный текст уже
         // отображен, а ViewModel переподпишется и обновит его при следующем входе.
         FlushPendingRightPanelWidth();
+
+        // Привязка поля выходного пути коммитит по потере фокуса: набранный текст
+        // мог не дойти до модели, если фокус не уходил из поля до навигации.
+        // Сбрасываем текст в модель здесь, иначе уход на другой скрипт сохранит
+        // пустое значение, а поздний коммит при демонтаже ляжет на чужой скрипт.
+        if (OutputPathTextBox is not null && !string.Equals(ViewModel.OutputPath, OutputPathTextBox.Text, StringComparison.Ordinal))
+        {
+            ViewModel.OutputPath = OutputPathTextBox.Text;
+        }
 
         ViewModel.SaveState();
     }

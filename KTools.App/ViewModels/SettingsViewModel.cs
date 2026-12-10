@@ -528,8 +528,8 @@ public partial class SettingsViewModel : ThreadSafeViewModel
 
         CommitSetting("General", "RememberOutputPaths", value, "Запоминание выходного пути");
 
-        // Открытая панель работы сбрасывает текущий путь сразу после выключения
-        // запоминания: иначе до перезапуска файлы уйдут в старую папку.
+        // Уведомляем открытую панель: включение запоминает текущий путь,
+        // выключение лишь прекращает запись на диск — путь в поле остаётся.
         WeakReferenceMessenger.Default.Send(new OutputPathRememberingChangedMessage(value));
     }
 

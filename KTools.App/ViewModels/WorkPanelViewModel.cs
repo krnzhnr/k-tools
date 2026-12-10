@@ -453,13 +453,17 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
             _selectedAttachments = m.SelectedAttachments;
         });
 
-        // Выключение запоминания путей возвращает поведение до внедрения сохранения:
-        // текущий путь сбрасывается, файлы идут в папки своих исходников.
+        // Переключение запоминания путей касается только записи на диск:
+        // поле выходного пути и внутрисессионное поведение не меняются.
         CommunityToolkit.Mvvm.Messaging.WeakReferenceMessenger.Default.Register<OutputPathRememberingChangedMessage>(this, (r, m) =>
         {
-            if (!m.IsEnabled && !string.IsNullOrEmpty(OutputPath))
+            // Тумблер управляет только записью на диск. Включение запоминает
+            // текущий путь, чтобы он пережил перезапуск; выключение путь из
+            // поля не стирает — в рамках сессии он живёт независимо от тумблера
+            // и переживает смену скриптов.
+            if (m.IsEnabled)
             {
-                OutputPath = string.Empty;
+                PersistOutputPath(OutputPath, ActiveScript?.Name);
             }
         });
     }
@@ -652,10 +656,11 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         string restored;
         if (!IsOutputPathRememberingEnabled())
         {
-            // Тогл выключен: поведение до внедрения сохранения — никакого
-            // запомненного пути нет, поле пустое, каждый файл пишется
-            // в свою папку исходников.
-            restored = string.Empty;
+            // Тогл выключен: путь не читается из настроек и не пишется на диск,
+            // но обязан жить внутри сессии — смена скрипта и возврат сохраняют
+            // его в памяти скрипта. Поле пустое только когда путь ещё не задан
+            // (файлы тогда идут в папки своих исходников).
+            restored = script.SavedOutputPath ?? string.Empty;
         }
         else
         {
