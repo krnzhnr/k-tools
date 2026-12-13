@@ -533,7 +533,8 @@ public class DependencyManagerTests
 
         blockingHandler.SendStarted.Should().BeTrue("загрузка должна дойти до ожидания ответа сервера");
         manager.CancelInstallation("ffmpeg");
-        Task completed = await Task.WhenAny(installTask, Task.Delay(TimeSpan.FromSeconds(10)));
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Task completed = await Task.WhenAny(installTask, Task.Delay(Timeout.InfiniteTimeSpan, timeoutCts.Token));
 
         // Assert — отмена во время DNS/connect/ожидания заголовков прерывает загрузку сразу.
         completed.Should().Be(installTask, "отмена обязана прервать ожидание ответа сервера");

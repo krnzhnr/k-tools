@@ -50,7 +50,7 @@ public class ContextMenuSelectionIssue18Tests
 
         // Act & Assert
         ShellIntegration.ApplySelection(scripts, null).Select(s => s.Code)
-            .Should().Equal(["one", "two"], because: "без выбора показываются все пункты");
+            .Should().Equal(new[] { "one", "two" }, because: "без выбора показываются все пункты");
     }
 
     /// <summary>
@@ -90,7 +90,7 @@ public class ContextMenuSelectionIssue18Tests
 
         // Assert
         selected.Select(s => s.Code).Should().Equal(
-            ["one", "three"],
+            new[] { "one", "three" },
             because: "возвращаются только выбранные пункты в порядке реестра, неизвестные коды игнорируются");
     }
 

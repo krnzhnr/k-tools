@@ -507,7 +507,7 @@ internal static class SelfTestRunner
             WriteSilentWav(probePath);
             created.Add(probePath);
 
-            if (!panel.TryAddFilesForSelfTest([probePath]))
+            if (!panel.TryAddFilesForSelfTest(new[] { probePath }))
             {
                 return "список файлов не принял путь после переходов";
             }

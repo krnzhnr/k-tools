@@ -48,7 +48,8 @@ public sealed class NvencSmiProbeTests
 
         // Act: ждём с запасом поверх таймаута опроса, чтобы зависший код гарантированно уронить.
         var stopwatch = Stopwatch.StartNew();
-        Task finished = await Task.WhenAny(probeTask, Task.Delay(TimeSpan.FromSeconds(25))).ConfigureAwait(false);
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        Task finished = await Task.WhenAny(probeTask, Task.Delay(Timeout.InfiniteTimeSpan, timeoutCts.Token)).ConfigureAwait(false);
         stopwatch.Stop();
 
         // Assert: опрос завершился сам (таймаут + Kill), а не повис вместе с утилитой.
@@ -76,7 +77,8 @@ public sealed class NvencSmiProbeTests
             TimeSpan.FromSeconds(30));
 
         // Act.
-        Task finished = await Task.WhenAny(probeTask, Task.Delay(TimeSpan.FromSeconds(45))).ConfigureAwait(false);
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        Task finished = await Task.WhenAny(probeTask, Task.Delay(Timeout.InfiniteTimeSpan, timeoutCts.Token)).ConfigureAwait(false);
 
         // Assert: оба потока drained — дедлока нет, GPU распознана.
         Assert.AreEqual(probeTask, finished, "Опрос шумного бинарника обязан завершиться: stderr должен читаться параллельно с stdout.");

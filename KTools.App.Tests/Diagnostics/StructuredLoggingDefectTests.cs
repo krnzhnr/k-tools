@@ -645,10 +645,11 @@ public sealed class StructuredLoggingDefectTests
     {
         // Arrange
         ProcessTerminationSummary summary = new(attempted: 2, succeeded: 2, failed: 0, alreadyExited: 0, results:
-        [
-            new ProcessTerminationResult("proc-1", 10, true, true, false, false, 0, []),
-            new ProcessTerminationResult("proc-2", 11, true, true, false, false, 0, [])
-        ]);
+        new[]
+        {
+            new ProcessTerminationResult("proc-1", 10, true, true, false, false, 0, Array.Empty<string>()),
+            new ProcessTerminationResult("proc-2", 11, true, true, false, false, 0, Array.Empty<string>())
+        });
 
         // Act
         Dictionary<string, object?> properties = summary.ToLogProperties();
