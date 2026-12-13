@@ -1,6 +1,5 @@
 // -*- coding: utf-8 -*-
 using System.IO.Compression;
-using System.Reflection;
 
 using FluentAssertions;
 
@@ -73,16 +72,12 @@ public sealed class DependencyManagerZipSlipTests
     }
 
     /// <summary>
-    /// Вызывает приватный метод ExtractArchiveAsync через отражение.
+    /// Распаковывает архив тем же классом, которым пользуется менеджер зависимостей.
     /// </summary>
-    private static Task InvokeExtractAsync(DependencyManager manager, DependencyInfo dep, string archivePath, string destinationDir)
+    private Task InvokeExtractAsync(DependencyInfo dep, string archivePath, string destinationDir)
     {
-        MethodInfo? method = typeof(DependencyManager).GetMethod(
-            "ExtractArchiveAsync",
-            BindingFlags.NonPublic | BindingFlags.Instance);
-        Assert.IsNotNull(method, "Приватный метод ExtractArchiveAsync не найден.");
-        object? result = method.Invoke(manager, new object[] { dep, archivePath, destinationDir, CancellationToken.None });
-        return (Task)result!;
+        return new DependencyArchiveExtractor(_logServiceMock.Object)
+            .ExtractAsync(dep, archivePath, destinationDir, CancellationToken.None);
     }
 
     [TestMethod]
@@ -99,16 +94,10 @@ public sealed class DependencyManagerZipSlipTests
             ("/absolute-83-evil.exe", "зловред"),
             ("safe/ok.txt", "легитимное содержимое"));
 
-        var manager = new DependencyManager(
-            _logServiceMock.Object,
-            _pathManagerMock.Object,
-            _httpClientFactoryMock.Object,
-            _settingsManagerMock.Object,
-            _hardwareCacheMock.Object);
         var dep = new DependencyInfo { Key = "test83", StripTopLevelFolder = false };
 
         // Act
-        await InvokeExtractAsync(manager, dep, archivePath, destinationDir);
+        await InvokeExtractAsync(dep, archivePath, destinationDir);
 
         // Assert — легитимный файл распакован внутри назначения.
         File.Exists(Path.Combine(destinationDir, "safe", "ok.txt")).Should().BeTrue("легитимная запись обязана распаковываться");
@@ -147,16 +136,10 @@ public sealed class DependencyManagerZipSlipTests
             archivePath,
             ("topdir/inner-ok.txt", "легитимное содержимое"));
 
-        var manager = new DependencyManager(
-            _logServiceMock.Object,
-            _pathManagerMock.Object,
-            _httpClientFactoryMock.Object,
-            _settingsManagerMock.Object,
-            _hardwareCacheMock.Object);
         var dep = new DependencyInfo { Key = "test83", StripTopLevelFolder = true };
 
         // Act
-        await InvokeExtractAsync(manager, dep, archivePath, destinationDir);
+        await InvokeExtractAsync(dep, archivePath, destinationDir);
 
         // Assert — срезка верхнего уровня работает, файл лежит в корне назначения.
         File.Exists(Path.Combine(destinationDir, "inner-ok.txt")).Should().BeTrue("срезка верхней папки не должна ломаться для легитимных архивов");
