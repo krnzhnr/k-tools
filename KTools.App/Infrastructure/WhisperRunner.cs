@@ -77,13 +77,101 @@ public sealed class WhisperRunner : AbstractProcessRunner, IWhisperRunner
         ArgumentNullException.ThrowIfNull(options);
 
         // Определяем реальный бэкенд
-        WhisperBackend effectiveBackend = options.Backend == WhisperBackend.Auto
+        WhisperBackend requestedBackend = options.Backend == WhisperBackend.Auto
             ? WhisperBackendDetector.DetectBestBackend(_dependencyManager)
             : options.Backend;
 
-        string binaryPath = GetBinaryPathForBackend(effectiveBackend);
         ProcessExecutionContext executionContext = (context ?? ProcessExecutionContext.NewOperation("whisper-cli"))
             .WithExpectedArtifact(options.OutputBasePath);
+
+        // Рантайм и входные файлы проверяются до любых действий с диском
+        ProcessResult? notStarted = EnsureRuntimeAvailable(
+            requestedBackend,
+            executionContext,
+            out WhisperBackend effectiveBackend,
+            out string binaryPath);
+        if (notStarted is not null)
+        {
+            return notStarted;
+        }
+
+        notStarted = EnsureInputsExist(options, executionContext);
+        if (notStarted is not null)
+        {
+            return notStarted;
+        }
+
+        string? tempModelCopy = null;
+        string? tempWavCopy = null;
+        string? tempVadCopy = null;
+        string? tempOutputDir = null;
+
+        try
+        {
+            // Обеспечиваем ASCII-совместимые пути для whisper-cli (формат 8.3 либо временная копия при отключенных 8.3)
+            PrepareSafeInputs(
+                options,
+                out string safeModelPath,
+                out string safeWavPath,
+                out string safeVadPath,
+                out tempModelCopy,
+                out tempWavCopy,
+                out tempVadCopy);
+
+            // Изоляция генерации выходных файлов во временной ASCII-директории
+            tempOutputDir = PrepareTempOutputDirectory(options.OutputBasePath, out string effectiveOutputBasePath);
+
+            // Формирование аргументов командной строки whisper-cli
+            string args = BuildArguments(options, effectiveBackend, safeModelPath, safeWavPath, safeVadPath, effectiveOutputBasePath);
+            string workingDir = Path.GetDirectoryName(binaryPath) ?? AppContext.BaseDirectory;
+
+            WriteStartedEvent(effectiveBackend, options, executionContext);
+
+            ProcessResult result = await RunProcessAsync(
+                "whisper-cli",
+                args,
+                onOutputLine: line => ReportSegment(line, onSegment),
+                onErrorLine: line => ReportProgress(line, onProgress),
+                cancellationToken: cancellationToken,
+                workingDir: workingDir,
+                context: executionContext,
+                explicitBinaryPath: binaryPath);
+
+            if (!result.IsSuccess && !result.IsCancelled)
+            {
+                WriteFailureEvent(result);
+            }
+
+            // Перемещение сгенерированных файлов из временной директории в целевой OutputBasePath
+            if (result.IsSuccess)
+            {
+                MoveGeneratedOutput(options.OutputBasePath, tempOutputDir, executionContext);
+            }
+
+            return result;
+        }
+        finally
+        {
+            CleanupTempArtifacts(executionContext, tempModelCopy, tempWavCopy, tempVadCopy, tempOutputDir);
+        }
+    }
+
+    /// <summary>
+    /// Проверяет наличие рантайма выбранного бэкенда и переключается на CPU, если бинарник отсутствует.
+    /// </summary>
+    /// <param name="requestedBackend">Бэкенд, выбранный по настройкам или автоопределению.</param>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    /// <param name="effectiveBackend">Фактически используемый бэкенд с учётом фоллбэка.</param>
+    /// <param name="binaryPath">Путь к исполняемому файлу whisper-cli.</param>
+    /// <returns>Результат «не запущено» при отсутствии файла, иначе null.</returns>
+    private ProcessResult? EnsureRuntimeAvailable(
+        WhisperBackend requestedBackend,
+        ProcessExecutionContext executionContext,
+        out WhisperBackend effectiveBackend,
+        out string binaryPath)
+    {
+        effectiveBackend = requestedBackend;
+        binaryPath = GetBinaryPathForBackend(effectiveBackend);
 
         if (!File.Exists(binaryPath))
         {
@@ -116,6 +204,17 @@ public sealed class WhisperRunner : AbstractProcessRunner, IWhisperRunner
             }
         }
 
+        return null;
+    }
+
+    /// <summary>
+    /// Проверяет наличие файла модели и входного аудиофайла.
+    /// </summary>
+    /// <param name="options">Параметры распознавания.</param>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    /// <returns>Результат «не запущено» при отсутствии файла, иначе null.</returns>
+    private static ProcessResult? EnsureInputsExist(WhisperTranscribeOptions options, ProcessExecutionContext executionContext)
+    {
         if (!File.Exists(options.ModelPath))
         {
             return ProcessResult.NotStarted(
@@ -132,272 +231,359 @@ public sealed class WhisperRunner : AbstractProcessRunner, IWhisperRunner
                 "Входной аудиофайл для распознавания не существует");
         }
 
-        string? tempModelCopy = null;
-        string? tempWavCopy = null;
-        string? tempVadCopy = null;
-        string? tempOutputDir = null;
+        return null;
+    }
 
-        try
+    /// <summary>
+    /// Готовит ASCII-совместимые пути модели, аудио и VAD-модели и запоминает созданные временные копии.
+    /// </summary>
+    /// <param name="options">Параметры распознавания.</param>
+    /// <param name="safeModelPath">Путь к модели, пригодный для передачи в аргументах.</param>
+    /// <param name="safeWavPath">Путь к входному аудио, пригодный для передачи в аргументах.</param>
+    /// <param name="safeVadPath">Путь к VAD-модели или пустая строка, если VAD не используется.</param>
+    /// <param name="tempModelCopy">Временная копия модели, подлежащая удалению, или null.</param>
+    /// <param name="tempWavCopy">Временная копия аудио, подлежащая удалению, или null.</param>
+    /// <param name="tempVadCopy">Временная копия VAD-модели, подлежащая удалению, или null.</param>
+    private void PrepareSafeInputs(
+        WhisperTranscribeOptions options,
+        out string safeModelPath,
+        out string safeWavPath,
+        out string safeVadPath,
+        out string? tempModelCopy,
+        out string? tempWavCopy,
+        out string? tempVadCopy)
+    {
+        (string modelPath, bool modelIsTemp) = EnsureAsciiSafePath(options.ModelPath, "ktools_model_", cacheCopy: true);
+        safeModelPath = modelPath;
+        tempModelCopy = modelIsTemp ? modelPath : null;
+
+        (string wavPath, bool wavIsTemp) = EnsureAsciiSafePath(options.InputWavPath, "ktools_wav_");
+        safeWavPath = wavPath;
+        tempWavCopy = wavIsTemp ? wavPath : null;
+
+        safeVadPath = string.Empty;
+        tempVadCopy = null;
+        if (options.EnableVad && !string.IsNullOrWhiteSpace(options.VadModelPath) && File.Exists(options.VadModelPath))
         {
-            // Обеспечиваем ASCII-совместимые пути для whisper-cli (формат 8.3 либо временная копия при отключенных 8.3)
-            var (safeModelPath, modelIsTemp) = EnsureAsciiSafePath(options.ModelPath, "ktools_model_", cacheCopy: true);
-            if (modelIsTemp) tempModelCopy = safeModelPath;
-
-            var (safeWavPath, wavIsTemp) = EnsureAsciiSafePath(options.InputWavPath, "ktools_wav_");
-            if (wavIsTemp) tempWavCopy = safeWavPath;
-
-            string safeVadPath = string.Empty;
-            if (options.EnableVad && !string.IsNullOrWhiteSpace(options.VadModelPath) && File.Exists(options.VadModelPath))
-            {
-                var (safeVad, vadIsTemp) = EnsureAsciiSafePath(options.VadModelPath, "ktools_vad_");
-                safeVadPath = safeVad;
-                if (vadIsTemp) tempVadCopy = safeVadPath;
-            }
-
-            // Изоляция генерации выходных файлов во временной ASCII-директории
-            string effectiveOutputBasePath;
-            if (!string.IsNullOrWhiteSpace(options.OutputBasePath))
-            {
-                tempOutputDir = Path.Combine(Path.GetTempPath(), $"ktools_wout_{Guid.NewGuid():N}");
-                Directory.CreateDirectory(tempOutputDir);
-                effectiveOutputBasePath = Path.Combine(tempOutputDir, "subtitles");
-            }
-            else
-            {
-                effectiveOutputBasePath = string.Empty;
-            }
-
-            // Формирование аргументов командной строки whisper-cli
-            var args = new StringBuilder();
-
-            // 1. Модель и входной файл
-            args.Append($"-m \"{safeModelPath}\" ");
-            args.Append($"-f \"{safeWavPath}\" ");
-
-            // 2. Язык и перевод
-            if (!string.IsNullOrWhiteSpace(options.Language) && !options.Language.Equals("auto", StringComparison.OrdinalIgnoreCase))
-            {
-                args.Append($"-l {options.Language.ToLowerInvariant()} ");
-            }
-            else
-            {
-                args.Append("-l auto ");
-            }
-
-            if (options.Translate)
-            {
-                args.Append("--translate ");
-            }
-
-            // 3. Выходной путь и форматы
-            if (!string.IsNullOrWhiteSpace(effectiveOutputBasePath))
-            {
-                args.Append($"-of \"{effectiveOutputBasePath}\" ");
-            }
-
-            if (options.OutputSrt) args.Append("-osrt ");
-            if (options.OutputVtt) args.Append("-ovtt ");
-            if (options.OutputTxt) args.Append("-otxt ");
-            if (options.OutputLrc) args.Append("-olrc ");
-            if (options.OutputJson) args.Append("-oj ");
-
-            // 4. Параметры субтитров
-            if (options.MaxSegmentLength > 0)
-            {
-                args.Append($"-ml {options.MaxSegmentLength} ");
-            }
-
-            if (options.SplitOnWord)
-            {
-                args.Append("--split-on-word ");
-            }
-
-            if (options.MaxContext >= 0)
-            {
-                args.Append($"-mc {options.MaxContext} ");
-            }
-
-            // 5. Потоки и аппаратные флаги
-            int threads = Math.Clamp(options.Threads > 0 ? options.Threads : Environment.ProcessorCount, 1, 32);
-            args.Append($"-t {threads} ");
-
-            if (effectiveBackend != WhisperBackend.Cpu && options.FlashAttention)
-            {
-                args.Append("--flash-attn ");
-            }
-
-            if (effectiveBackend == WhisperBackend.Cpu)
-            {
-                args.Append("--no-gpu ");
-            }
-
-            // 6. Параметры декодирования
-            if (options.BeamSize > 0)
-            {
-                args.Append($"-bs {options.BeamSize} ");
-            }
-
-            if (options.BestOf > 1)
-            {
-                args.Append($"-bo {options.BestOf} ");
-            }
-
-            if (options.NoSpeechThreshold > 0)
-            {
-                args.Append(CultureInfo.InvariantCulture, $"-nth {options.NoSpeechThreshold:F2} ");
-            }
-
-            if (options.SuppressNonSpeechTokens)
-            {
-                args.Append("-sns ");
-            }
-
-            // 7. Голосовая активность (VAD) для отсечения тишины и музыки
-            if (options.EnableVad && !string.IsNullOrWhiteSpace(safeVadPath) && File.Exists(safeVadPath))
-            {
-                args.Append("--vad ");
-                args.Append($"-vm \"{safeVadPath}\" ");
-                if (options.VadThreshold > 0)
-                {
-                    args.Append(CultureInfo.InvariantCulture, $"-vt {options.VadThreshold:F2} ");
-                }
-                if (options.VadMinSilenceDurationMs > 0)
-                {
-                    args.Append($"-vsd {options.VadMinSilenceDurationMs} ");
-                }
-            }
-
-            // 8. Печать прогресса в stderr для динамического парсинга
-            args.Append("-pp");
-
-            string workingDir = Path.GetDirectoryName(binaryPath) ?? AppContext.BaseDirectory;
-            Log.Write(
-                ProcessEventIds.Started,
-                LogLevel.Info,
-                LogStatus.Running,
-                $"Запущено распознавание речи Whisper на бэкенде {effectiveBackend}",
-                source: SourceName,
-                context: executionContext.ToLogContext(),
-                properties: LogProps
-                    .Create("Tool", "whisper")
-                    .With("FileName", LogProps.FileName(options.ModelPath))
-                    .With("InputName", LogProps.FileName(options.InputWavPath)));
-
-            var result = await RunProcessAsync(
-                "whisper-cli",
-                args.ToString().Trim(),
-                onOutputLine: line =>
-                {
-                    if (WhisperOutputParser.TryParseSegment(line, out var start, out var end, out var text))
-                    {
-                        string formatted = $"[{start:hh\\:mm\\:ss} -> {end:hh\\:mm\\:ss}] {text}";
-                        onSegment?.Invoke(formatted);
-                    }
-                },
-                onErrorLine: line =>
-                {
-                    if (WhisperOutputParser.TryParseProgress(line, out int percent))
-                    {
-                        onProgress?.Invoke(percent);
-                    }
-                },
-                cancellationToken: cancellationToken,
-                workingDir: workingDir,
-                context: executionContext,
-                explicitBinaryPath: binaryPath);
-
-            if (!result.IsSuccess && !result.IsCancelled)
-            {
-                Dictionary<string, object?> transcribeProperties = result.ToLogProperties();
-                Log.Write(
-                    "whisper.transcription_failed",
-                    LogLevel.Error,
-                    LogStatus.Failed,
-                    $"Ошибка транскрибации Whisper: {result.ErrorCode ?? ProcessResult.ErrorNonZeroExit}",
-                    result.Exception,
-                    nameof(WhisperRunner),
-                    result.Context.ToLogContext().WithProcess(result.ProcessId),
-                    transcribeProperties.With("ErrorCode", result.ErrorCode ?? ProcessResult.ErrorNonZeroExit));
-            }
-
-            // Перемещение сгенерированных файлов из временной директории в целевой OutputBasePath
-            if (result.IsSuccess && tempOutputDir != null && Directory.Exists(tempOutputDir) && !string.IsNullOrWhiteSpace(options.OutputBasePath))
-            {
-                string targetDir = Path.GetDirectoryName(options.OutputBasePath) ?? "";
-                if (!string.IsNullOrWhiteSpace(targetDir) && !Directory.Exists(targetDir))
-                {
-                    Directory.CreateDirectory(targetDir);
-                }
-
-                int moved = 0;
-                string[] extensions = { ".srt", ".vtt", ".txt", ".lrc", ".json", ".csv" };
-                foreach (string ext in extensions)
-                {
-                    string sourceFile = Path.Combine(tempOutputDir, "subtitles" + ext);
-                    if (File.Exists(sourceFile))
-                    {
-                        string destFile = options.OutputBasePath + ext;
-                        File.Move(sourceFile, destFile, overwrite: true);
-                        moved++;
-                    }
-                }
-
-                Log.Write(
-                    ProcessEventIds.Completed,
-                    LogLevel.Info,
-                    LogStatus.Succeeded,
-                    $"Результаты распознавания перемещены в целевую папку, файлов: {moved}",
-                    source: SourceName,
-                    context: executionContext.ToLogContext(),
-                    properties: LogProps
-                        .Create("Tool", "whisper")
-                        .With("FileName", LogProps.FileName(targetDir))
-                        .With("Count", moved)
-                        .With("ArtifactVerified", moved > 0));
-            }
-
-            return result;
+            (string vadPath, bool vadIsTemp) = EnsureAsciiSafePath(options.VadModelPath, "ktools_vad_");
+            safeVadPath = vadPath;
+            if (vadIsTemp) tempVadCopy = safeVadPath;
         }
-        finally
+    }
+
+    /// <summary>
+    /// Создаёт временную директорию для выходных файлов распознавания.
+    /// </summary>
+    /// <param name="outputBasePath">Целевой базовый путь, заданный пользователем.</param>
+    /// <param name="effectiveOutputBasePath">Базовый путь, передаваемый whisper-cli.</param>
+    /// <returns>Временная директория вывода или null, если вывод не запрашивался.</returns>
+    private static string? PrepareTempOutputDirectory(string outputBasePath, out string effectiveOutputBasePath)
+    {
+        if (string.IsNullOrWhiteSpace(outputBasePath))
         {
-            // Очистка временных файлов
-            if (tempModelCopy != null && File.Exists(tempModelCopy) && !IsCachedAsciiCopy(tempModelCopy))
-            {
-                TryDeleteFile(tempModelCopy, "model_copy", executionContext);
-            }
+            effectiveOutputBasePath = string.Empty;
+            return null;
+        }
 
-            if (tempWavCopy != null && File.Exists(tempWavCopy))
-            {
-                TryDeleteFile(tempWavCopy, "wav_copy", executionContext);
-            }
+        string tempOutputDir = Path.Combine(Path.GetTempPath(), $"ktools_wout_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempOutputDir);
+        effectiveOutputBasePath = Path.Combine(tempOutputDir, "subtitles");
+        return tempOutputDir;
+    }
 
-            if (tempVadCopy != null && File.Exists(tempVadCopy))
-            {
-                TryDeleteFile(tempVadCopy, "vad_copy", executionContext);
-            }
+    /// <summary>
+    /// Формирует строку аргументов whisper-cli: модель, вход, язык, форматы вывода, параметры сегментации и VAD.
+    /// </summary>
+    /// <param name="options">Параметры распознавания.</param>
+    /// <param name="effectiveBackend">Фактически используемый бэкенд.</param>
+    /// <param name="safeModelPath">Путь к модели.</param>
+    /// <param name="safeWavPath">Путь к входному аудио.</param>
+    /// <param name="safeVadPath">Путь к VAD-модели или пустая строка.</param>
+    /// <param name="effectiveOutputBasePath">Базовый путь выходных файлов или пустая строка.</param>
+    /// <returns>Строка аргументов whisper-cli.</returns>
+    private static string BuildArguments(
+        WhisperTranscribeOptions options,
+        WhisperBackend effectiveBackend,
+        string safeModelPath,
+        string safeWavPath,
+        string safeVadPath,
+        string effectiveOutputBasePath)
+    {
+        var args = new StringBuilder();
 
-            if (tempOutputDir != null && Directory.Exists(tempOutputDir))
+        // 1. Модель и входной файл
+        args.Append($"-m \"{safeModelPath}\" ");
+        args.Append($"-f \"{safeWavPath}\" ");
+
+        // 2. Язык и перевод
+        if (!string.IsNullOrWhiteSpace(options.Language) && !options.Language.Equals("auto", StringComparison.OrdinalIgnoreCase))
+        {
+            args.Append($"-l {options.Language.ToLowerInvariant()} ");
+        }
+        else
+        {
+            args.Append("-l auto ");
+        }
+
+        if (options.Translate)
+        {
+            args.Append("--translate ");
+        }
+
+        // 3. Выходной путь и форматы
+        if (!string.IsNullOrWhiteSpace(effectiveOutputBasePath))
+        {
+            args.Append($"-of \"{effectiveOutputBasePath}\" ");
+        }
+
+        if (options.OutputSrt) args.Append("-osrt ");
+        if (options.OutputVtt) args.Append("-ovtt ");
+        if (options.OutputTxt) args.Append("-otxt ");
+        if (options.OutputLrc) args.Append("-olrc ");
+        if (options.OutputJson) args.Append("-oj ");
+
+        // 4. Параметры субтитров
+        if (options.MaxSegmentLength > 0)
+        {
+            args.Append($"-ml {options.MaxSegmentLength} ");
+        }
+
+        if (options.SplitOnWord)
+        {
+            args.Append("--split-on-word ");
+        }
+
+        if (options.MaxContext >= 0)
+        {
+            args.Append($"-mc {options.MaxContext} ");
+        }
+
+        // 5. Потоки и аппаратные флаги
+        int threads = Math.Clamp(options.Threads > 0 ? options.Threads : Environment.ProcessorCount, 1, 32);
+        args.Append($"-t {threads} ");
+
+        if (effectiveBackend != WhisperBackend.Cpu && options.FlashAttention)
+        {
+            args.Append("--flash-attn ");
+        }
+
+        if (effectiveBackend == WhisperBackend.Cpu)
+        {
+            args.Append("--no-gpu ");
+        }
+
+        // 6. Параметры декодирования
+        if (options.BeamSize > 0)
+        {
+            args.Append($"-bs {options.BeamSize} ");
+        }
+
+        if (options.BestOf > 1)
+        {
+            args.Append($"-bo {options.BestOf} ");
+        }
+
+        if (options.NoSpeechThreshold > 0)
+        {
+            args.Append(CultureInfo.InvariantCulture, $"-nth {options.NoSpeechThreshold:F2} ");
+        }
+
+        if (options.SuppressNonSpeechTokens)
+        {
+            args.Append("-sns ");
+        }
+
+        // 7. Голосовая активность (VAD) для отсечения тишины и музыки
+        if (options.EnableVad && !string.IsNullOrWhiteSpace(safeVadPath) && File.Exists(safeVadPath))
+        {
+            args.Append("--vad ");
+            args.Append($"-vm \"{safeVadPath}\" ");
+            if (options.VadThreshold > 0)
             {
-                try
-                {
-                    Directory.Delete(tempOutputDir, recursive: true);
-                }
-                catch (Exception ex)
-                {
-                    Log.Write(
-                        "whisper.cleanup_failed",
-                        LogLevel.Warning,
-                        LogStatus.PartiallySucceeded,
-                        "Не удалось удалить временную папку вывода распознавания",
-                        ex,
-                        nameof(WhisperRunner),
-                        executionContext.ToLogContext(),
-                        new Dictionary<string, object?>(StringComparer.Ordinal)
-                        {
-                            ["Stage"] = "cleanup",
-                            ["CleanupState"] = "failed"
-                        });
-                }
+                args.Append(CultureInfo.InvariantCulture, $"-vt {options.VadThreshold:F2} ");
+            }
+            if (options.VadMinSilenceDurationMs > 0)
+            {
+                args.Append($"-vsd {options.VadMinSilenceDurationMs} ");
+            }
+        }
+
+        // 8. Печать прогресса в stderr для динамического парсинга
+        args.Append("-pp");
+
+        return args.ToString().Trim();
+    }
+
+    /// <summary>
+    /// Записывает в журнал событие запуска распознавания.
+    /// </summary>
+    /// <param name="effectiveBackend">Фактически используемый бэкенд.</param>
+    /// <param name="options">Параметры распознавания.</param>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    private void WriteStartedEvent(
+        WhisperBackend effectiveBackend,
+        WhisperTranscribeOptions options,
+        ProcessExecutionContext executionContext)
+    {
+        Log.Write(
+            ProcessEventIds.Started,
+            LogLevel.Info,
+            LogStatus.Running,
+            $"Запущено распознавание речи Whisper на бэкенде {effectiveBackend}",
+            source: SourceName,
+            context: executionContext.ToLogContext(),
+            properties: LogProps
+                .Create("Tool", "whisper")
+                .With("FileName", LogProps.FileName(options.ModelPath))
+                .With("InputName", LogProps.FileName(options.InputWavPath)));
+    }
+
+    /// <summary>
+    /// Передаёт строку stdout whisper-cli парсеру сегментов и отдаёт результат получателю.
+    /// </summary>
+    /// <param name="line">Строка стандартного потока вывода.</param>
+    /// <param name="onSegment">Получатель распознанного сегмента.</param>
+    private static void ReportSegment(string line, Action<string>? onSegment)
+    {
+        if (WhisperOutputParser.TryParseSegment(line, out var start, out var end, out var text))
+        {
+            string formatted = $"[{start:hh\\:mm\\:ss} -> {end:hh\\:mm\\:ss}] {text}";
+            onSegment?.Invoke(formatted);
+        }
+    }
+
+    /// <summary>
+    /// Передаёт строку stderr whisper-cli парсеру прогресса и отдаёт процент получателю.
+    /// </summary>
+    /// <param name="line">Строка стандартного потока ошибок.</param>
+    /// <param name="onProgress">Получатель прогресса распознавания.</param>
+    private static void ReportProgress(string line, Action<int>? onProgress)
+    {
+        if (WhisperOutputParser.TryParseProgress(line, out int percent))
+        {
+            onProgress?.Invoke(percent);
+        }
+    }
+
+    /// <summary>
+    /// Записывает в журнал событие сбоя распознавания.
+    /// </summary>
+    /// <param name="result">Результат запуска whisper-cli.</param>
+    private void WriteFailureEvent(ProcessResult result)
+    {
+        Dictionary<string, object?> transcribeProperties = result.ToLogProperties();
+        Log.Write(
+            "whisper.transcription_failed",
+            LogLevel.Error,
+            LogStatus.Failed,
+            $"Ошибка транскрибации Whisper: {result.ErrorCode ?? ProcessResult.ErrorNonZeroExit}",
+            result.Exception,
+            nameof(WhisperRunner),
+            result.Context.ToLogContext().WithProcess(result.ProcessId),
+            transcribeProperties.With("ErrorCode", result.ErrorCode ?? ProcessResult.ErrorNonZeroExit));
+    }
+
+    /// <summary>
+    /// Перемещает сгенерированные файлы из временной директории в целевой базовый путь.
+    /// </summary>
+    /// <param name="outputBasePath">Целевой базовый путь.</param>
+    /// <param name="tempOutputDir">Временная директория вывода или null.</param>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    private void MoveGeneratedOutput(
+        string outputBasePath,
+        string? tempOutputDir,
+        ProcessExecutionContext executionContext)
+    {
+        if (tempOutputDir is null || !Directory.Exists(tempOutputDir) || string.IsNullOrWhiteSpace(outputBasePath))
+        {
+            return;
+        }
+
+        string targetDir = Path.GetDirectoryName(outputBasePath) ?? "";
+        if (!string.IsNullOrWhiteSpace(targetDir) && !Directory.Exists(targetDir))
+        {
+            Directory.CreateDirectory(targetDir);
+        }
+
+        int moved = 0;
+        string[] extensions = { ".srt", ".vtt", ".txt", ".lrc", ".json", ".csv" };
+        foreach (string ext in extensions)
+        {
+            string sourceFile = Path.Combine(tempOutputDir, "subtitles" + ext);
+            if (File.Exists(sourceFile))
+            {
+                string destFile = outputBasePath + ext;
+                File.Move(sourceFile, destFile, overwrite: true);
+                moved++;
+            }
+        }
+
+        Log.Write(
+            ProcessEventIds.Completed,
+            LogLevel.Info,
+            LogStatus.Succeeded,
+            $"Результаты распознавания перемещены в целевую папку, файлов: {moved}",
+            source: SourceName,
+            context: executionContext.ToLogContext(),
+            properties: LogProps
+                .Create("Tool", "whisper")
+                .With("FileName", LogProps.FileName(targetDir))
+                .With("Count", moved)
+                .With("ArtifactVerified", moved > 0));
+    }
+
+    /// <summary>
+    /// Удаляет созданные временные копии файлов и временную директорию вывода.
+    /// </summary>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    /// <param name="tempModelCopy">Временная копия модели или null.</param>
+    /// <param name="tempWavCopy">Временная копия аудио или null.</param>
+    /// <param name="tempVadCopy">Временная копия VAD-модели или null.</param>
+    /// <param name="tempOutputDir">Временная директория вывода или null.</param>
+    private void CleanupTempArtifacts(
+        ProcessExecutionContext executionContext,
+        string? tempModelCopy,
+        string? tempWavCopy,
+        string? tempVadCopy,
+        string? tempOutputDir)
+    {
+        // Очистка временных файлов
+        if (tempModelCopy != null && File.Exists(tempModelCopy) && !IsCachedAsciiCopy(tempModelCopy))
+        {
+            TryDeleteFile(tempModelCopy, "model_copy", executionContext);
+        }
+
+        if (tempWavCopy != null && File.Exists(tempWavCopy))
+        {
+            TryDeleteFile(tempWavCopy, "wav_copy", executionContext);
+        }
+
+        if (tempVadCopy != null && File.Exists(tempVadCopy))
+        {
+            TryDeleteFile(tempVadCopy, "vad_copy", executionContext);
+        }
+
+        if (tempOutputDir != null && Directory.Exists(tempOutputDir))
+        {
+            try
+            {
+                Directory.Delete(tempOutputDir, recursive: true);
+            }
+            catch (Exception ex)
+            {
+                Log.Write(
+                    "whisper.cleanup_failed",
+                    LogLevel.Warning,
+                    LogStatus.PartiallySucceeded,
+                    "Не удалось удалить временную папку вывода распознавания",
+                    ex,
+                    nameof(WhisperRunner),
+                    executionContext.ToLogContext(),
+                    new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["Stage"] = "cleanup",
+                        ["CleanupState"] = "failed"
+                    });
             }
         }
     }
