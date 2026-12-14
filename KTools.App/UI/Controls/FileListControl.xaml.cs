@@ -1779,43 +1779,8 @@ public sealed partial class FileListControl : UserControl
 
         try
         {
-            string ytdlpPath = _pathManager.GetBinaryPath("yt-dlp");
-            if (!File.Exists(ytdlpPath))
-            {
-                return;
-            }
-
-            string nodePath = _pathManager.GetBinaryPath("node");
-
-            // Список токенов уходит в процесс через ArgumentList: ссылка передаётся
-            // ровно одним аргументом и не может добавить флаги yt-dlp.
-            var probeArgs = new List<string> { "--dump-json" };
-            if (File.Exists(nodePath))
-            {
-                probeArgs.Add("--js-runtimes");
-                probeArgs.Add($"node:{nodePath}");
-            }
-
-            probeArgs.Add(item.FilePath);
-
-            var runner = new DirectProcessRunner(_logService);
-            string stdout = string.Empty;
-            var collector = new ProcessOutputBuffer(maxLines: 4096, maxBytes: 4 * 1024 * 1024)
-            {
-                Stream = "stdout"
-            };
-
-            ProcessResult result = await runner.RunAsync(
-                ytdlpPath,
-                "yt-dlp",
-                (IReadOnlyList<string>)probeArgs,
-                context,
-                onOutputLine: line => collector.Append(line),
-                cancellationToken: token,
-                workingDir: Path.GetDirectoryName(ytdlpPath));
-
-            stdout = string.Join(string.Empty, collector.Snapshot());
-            if (!result.IsSuccess || string.IsNullOrWhiteSpace(stdout))
+            string? stdout = await RunUrlProbeAsync(item, context, token);
+            if (stdout is null)
             {
                 return;
             }
@@ -1824,182 +1789,15 @@ public sealed partial class FileListControl : UserControl
             var root = doc.RootElement;
 
             // 1. Get Title
-            if (root.TryGetProperty("title", out var titleProp))
-            {
-                string title = titleProp.GetString() ?? "";
-                if (!string.IsNullOrEmpty(title))
-                {
-                    _dispatcherQueue.TryEnqueue(() =>
-                    {
-                        if (Files.Contains(item))
-                        {
-                            item.DisplayName = title;
-                        }
-                    });
-                }
-            }
+            ApplyUrlTitle(item, root);
 
             // 2. Parse Formats с дедупликацией по уникальным разрешениям
-            var tempFormats = new List<DownloadFormatItem>();
-            tempFormats.Add(new DownloadFormatItem
-            {
-                Id = "best_quality",
-                DisplayName = "Наилучшее качество (Видео+Аудио)",
-                FormatArg = "bv*+ba/b",
-                IsAudioOnly = false,
-                Height = 99999
-            });
-            tempFormats.Add(new DownloadFormatItem
-            {
-                Id = "best_audio",
-                DisplayName = "Только звук (Наилучшее качество)",
-                FormatArg = "ba/b",
-                IsAudioOnly = true,
-                Height = 0
-            });
-
-            if (root.TryGetProperty("formats", out var formatsProp) && formatsProp.ValueKind == System.Text.Json.JsonValueKind.Array)
-            {
-                // Вспомогательный класс для сбора и дедупликации потоков
-                var videoStreamGroups = new Dictionary<string, (int height, int fps, double tbr, string formatId, string note)>();
-
-                foreach (var format in formatsProp.EnumerateArray())
-                {
-                    string formatId = format.TryGetProperty("format_id", out var fid) ? fid.GetString() ?? "" : "";
-                    if (string.IsNullOrEmpty(formatId)) continue;
-
-                    bool hasVideo = format.TryGetProperty("vcodec", out var vcodecProp) && vcodecProp.GetString() != "none";
-                    if (!hasVideo) continue;
-
-                    int height = 0;
-                    if (format.TryGetProperty("height", out var hP) && hP.ValueKind == System.Text.Json.JsonValueKind.Number)
-                    {
-                        height = (int)Math.Round(hP.GetDouble());
-                    }
-
-                    if (height <= 0) continue;
-
-                    int fps = 0;
-                    if (format.TryGetProperty("fps", out var fpsP) && fpsP.ValueKind == System.Text.Json.JsonValueKind.Number)
-                    {
-                        fps = (int)Math.Round(fpsP.GetDouble());
-                    }
-
-                    double tbr = 0;
-                    if (format.TryGetProperty("tbr", out var tbrP) && tbrP.ValueKind == System.Text.Json.JsonValueKind.Number)
-                    {
-                        tbr = tbrP.GetDouble();
-                    }
-
-                    // Нормализуем FPS для группировки: 50-60 -> 60fps, иначе стандарт
-                    int fpsGroup = fps >= 48 ? 60 : 0;
-                    string groupKey = $"{height}p" + (fpsGroup > 0 ? $"_{fpsGroup}fps" : "");
-
-                    // Понятное обозначение разрешения
-                    string resName = height switch
-                    {
-                        >= 2160 => $"4K Ultra HD ({height}p)",
-                        >= 1440 => $"2K Quad HD ({height}p)",
-                        >= 1080 => $"Full HD ({height}p)",
-                        >= 720 => $"HD ({height}p)",
-                        _ => $"{height}p"
-                    };
-
-                    if (fpsGroup > 0)
-                    {
-                        resName += $" {fpsGroup}fps";
-                    }
-
-                    // Сохраняем поток с максимальным битрейтом для данного разрешения
-                    if (!videoStreamGroups.TryGetValue(groupKey, out var existing) || tbr > existing.tbr)
-                    {
-                        videoStreamGroups[groupKey] = (height, fpsGroup, tbr, formatId, resName);
-                    }
-                }
-
-                // Сортируем разрешения по убыванию качества (высота, затем fps)
-                var sortedStreams = videoStreamGroups.Values
-                    .OrderByDescending(v => v.height)
-                    .ThenByDescending(v => v.fps)
-                    .ToList();
-
-                foreach (var stream in sortedStreams)
-                {
-                    tempFormats.Add(new DownloadFormatItem
-                    {
-                        Id = $"video_{stream.height}p_{stream.fps}",
-                        DisplayName = stream.note,
-                        FormatArg = $"bv*[height<={stream.height}]+ba/b[height<={stream.height}]/b",
-                        IsAudioOnly = false,
-                        Height = stream.height
-                    });
-                }
-            }
+            var tempFormats = BuildUrlFormats(root);
 
             // 3. Parse Subtitles
-            var tempSubtitles = new List<DownloadSubtitleItem>();
-            tempSubtitles.Add(new DownloadSubtitleItem { Code = "none", DisplayName = "Без субтитров" });
-            tempSubtitles.Add(new DownloadSubtitleItem { Code = "all", DisplayName = "Все субтитры" });
+            var tempSubtitles = BuildUrlSubtitles(root);
 
-            var addedCodes = new HashSet<string>();
-
-            if (root.TryGetProperty("subtitles", out var subsProp) && subsProp.ValueKind == System.Text.Json.JsonValueKind.Object)
-            {
-                foreach (var prop in subsProp.EnumerateObject())
-                {
-                    // Ключи JSON враждебного сайта проходят вайтлист: мусор отбрасывается.
-                    string code = prop.Name;
-                    if (!MediaDownloaderScript.IsSafeSubtitleCode(code))
-                    {
-                        continue;
-                    }
-
-                    addedCodes.Add(code);
-                    string name = TranslateLanguageCode(code);
-                    tempSubtitles.Add(new DownloadSubtitleItem { Code = code, DisplayName = $"{name} ({code})" });
-                }
-            }
-
-            if (root.TryGetProperty("automatic_captions", out var autoSubsProp) && autoSubsProp.ValueKind == System.Text.Json.JsonValueKind.Object)
-            {
-                foreach (var prop in autoSubsProp.EnumerateObject())
-                {
-                    string code = prop.Name;
-                    if (!MediaDownloaderScript.IsSafeSubtitleCode(code))
-                    {
-                        continue;
-                    }
-
-                    if (!addedCodes.Contains(code))
-                    {
-                        addedCodes.Add(code);
-                        string name = TranslateLanguageCode(code);
-                        tempSubtitles.Add(new DownloadSubtitleItem { Code = code, DisplayName = $"{name} ({code}) [авто]" });
-                    }
-                }
-            }
-
-            _dispatcherQueue.TryEnqueue(() =>
-            {
-                if (!Files.Contains(item))
-                {
-                    return;
-                }
-
-                item.AvailableFormats.Clear();
-                foreach (var f in tempFormats)
-                {
-                    item.AvailableFormats.Add(f);
-                }
-                item.SelectedFormat = item.AvailableFormats.FirstOrDefault(f => f.Id == "best_quality") ?? item.AvailableFormats.FirstOrDefault();
-
-                item.AvailableSubtitles.Clear();
-                foreach (var s in tempSubtitles)
-                {
-                    item.AvailableSubtitles.Add(s);
-                }
-                item.SelectedSubtitle = item.AvailableSubtitles.FirstOrDefault(s => s.Code == "none") ?? item.AvailableSubtitles.FirstOrDefault();
-            });
+            ApplyUrlInfo(item, tempFormats, tempSubtitles);
         }
         catch (System.Text.Json.JsonException ex)
         {
@@ -2021,6 +1819,260 @@ public sealed partial class FileListControl : UserControl
                 "Ошибка фонового запроса информации о ссылке",
                 ex);
         }
+    }
+
+    /// <summary>
+    /// Запускает yt-dlp в режиме --dump-json и возвращает его JSON-вывод.
+    /// Возвращает null, если бинарник отсутствует или процесс завершился неуспешно.
+    /// </summary>
+    private async Task<string?> RunUrlProbeAsync(FileQueueItem item, ProcessExecutionContext context, CancellationToken token)
+    {
+        string ytdlpPath = _pathManager.GetBinaryPath("yt-dlp");
+        if (!File.Exists(ytdlpPath))
+        {
+            return null;
+        }
+
+        string nodePath = _pathManager.GetBinaryPath("node");
+
+        // Список токенов уходит в процесс через ArgumentList: ссылка передаётся
+        // ровно одним аргументом и не может добавить флаги yt-dlp.
+        var probeArgs = new List<string> { "--dump-json" };
+        if (File.Exists(nodePath))
+        {
+            probeArgs.Add("--js-runtimes");
+            probeArgs.Add($"node:{nodePath}");
+        }
+
+        probeArgs.Add(item.FilePath);
+
+        var runner = new DirectProcessRunner(_logService);
+        string stdout = string.Empty;
+        var collector = new ProcessOutputBuffer(maxLines: 4096, maxBytes: 4 * 1024 * 1024)
+        {
+            Stream = "stdout"
+        };
+
+        ProcessResult result = await runner.RunAsync(
+            ytdlpPath,
+            "yt-dlp",
+            (IReadOnlyList<string>)probeArgs,
+            context,
+            onOutputLine: line => collector.Append(line),
+            cancellationToken: token,
+            workingDir: Path.GetDirectoryName(ytdlpPath));
+
+        stdout = string.Join(string.Empty, collector.Snapshot());
+        if (!result.IsSuccess || string.IsNullOrWhiteSpace(stdout))
+        {
+            return null;
+        }
+
+        return stdout;
+    }
+
+    /// <summary>
+    /// Подставляет название ролика в отображаемое имя элемента.
+    /// </summary>
+    private void ApplyUrlTitle(FileQueueItem item, System.Text.Json.JsonElement root)
+    {
+        if (root.TryGetProperty("title", out var titleProp))
+        {
+            string title = titleProp.GetString() ?? "";
+            if (!string.IsNullOrEmpty(title))
+            {
+                _dispatcherQueue.TryEnqueue(() =>
+                {
+                    if (Files.Contains(item))
+                    {
+                        item.DisplayName = title;
+                    }
+                });
+            }
+        }
+    }
+
+    /// <summary>
+    /// Собирает список вариантов скачивания: фиксированные варианты,
+    /// затем видеопотоки по убыванию качества.
+    /// </summary>
+    private List<DownloadFormatItem> BuildUrlFormats(System.Text.Json.JsonElement root)
+    {
+        var tempFormats = new List<DownloadFormatItem>();
+        tempFormats.Add(new DownloadFormatItem
+        {
+            Id = "best_quality",
+            DisplayName = "Наилучшее качество (Видео+Аудио)",
+            FormatArg = "bv*+ba/b",
+            IsAudioOnly = false,
+            Height = 99999
+        });
+        tempFormats.Add(new DownloadFormatItem
+        {
+            Id = "best_audio",
+            DisplayName = "Только звук (Наилучшее качество)",
+            FormatArg = "ba/b",
+            IsAudioOnly = true,
+            Height = 0
+        });
+
+        if (root.TryGetProperty("formats", out var formatsProp) && formatsProp.ValueKind == System.Text.Json.JsonValueKind.Array)
+        {
+            // Вспомогательный класс для сбора и дедупликации потоков
+            var videoStreamGroups = new Dictionary<string, (int height, int fps, double tbr, string formatId, string note)>();
+
+            foreach (var format in formatsProp.EnumerateArray())
+            {
+                string formatId = format.TryGetProperty("format_id", out var fid) ? fid.GetString() ?? "" : "";
+                if (string.IsNullOrEmpty(formatId)) continue;
+
+                bool hasVideo = format.TryGetProperty("vcodec", out var vcodecProp) && vcodecProp.GetString() != "none";
+                if (!hasVideo) continue;
+
+                int height = 0;
+                if (format.TryGetProperty("height", out var hP) && hP.ValueKind == System.Text.Json.JsonValueKind.Number)
+                {
+                    height = (int)Math.Round(hP.GetDouble());
+                }
+
+                if (height <= 0) continue;
+
+                int fps = 0;
+                if (format.TryGetProperty("fps", out var fpsP) && fpsP.ValueKind == System.Text.Json.JsonValueKind.Number)
+                {
+                    fps = (int)Math.Round(fpsP.GetDouble());
+                }
+
+                double tbr = 0;
+                if (format.TryGetProperty("tbr", out var tbrP) && tbrP.ValueKind == System.Text.Json.JsonValueKind.Number)
+                {
+                    tbr = tbrP.GetDouble();
+                }
+
+                // Нормализуем FPS для группировки: 50-60 -> 60fps, иначе стандарт
+                int fpsGroup = fps >= 48 ? 60 : 0;
+                string groupKey = $"{height}p" + (fpsGroup > 0 ? $"_{fpsGroup}fps" : "");
+
+                // Понятное обозначение разрешения
+                string resName = height switch
+                {
+                    >= 2160 => $"4K Ultra HD ({height}p)",
+                    >= 1440 => $"2K Quad HD ({height}p)",
+                    >= 1080 => $"Full HD ({height}p)",
+                    >= 720 => $"HD ({height}p)",
+                    _ => $"{height}p"
+                };
+
+                if (fpsGroup > 0)
+                {
+                    resName += $" {fpsGroup}fps";
+                }
+
+                // Сохраняем поток с максимальным битрейтом для данного разрешения
+                if (!videoStreamGroups.TryGetValue(groupKey, out var existing) || tbr > existing.tbr)
+                {
+                    videoStreamGroups[groupKey] = (height, fpsGroup, tbr, formatId, resName);
+                }
+            }
+
+            // Сортируем разрешения по убыванию качества (высота, затем fps)
+            var sortedStreams = videoStreamGroups.Values
+                .OrderByDescending(v => v.height)
+                .ThenByDescending(v => v.fps)
+                .ToList();
+
+            foreach (var stream in sortedStreams)
+            {
+                tempFormats.Add(new DownloadFormatItem
+                {
+                    Id = $"video_{stream.height}p_{stream.fps}",
+                    DisplayName = stream.note,
+                    FormatArg = $"bv*[height<={stream.height}]+ba/b[height<={stream.height}]/b",
+                    IsAudioOnly = false,
+                    Height = stream.height
+                });
+            }
+        }
+
+        return tempFormats;
+    }
+
+    /// <summary>
+    /// Собирает список субтитров: ручные дорожки, затем автоматические без дублей.
+    /// </summary>
+    private List<DownloadSubtitleItem> BuildUrlSubtitles(System.Text.Json.JsonElement root)
+    {
+        var tempSubtitles = new List<DownloadSubtitleItem>();
+        tempSubtitles.Add(new DownloadSubtitleItem { Code = "none", DisplayName = "Без субтитров" });
+        tempSubtitles.Add(new DownloadSubtitleItem { Code = "all", DisplayName = "Все субтитры" });
+
+        var addedCodes = new HashSet<string>();
+
+        if (root.TryGetProperty("subtitles", out var subsProp) && subsProp.ValueKind == System.Text.Json.JsonValueKind.Object)
+        {
+            foreach (var prop in subsProp.EnumerateObject())
+            {
+                // Ключи JSON враждебного сайта проходят вайтлист: мусор отбрасывается.
+                string code = prop.Name;
+                if (!MediaDownloaderScript.IsSafeSubtitleCode(code))
+                {
+                    continue;
+                }
+
+                addedCodes.Add(code);
+                string name = TranslateLanguageCode(code);
+                tempSubtitles.Add(new DownloadSubtitleItem { Code = code, DisplayName = $"{name} ({code})" });
+            }
+        }
+
+        if (root.TryGetProperty("automatic_captions", out var autoSubsProp) && autoSubsProp.ValueKind == System.Text.Json.JsonValueKind.Object)
+        {
+            foreach (var prop in autoSubsProp.EnumerateObject())
+            {
+                string code = prop.Name;
+                if (!MediaDownloaderScript.IsSafeSubtitleCode(code))
+                {
+                    continue;
+                }
+
+                if (!addedCodes.Contains(code))
+                {
+                    addedCodes.Add(code);
+                    string name = TranslateLanguageCode(code);
+                    tempSubtitles.Add(new DownloadSubtitleItem { Code = code, DisplayName = $"{name} ({code}) [авто]" });
+                }
+            }
+        }
+
+        return tempSubtitles;
+    }
+
+    /// <summary>
+    /// Переносит найденные потоки и субтитры в элемент списка в потоке интерфейса.
+    /// </summary>
+    private void ApplyUrlInfo(FileQueueItem item, List<DownloadFormatItem> tempFormats, List<DownloadSubtitleItem> tempSubtitles)
+    {
+        _dispatcherQueue.TryEnqueue(() =>
+        {
+            if (!Files.Contains(item))
+            {
+                return;
+            }
+
+            item.AvailableFormats.Clear();
+            foreach (var f in tempFormats)
+            {
+                item.AvailableFormats.Add(f);
+            }
+            item.SelectedFormat = item.AvailableFormats.FirstOrDefault(f => f.Id == "best_quality") ?? item.AvailableFormats.FirstOrDefault();
+
+            item.AvailableSubtitles.Clear();
+            foreach (var s in tempSubtitles)
+            {
+                item.AvailableSubtitles.Add(s);
+            }
+            item.SelectedSubtitle = item.AvailableSubtitles.FirstOrDefault(s => s.Code == "none") ?? item.AvailableSubtitles.FirstOrDefault();
+        });
     }
 
     private void WriteMetadataFailure(
