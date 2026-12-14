@@ -280,48 +280,14 @@ public sealed class DirectProcessRunner
         ProcessOutputBuffer stderrBuffer = new() { Stream = "stderr" };
         var stopwatch = Stopwatch.StartNew();
 
-        try
+        ProcessResult? startFailure = TryStartProcess(process, tool, executionContext, processId, stopwatch);
+        if (startFailure is not null)
         {
-            process.Start();
-        }
-        catch (Exception ex)
-        {
-            stopwatch.Stop();
-            ProcessResult startFailure = ProcessResult.Failed(
-                executionContext,
-                ProcessResult.ErrorStartFailed,
-                $"Не удалось запустить внешний процесс '{tool}'",
-                processId,
-                pid: null,
-                exitCode: null,
-                durationMs: stopwatch.Elapsed.TotalMilliseconds,
-                exception: ex);
-            WriteEvent(ProcessEventIds.StartFailed, LogLevel.Error, LogStatus.Failed, startFailure.Message, executionContext, startFailure, ex);
             return startFailure;
         }
 
-        // Привязка к заданию с KILL_ON_JOB_CLOSE идёт сразу после запуска:
-        // ОС завершит дочерний процесс при гибели приложения даже без штатного завершения.
-        // Отказ безопасен: кооперативное завершение через реестр продолжает работать.
-        ActiveProcessTracker.TryAttachToJob(process);
-        ActiveProcessTracker.Register(process);
-        int osPid = SafePid(process);
-
-        WriteEvent(
-            osPid > 0 ? ProcessEventIds.Started : ProcessEventIds.Launched,
-            LogLevel.Info,
-            LogStatus.Running,
-            $"Запущен внешний процесс '{tool}'",
-            executionContext,
-            result: null,
-            processId: processId,
-            pid: osPid,
-            properties: new Dictionary<string, object?>(StringComparer.Ordinal)
-            {
-                ["CommandLine"] = commandLine,
-                ["ArgumentCount"] = argumentCount,
-                ["WorkingDirLabel"] = workingDirLabel
-            });
+        int osPid = RegisterProcess(process);
+        WriteLaunchEvent(tool, executionContext, processId, osPid, commandLine, argumentCount, workingDirLabel);
 
         bool cancelled = false;
         using var poller = new CancellationPoller(isCancellationRequested, () =>
@@ -374,52 +340,21 @@ public sealed class DirectProcessRunner
                 bool verified = alreadyExited || (termination is not null && termination.Verified);
                 await Task.WhenAll(Swallow(stdoutTask), Swallow(stderrTask)).ConfigureAwait(false);
                 stopwatch.Stop();
+                double cancelDurationMs = stopwatch.Elapsed.TotalMilliseconds;
 
-                // Срыв лимита времени — отдельная причина остановки: процесс уже
-                // доказанно завершён через TerminateProcess, отличается только диагноз.
-                string cancelMessage = timedOut
-                    ? ProcessResult.MessageTimeoutExceeded
-                    : verified ? ProcessResult.MessageCancelled : ProcessResult.MessageUnverifiedTermination;
-                string cancelErrorCode = timedOut
-                    ? ProcessResult.ErrorTimeoutExceeded
-                    : verified ? ProcessResult.ErrorCancelled : ProcessResult.ErrorTerminationUnverified;
-
-                ProcessResult cancelResult = ProcessResult.Cancelled(
+                ProcessResult cancelResult = BuildCancellationResult(
                     executionContext,
-                    cancelMessage,
                     processId,
+                    timedOut,
+                    verified,
                     terminatedPid,
                     terminatedExit,
-                    stopwatch.Elapsed.TotalMilliseconds,
-                    string.IsNullOrWhiteSpace(expectedArtifact) ? null : FileExistsNonEmpty(expectedArtifact),
-                    stderrBuffer.BuildTail(),
-                    stderrBuffer.Truncated || stdoutBuffer.Truncated,
-                    ProcessOutputPolicy.CountWarnings(stderrBuffer.Snapshot()),
-                    ProcessOutputPolicy.CountErrors(stderrBuffer.Snapshot()),
-                    terminationVerified: verified,
-                    errorCode: cancelErrorCode,
-                    cleanupState: verified
-                        ? (string.IsNullOrWhiteSpace(expectedArtifact) || FileExistsNonEmpty(expectedArtifact) == true
-                            ? CleanupState.Completed
-                            : CleanupState.Partial)
-                        : CleanupState.Partial,
-                    outputMetrics: ProcessOutputMetrics.Combine(stderrBuffer.Metrics(), stdoutBuffer.Metrics()));
+                    expectedArtifact,
+                    cancelDurationMs,
+                    stderrBuffer,
+                    stdoutBuffer);
 
-                WriteEvent(
-                    timedOut
-                        ? ProcessEventIds.TimeoutExceeded
-                        : verified ? ProcessEventIds.Cancelled : ProcessEventIds.TerminationUnverified,
-                    timedOut || !verified ? LogLevel.Warning : LogLevel.Info,
-                    LogStatus.Cancelled,
-                    cancelResult.Message,
-                    executionContext,
-                    cancelResult,
-                    properties: new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        ["CommandLine"] = commandLine,
-                        ["ArgumentCount"] = argumentCount,
-                        ["WorkingDirLabel"] = workingDirLabel
-                    });
+                WriteCancellationEvent(timedOut, verified, cancelResult, executionContext, commandLine, argumentCount, workingDirLabel);
                 return cancelResult;
             }
 
@@ -441,10 +376,245 @@ public sealed class DirectProcessRunner
         bool? outputExists = string.IsNullOrWhiteSpace(expectedArtifact) ? null : FileExistsNonEmpty(expectedArtifact);
         ProcessOutputMetrics metrics = ProcessOutputMetrics.Combine(stderrBuffer.Metrics(), stdoutBuffer.Metrics());
 
-        ProcessResult result;
+        ProcessResult result = BuildResult(
+            executionContext,
+            tool,
+            processId,
+            osPid,
+            exitCode,
+            maxSuccessExitCode,
+            outputExists,
+            verifyPostcondition,
+            durationMs,
+            combinedTail,
+            truncated,
+            warnings,
+            errorLines);
+
+        result = result with { OutputMetrics = metrics };
+
+        WriteExitEvent(result, osPid, exitCode, executionContext, commandLine, argumentCount, workingDirLabel);
+        return result;
+    }
+
+    /// <summary>
+    /// Запускает внешний процесс, возвращая готовый результат при сбое запуска.
+    /// </summary>
+    /// <param name="process">Процесс с уже заполненными параметрами запуска.</param>
+    /// <param name="tool">Имя внешней утилиты для журнала.</param>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    /// <param name="processId">Идентификатор процесса для журнала.</param>
+    /// <param name="stopwatch">Секундомер операции, останавливается при сбое.</param>
+    /// <returns>Результат «сбой запуска» либо null при успешном старте.</returns>
+    private ProcessResult? TryStartProcess(
+        Process process,
+        string tool,
+        ProcessExecutionContext executionContext,
+        string processId,
+        Stopwatch stopwatch)
+    {
+        try
+        {
+            process.Start();
+            return null;
+        }
+        catch (Exception ex)
+        {
+            stopwatch.Stop();
+            ProcessResult startFailure = ProcessResult.Failed(
+                executionContext,
+                ProcessResult.ErrorStartFailed,
+                $"Не удалось запустить внешний процесс '{tool}'",
+                processId,
+                pid: null,
+                exitCode: null,
+                durationMs: stopwatch.Elapsed.TotalMilliseconds,
+                exception: ex);
+            WriteEvent(ProcessEventIds.StartFailed, LogLevel.Error, LogStatus.Failed, startFailure.Message, executionContext, startFailure, ex);
+            return startFailure;
+        }
+    }
+
+    /// <summary>
+    /// Ставит запущенный процесс на учёт в трекере активных процессов и возвращает его системный идентификатор.
+    /// </summary>
+    /// <param name="process">Запущенный процесс.</param>
+    /// <returns>Системный идентификатор процесса или 0, если он недоступен.</returns>
+    private static int RegisterProcess(Process process)
+    {
+        // Привязка к заданию с KILL_ON_JOB_CLOSE идёт сразу после запуска:
+        // ОС завершит дочерний процесс при гибели приложения даже без штатного завершения.
+        // Отказ безопасен: кооперативное завершение через реестр продолжает работать.
+        ActiveProcessTracker.TryAttachToJob(process);
+        ActiveProcessTracker.Register(process);
+        return SafePid(process);
+    }
+
+    /// <summary>
+    /// Записывает в журнал событие запуска внешнего процесса.
+    /// </summary>
+    /// <param name="tool">Имя внешней утилиты.</param>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    /// <param name="processId">Идентификатор процесса.</param>
+    /// <param name="osPid">Системный идентификатор процесса.</param>
+    /// <param name="commandLine">Командная строка процесса.</param>
+    /// <param name="argumentCount">Количество аргументов.</param>
+    /// <param name="workingDirLabel">Метка рабочей директории.</param>
+    private void WriteLaunchEvent(
+        string tool,
+        ProcessExecutionContext executionContext,
+        string processId,
+        int osPid,
+        string commandLine,
+        int argumentCount,
+        string workingDirLabel)
+    {
+        WriteEvent(
+            osPid > 0 ? ProcessEventIds.Started : ProcessEventIds.Launched,
+            LogLevel.Info,
+            LogStatus.Running,
+            $"Запущен внешний процесс '{tool}'",
+            executionContext,
+            result: null,
+            processId: processId,
+            pid: osPid,
+            properties: new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["CommandLine"] = commandLine,
+                ["ArgumentCount"] = argumentCount,
+                ["WorkingDirLabel"] = workingDirLabel
+            });
+    }
+
+    /// <summary>
+    /// Собирает результат отменённого процесса: сообщение, коды, хвост вывода и состояние очистки.
+    /// </summary>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    /// <param name="processId">Идентификатор процесса.</param>
+    /// <param name="timedOut">Признак срыва лимита времени.</param>
+    /// <param name="verified">Признак доказанного завершения процесса.</param>
+    /// <param name="terminatedPid">Идентификатор завершённого процесса.</param>
+    /// <param name="terminatedExit">Код возврата после завершения.</param>
+    /// <param name="expectedArtifact">Ожидаемый артефакт операции или null.</param>
+    /// <param name="durationMs">Длительность выполнения в миллисекундах.</param>
+    /// <param name="stderrBuffer">Буфер стандартного потока ошибок.</param>
+    /// <param name="stdoutBuffer">Буфер стандартного потока вывода.</param>
+    /// <returns>Результат со статусом «отменено».</returns>
+    private static ProcessResult BuildCancellationResult(
+        ProcessExecutionContext executionContext,
+        string processId,
+        bool timedOut,
+        bool verified,
+        int terminatedPid,
+        int? terminatedExit,
+        string? expectedArtifact,
+        double durationMs,
+        ProcessOutputBuffer stderrBuffer,
+        ProcessOutputBuffer stdoutBuffer)
+    {
+        // Срыв лимита времени — отдельная причина остановки: процесс уже
+        // доказанно завершён через TerminateProcess, отличается только диагноз.
+        string cancelMessage = timedOut
+            ? ProcessResult.MessageTimeoutExceeded
+            : verified ? ProcessResult.MessageCancelled : ProcessResult.MessageUnverifiedTermination;
+        string cancelErrorCode = timedOut
+            ? ProcessResult.ErrorTimeoutExceeded
+            : verified ? ProcessResult.ErrorCancelled : ProcessResult.ErrorTerminationUnverified;
+
+        return ProcessResult.Cancelled(
+            executionContext,
+            cancelMessage,
+            processId,
+            terminatedPid,
+            terminatedExit,
+            durationMs,
+            string.IsNullOrWhiteSpace(expectedArtifact) ? null : FileExistsNonEmpty(expectedArtifact),
+            stderrBuffer.BuildTail(),
+            stderrBuffer.Truncated || stdoutBuffer.Truncated,
+            ProcessOutputPolicy.CountWarnings(stderrBuffer.Snapshot()),
+            ProcessOutputPolicy.CountErrors(stderrBuffer.Snapshot()),
+            terminationVerified: verified,
+            errorCode: cancelErrorCode,
+            cleanupState: verified
+                ? (string.IsNullOrWhiteSpace(expectedArtifact) || FileExistsNonEmpty(expectedArtifact) == true
+                    ? CleanupState.Completed
+                    : CleanupState.Partial)
+                : CleanupState.Partial,
+            outputMetrics: ProcessOutputMetrics.Combine(stderrBuffer.Metrics(), stdoutBuffer.Metrics()));
+    }
+
+    /// <summary>
+    /// Записывает в журнал событие остановки процесса: отмена, срыв лимита или неподтверждённое завершение.
+    /// </summary>
+    /// <param name="timedOut">Признак срыва лимита времени.</param>
+    /// <param name="verified">Признак доказанного завершения процесса.</param>
+    /// <param name="cancelResult">Результат отмены.</param>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    /// <param name="commandLine">Командная строка процесса.</param>
+    /// <param name="argumentCount">Количество аргументов.</param>
+    /// <param name="workingDirLabel">Метка рабочей директории.</param>
+    private void WriteCancellationEvent(
+        bool timedOut,
+        bool verified,
+        ProcessResult cancelResult,
+        ProcessExecutionContext executionContext,
+        string commandLine,
+        int argumentCount,
+        string workingDirLabel)
+    {
+        WriteEvent(
+            timedOut
+                ? ProcessEventIds.TimeoutExceeded
+                : verified ? ProcessEventIds.Cancelled : ProcessEventIds.TerminationUnverified,
+            timedOut || !verified ? LogLevel.Warning : LogLevel.Info,
+            LogStatus.Cancelled,
+            cancelResult.Message,
+            executionContext,
+            cancelResult,
+            properties: new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["CommandLine"] = commandLine,
+                ["ArgumentCount"] = argumentCount,
+                ["WorkingDirLabel"] = workingDirLabel
+            });
+    }
+
+    /// <summary>
+    /// Классифицирует итог завершённого процесса: сбой, отсутствие артефакта, неподтверждённый результат,
+    /// успех с предупреждениями или полный успех.
+    /// </summary>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    /// <param name="tool">Имя внешней утилиты.</param>
+    /// <param name="processId">Идентификатор процесса.</param>
+    /// <param name="osPid">Системный идентификатор процесса.</param>
+    /// <param name="exitCode">Код возврата процесса.</param>
+    /// <param name="maxSuccessExitCode">Максимальный код, считающийся успешным.</param>
+    /// <param name="outputExists">Наличие ожидаемого артефакта или null, если он не ожидался.</param>
+    /// <param name="verifyPostcondition">Проверка пост-условия операции или null.</param>
+    /// <param name="durationMs">Длительность выполнения в миллисекундах.</param>
+    /// <param name="combinedTail">Хвост вывода процесса.</param>
+    /// <param name="truncated">Признак усечения буфера вывода.</param>
+    /// <param name="warnings">Количество предупреждений в stderr.</param>
+    /// <param name="errorLines">Количество ошибок в stderr.</param>
+    /// <returns>Результат выполнения процесса.</returns>
+    private static ProcessResult BuildResult(
+        ProcessExecutionContext executionContext,
+        string tool,
+        string processId,
+        int osPid,
+        int? exitCode,
+        int maxSuccessExitCode,
+        bool? outputExists,
+        Func<bool>? verifyPostcondition,
+        double durationMs,
+        string combinedTail,
+        bool truncated,
+        int warnings,
+        int errorLines)
+    {
         if (!exitCode.HasValue || exitCode.Value > Math.Max(0, maxSuccessExitCode))
         {
-            result = ProcessResult.Failed(
+            return ProcessResult.Failed(
                 executionContext,
                 ProcessResult.ErrorNonZeroExit,
                 string.Create(
@@ -460,9 +630,10 @@ public sealed class DirectProcessRunner
                 warnings,
                 errorLines);
         }
-        else if (outputExists == false)
+
+        if (outputExists == false)
         {
-            result = ProcessResult.Failed(
+            return ProcessResult.Failed(
                 executionContext,
                 ProcessResult.ErrorArtifactMissing,
                 ProcessResult.MessageArtifactMissing,
@@ -476,9 +647,10 @@ public sealed class DirectProcessRunner
                 warnings,
                 errorLines);
         }
-        else if (verifyPostcondition is not null && !verifyPostcondition())
+
+        if (verifyPostcondition is not null && !verifyPostcondition())
         {
-            result = ProcessResult.Failed(
+            return ProcessResult.Failed(
                 executionContext,
                 ProcessResult.ErrorParseInvalid,
                 $"Внешний процесс '{tool}' завершился без кода ошибки, но результат операции не подтверждён",
@@ -492,9 +664,10 @@ public sealed class DirectProcessRunner
                 warnings,
                 errorLines);
         }
-        else if (exitCode.Value > 0 || warnings > 0)
+
+        if (exitCode.Value > 0 || warnings > 0)
         {
-            result = ProcessResult.PartiallySucceeded(
+            return ProcessResult.PartiallySucceeded(
                 executionContext,
                 $"Внешний процесс '{tool}' завершён с предупреждениями",
                 processId,
@@ -507,22 +680,39 @@ public sealed class DirectProcessRunner
                 warnings,
                 errorLines);
         }
-        else
-        {
-            result = ProcessResult.Succeeded(
-                executionContext,
-                processId,
-                osPid,
-                exitCode,
-                durationMs,
-                outputExists,
-                combinedTail,
-                truncated,
-                warnings,
-                errorLines);
-        }
 
-        result = result with { OutputMetrics = metrics };
+        return ProcessResult.Succeeded(
+            executionContext,
+            processId,
+            osPid,
+            exitCode,
+            durationMs,
+            outputExists,
+            combinedTail,
+            truncated,
+            warnings,
+            errorLines);
+    }
+
+    /// <summary>
+    /// Записывает в журнал событие завершения процесса.
+    /// </summary>
+    /// <param name="result">Результат выполнения процесса.</param>
+    /// <param name="osPid">Системный идентификатор процесса.</param>
+    /// <param name="exitCode">Код возврата процесса.</param>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    /// <param name="commandLine">Командная строка процесса.</param>
+    /// <param name="argumentCount">Количество аргументов.</param>
+    /// <param name="workingDirLabel">Метка рабочей директории.</param>
+    private void WriteExitEvent(
+        ProcessResult result,
+        int osPid,
+        int? exitCode,
+        ProcessExecutionContext executionContext,
+        string commandLine,
+        int argumentCount,
+        string workingDirLabel)
+    {
         bool exitCodeKnown = osPid > 0 && exitCode.HasValue;
 
         var exitProperties = new Dictionary<string, object?>(StringComparer.Ordinal)
@@ -550,7 +740,6 @@ public sealed class DirectProcessRunner
             executionContext,
             result,
             properties: exitProperties);
-        return result;
     }
 
     private static async Task Swallow(Task task)
