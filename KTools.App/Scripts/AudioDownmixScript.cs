@@ -122,7 +122,6 @@ public sealed class AudioDownmixScript : AbstractScript
             false,
             "Общие")
     };
-
     /// <summary>
     /// Выполнить сведение аудио в стерео для одного файла.
     /// </summary>
@@ -171,36 +170,162 @@ public sealed class AudioDownmixScript : AbstractScript
 
         string originalName = Path.GetFileNameWithoutExtension(filePath);
 
-        // 1. Валидация формата для DEE
-        if (mode == "Dolby Encoding Engine (DEE)")
+        // 1. Валидация формата и зависимости для DEE
+        ExecutionResult? validationFailure = ValidateDeeRequirements(mode, format, results, context);
+        if (validationFailure is not null)
         {
-            if (format != "E-AC3" &&
-                format != "AC3")
-            {
-                string errMsg = "❌ Ошибка: Dolby Encoding Engine " +
-                                "поддерживает только форматы E-AC3 и AC3.";
-                results.Add(errMsg);
-                return ExecutionResult.Failed(
-                    context,
-                    results,
-                    errorCode: "unsupported-format");
-            }
-
-            // Динамическая проверка зависимости dee
-            if (!_dependencyManager.IsInstalled("dee"))
-            {
-                string errMsg = "❌ Ошибка: Для работы в режиме DEE " +
-                                "необходима установленная утилита 'dee'.";
-                results.Add(errMsg);
-                return ExecutionResult.Failed(
-                    context,
-                    results,
-                    errorCode: "missing-dependency",
-                    retryable: true,
-                    cleanupState: CleanupState.NotRequired);
-            }
+            return validationFailure;
         }
 
+        // 2. Расширение, имя и путь результата
+        (string outputFilePath, string outputName) = ResolveOutputTarget(
+            filePath,
+            outputPath,
+            originalName,
+            suffix,
+            format,
+            settings);
+
+        // 3. Проверка существующего результата и флага перезаписи
+        bool overwrite = _settingsManager.GetSetting(
+            "General",
+            "OverwriteExisting",
+            false);
+        ExecutionResult? skipResult = BuildSkipResultIfExists(
+            outputFilePath,
+            outputName,
+            overwrite,
+            results,
+            progressCallback,
+            fileIndex,
+            totalCount,
+            context);
+        if (skipResult is not null)
+        {
+            return skipResult;
+        }
+
+        // 4. Длительность для прогресса
+        double duration = await ReadDurationAsync(filePath, originalName, cancellationToken);
+
+        // 5. Прогон выбранной утилиты сведения
+        ProcessResult? success;
+        if (mode == "Dolby Encoding Engine (DEE)")
+        {
+            success = await RunDeeAsync(
+                filePath,
+                outputFilePath,
+                bitrate,
+                format,
+                originalName,
+                progressCallback,
+                fileIndex,
+                totalCount,
+                cancellationToken);
+        }
+        else
+        {
+            success = await RunFfmpegDownmixAsync(
+                filePath,
+                outputFilePath,
+                format,
+                bitrate,
+                duration,
+                overwrite,
+                originalName,
+                progressCallback,
+                fileIndex,
+                totalCount,
+                cancellationToken);
+        }
+
+        // 6. Отмена во время прогона
+        if (IsCancelled)
+        {
+            return BuildCancelledResult(outputFilePath, outputName, results, context);
+        }
+
+        // 7. Итог: удаление исходника при успехе, очистка при провале
+        return await BuildDownmixResultAsync(
+            success,
+            filePath,
+            outputFilePath,
+            outputName,
+            originalName,
+            deleteOriginal,
+            results,
+            progressCallback,
+            fileIndex,
+            totalCount,
+            context);
+    }
+
+    /// <summary>
+    /// Проверяет совместимость выбранного формата с DEE и наличие утилиты dee.
+    /// </summary>
+    /// <param name="mode">Выбранный режим сведения.</param>
+    /// <param name="format">Выбранный формат вывода.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <returns>Итог сбоя валидации либо null, если режим допустим.</returns>
+    private ExecutionResult? ValidateDeeRequirements(
+        string mode,
+        string format,
+        List<string> results,
+        ExecutionContext context)
+    {
+        if (mode != "Dolby Encoding Engine (DEE)")
+        {
+            return null;
+        }
+
+        if (format != "E-AC3" &&
+            format != "AC3")
+        {
+            string errMsg = "❌ Ошибка: Dolby Encoding Engine " +
+                            "поддерживает только форматы E-AC3 и AC3.";
+            results.Add(errMsg);
+            return ExecutionResult.Failed(
+                context,
+                results,
+                errorCode: "unsupported-format");
+        }
+
+        // Динамическая проверка зависимости dee
+        if (!_dependencyManager.IsInstalled("dee"))
+        {
+            string errMsg = "❌ Ошибка: Для работы в режиме DEE " +
+                            "необходима установленная утилита 'dee'.";
+            results.Add(errMsg);
+            return ExecutionResult.Failed(
+                context,
+                results,
+                errorCode: "missing-dependency",
+                retryable: true,
+                cleanupState: CleanupState.NotRequired);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Вычисляет расширение, имя и путь выходного файла сведения.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="outputPath">Каталог, заданный пользователем (может быть пустым).</param>
+    /// <param name="originalName">Имя исходного файла без расширения.</param>
+    /// <param name="suffix">Суффикс имени результата.</param>
+    /// <param name="format">Выбранный формат вывода.</param>
+    /// <param name="settings">Настройки скрипта для безопасного имени.</param>
+    /// <returns>Путь и имя результата.</returns>
+    private (string OutputFilePath, string OutputName) ResolveOutputTarget(
+        string filePath,
+        string? outputPath,
+        string originalName,
+        string suffix,
+        string format,
+        Dictionary<string, object> settings)
+    {
         // Определение расширения выходного файла
         string ext = ".eac3";
         if (format == "AC3")
@@ -226,101 +351,159 @@ public sealed class AudioDownmixScript : AbstractScript
         string outputFilePath = Path.Combine(targetDir, outputName);
         outputFilePath = GetSafeOutputPath(filePath, outputFilePath, settings);
 
-        // Проверяем, существует ли файл и нужно ли его перезаписать
-        bool overwrite = _settingsManager.GetSetting(
-            "General",
-            "OverwriteExisting",
-            false);
+        return (outputFilePath, outputName);
+    }
 
-        if (File.Exists(outputFilePath) && !overwrite)
+    /// <summary>
+    /// Проверяет, что готовый результат уже существует и перезапись запрещена,
+    /// и возвращает итог пропуска либо null, если обработку нужно продолжить.
+    /// </summary>
+    /// <param name="outputFilePath">Путь результата.</param>
+    /// <param name="outputName">Имя результата для сообщений.</param>
+    /// <param name="overwrite">Разрешена ли перезапись.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <returns>Итог пропуска либо null.</returns>
+    private ExecutionResult? BuildSkipResultIfExists(
+        string outputFilePath,
+        string outputName,
+        bool overwrite,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
+        // Проверяем, существует ли файл и нужно ли его перезаписать
+        if (!File.Exists(outputFilePath) || overwrite)
         {
-            string msg = $"Пропуск (существует): {outputName}";
-            progressCallback(fileIndex, totalCount, msg, 100.0);
-            results.Add($"⏭ ПРОПУСК (файл существует): {outputName}");
-            return ExecutionResult.Skipped(
-                context,
-                results,
-                errorCode: "output-exists",
-                outputFile: outputFilePath,
-                outputExists: true);
+            return null;
         }
 
-        // Получаем длительность для прогресса
-        double duration = 0.0;
+        string msg = $"Пропуск (существует): {outputName}";
+        progressCallback(fileIndex, totalCount, msg, 100.0);
+        results.Add($"⏭ ПРОПУСК (файл существует): {outputName}");
+        return ExecutionResult.Skipped(
+            context,
+            results,
+            errorCode: "output-exists",
+            outputFile: outputFilePath,
+            outputExists: true);
+    }
+
+    /// <summary>
+    /// Читает длительность исходного файла, при сбое возвращает ноль и пишет предупреждение.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="originalName">Имя исходного файла без расширения.</param>
+    /// <param name="cancellationToken">Токен отмены.</param>
+    /// <returns>Длительность в секундах либо 0.0, если метаданные не прочитаны.</returns>
+    private async Task<double> ReadDurationAsync(
+        string filePath,
+        string originalName,
+        CancellationToken cancellationToken)
+    {
         try
         {
             var structure = await _mediaProbeService.ProbeAsync(
                 filePath, cancellationToken);
             if (structure != null)
             {
-                duration = structure.Duration;
+                return structure.Duration;
             }
         }
         catch (Exception ex)
         {
             _logService.Write(
-            "script.audio_downmix.duration_read_failed",
-            LogLevel.Warning,
-            LogStatus.PartiallySucceeded,
-            $"Длительность файла '{originalName}' не прочитана, сведение в стерео продолжится с начальными параметрами",
-            ex,
-            Name,
-            properties: LogProps
-                .Create("InputName", LogProps.FileName(filePath))
-                .With("ErrorCode", "DURATION_READ_FAILED")
-                .With("Retryable", false));
+                "script.audio_downmix.duration_read_failed",
+                LogLevel.Warning,
+                LogStatus.PartiallySucceeded,
+                $"Длительность файла '{originalName}' не прочитана, сведение в стерео продолжится с начальными параметрами",
+                ex,
+                Name,
+                properties: LogProps
+                    .Create("InputName", LogProps.FileName(filePath))
+                    .With("ErrorCode", "DURATION_READ_FAILED")
+                    .With("Retryable", false));
         }
 
+        return 0.0;
+    }
+
+    /// <summary>
+    /// Запускает сведение через Dolby Encoding Engine, следит за отменой и перехватывает сбой.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="outputFilePath">Путь результата.</param>
+    /// <param name="bitrate">Битрейт в кбит/с.</param>
+    /// <param name="format">Выбранный формат вывода.</param>
+    /// <param name="originalName">Имя исходного файла без расширения.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="cancellationToken">Токен отмены.</param>
+    /// <returns>Результат процесса DEE либо null при исключении.</returns>
+    private async Task<ProcessResult?> RunDeeAsync(
+        string filePath,
+        string outputFilePath,
+        string bitrate,
+        string format,
+        string originalName,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        CancellationToken cancellationToken)
+    {
+        progressCallback(
+            fileIndex,
+            totalCount,
+            "Запуск Dolby Encoding Engine...",
+            0.0);
+
+        string outputFormat = format == "E-AC3"
+            ? "ddp"
+            : "dd";
+
         using var cts = CreateLinkedCancellationSource(cancellationToken);
-        ProcessResult? success = null;
 
-        if (mode == "Dolby Encoding Engine (DEE)")
+        // Следим за отменой
+        var deeTask = _deeRunner.RunAsync(
+            inputPath: filePath,
+            outputPath: outputFilePath,
+            bitrate: bitrate,
+            outputFormat: outputFormat,
+            downmixChannels: 2,
+            onProgress: pct =>
+            {
+                string msg = $"Сведение в стерео (DEE) | {pct:F1}%";
+                progressCallback(
+                    fileIndex,
+                    totalCount,
+                    msg,
+                    pct);
+            },
+            cancellationToken: cts.Token);
+
+        while (!deeTask.IsCompleted)
         {
-            progressCallback(
-                fileIndex,
-                totalCount,
-                "Запуск Dolby Encoding Engine...",
-                0.0);
-
-            string outputFormat = format == "E-AC3"
-                ? "ddp"
-                : "dd";
-
-            // Следим за отменой
-            var deeTask = _deeRunner.RunAsync(
-                inputPath: filePath,
-                outputPath: outputFilePath,
-                bitrate: bitrate,
-                outputFormat: outputFormat,
-                downmixChannels: 2,
-                onProgress: pct =>
-                {
-                    string msg = $"Сведение в стерео (DEE) | {pct:F1}%";
-                    progressCallback(
-                        fileIndex,
-                        totalCount,
-                        msg,
-                        pct);
-                },
-                cancellationToken: cts.Token);
-
-            while (!deeTask.IsCompleted)
+            if (IsCancelled)
             {
-                if (IsCancelled)
-                {
-                    cts.Cancel();
-                    break;
-                }
-                await Task.Delay(200);
+                cts.Cancel();
+                break;
             }
+            await Task.Delay(200);
+        }
 
-            try
-            {
-                success = await deeTask;
-            }
-            catch (Exception ex)
-            {
-                _logService.Write(
+        try
+        {
+            return await deeTask;
+        }
+        catch (Exception ex)
+        {
+            _logService.Write(
                 "script.audio_downmix.dee_failed",
                 LogLevel.Error,
                 LogStatus.Failed,
@@ -332,97 +515,140 @@ public sealed class AudioDownmixScript : AbstractScript
                     .With("InputName", LogProps.FileName(filePath))
                     .With("ErrorCode", "DEE_FAILED")
                     .With("Retryable", true));
-            }
+            return null;
         }
-        else
+    }
+
+    /// <summary>
+    /// Собирает аргументы FFmpeg для сведения в стерео с учётом формата и битрейта.
+    /// </summary>
+    /// <param name="format">Выбранный формат вывода.</param>
+    /// <param name="bitrate">Битрейт в кбит/с.</param>
+    /// <returns>Список аргументов FFmpeg.</returns>
+    private List<string> BuildFfmpegDownmixArgs(string format, string bitrate)
+    {
+        string codec = "aac";
+        bool isLossless = false;
+
+        if (format == "E-AC3")
         {
-            // Режим FFmpeg EBU R128
-            progressCallback(fileIndex, totalCount, "Запуск FFmpeg...", 0.0);
+            codec = "eac3";
+        }
+        else if (format == "AC3")
+        {
+            codec = "ac3";
+        }
+        else if (format == "FLAC")
+        {
+            codec = "flac";
+            isLossless = true;
+        }
 
-            string codec = "aac";
-            bool isLossless = false;
+        // Сведение в стерео с коэффициентами HandBrake (center/surround = 0.7071, LFE отброшен).
+        // Фильтр pan обходит автоматическую нормализацию матрицы (rematrix_maxval) в libswresample,
+        // сохраняя оригинальную громкость фронтальных каналов.
+        var extraArgs = new List<string>
+        {
+            "-af", AppConstants.FFmpegAudio.StereoDownmixPanFilter,
+            "-c:a", codec
+        };
 
-            if (format == "E-AC3")
-            {
-                codec = "eac3";
-            }
-            else if (format == "AC3")
-            {
-                codec = "ac3";
-            }
-            else if (format == "FLAC")
-            {
-                codec = "flac";
-                isLossless = true;
-            }
+        if (!isLossless)
+        {
+            extraArgs.Add("-b:a");
+            extraArgs.Add($"{bitrate}k");
+        }
 
-            // Сведение в стерео с коэффициентами HandBrake (center/surround = 0.7071, LFE отброшен).
-            // Фильтр pan обходит автоматическую нормализацию матрицы (rematrix_maxval) в libswresample,
-            // сохраняя оригинальную громкость фронтальных каналов.
-            var extraArgs = new List<string>
-            {
-                "-af", AppConstants.FFmpegAudio.StereoDownmixPanFilter,
-                "-c:a", codec
-            };
+        return extraArgs;
+    }
 
-            if (!isLossless)
-            {
-                extraArgs.Add("-b:a");
-                extraArgs.Add($"{bitrate}k");
-            }
+    /// <summary>
+    /// Запускает сведение через FFmpeg EBU R128, следит за отменой и перехватывает сбой.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="outputFilePath">Путь результата.</param>
+    /// <param name="format">Выбранный формат вывода.</param>
+    /// <param name="bitrate">Битрейт в кбит/с.</param>
+    /// <param name="duration">Длительность входа для расчёта прогресса.</param>
+    /// <param name="overwrite">Разрешена ли перезапись результата.</param>
+    /// <param name="originalName">Имя исходного файла без расширения.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="cancellationToken">Токен отмены.</param>
+    /// <returns>Результат процесса FFmpeg либо null при исключении.</returns>
+    private async Task<ProcessResult?> RunFfmpegDownmixAsync(
+        string filePath,
+        string outputFilePath,
+        string format,
+        string bitrate,
+        double duration,
+        bool overwrite,
+        string originalName,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        CancellationToken cancellationToken)
+    {
+        // Режим FFmpeg EBU R128
+        progressCallback(fileIndex, totalCount, "Запуск FFmpeg...", 0.0);
 
-            var ffmpegTask = _ffmpegRunner.RunAsync(
-                inputPath: filePath,
-                outputPath: outputFilePath,
-                extraArgs: extraArgs,
-                overwrite: overwrite,
-                totalDuration: duration,
-                onProgress: progressInfo =>
+        List<string> extraArgs = BuildFfmpegDownmixArgs(format, bitrate);
+
+        using var cts = CreateLinkedCancellationSource(cancellationToken);
+
+        var ffmpegTask = _ffmpegRunner.RunAsync(
+            inputPath: filePath,
+            outputPath: outputFilePath,
+            extraArgs: extraArgs,
+            overwrite: overwrite,
+            totalDuration: duration,
+            onProgress: progressInfo =>
+            {
+                string speedStr = progressInfo.Speed > 0
+                    ? $"{progressInfo.Speed:F1}x"
+                    : "н/д";
+                string progressLabel;
+                if (progressInfo.Percent > 0)
                 {
-                    string speedStr = progressInfo.Speed > 0
-                        ? $"{progressInfo.Speed:F1}x"
-                        : "н/д";
-                    string progressLabel;
-                    if (progressInfo.Percent > 0)
-                    {
-                        progressLabel = $"{progressInfo.Percent:F1}%";
-                    }
-                    else
-                    {
-                        TimeSpan ts = TimeSpan.FromSeconds(progressInfo.TimeSeconds);
-                        progressLabel = ts.Hours > 0
-                            ? $"{ts.Hours:D2}:{ts.Minutes:D2}:{ts.Seconds:D2}"
-                            : $"{ts.Minutes:D2}:{ts.Seconds:D2}";
-                    }
-
-                    string msg = $"Сведение в стерео | {progressLabel} | Скорость: {speedStr}";
-                    progressCallback(
-                        fileIndex,
-                        totalCount,
-                        msg,
-                        progressInfo.Percent,
-                        progressInfo.Fps,
-                        progressInfo.Bitrate);
-                },
-                cancellationToken: cts.Token);
-
-            while (!ffmpegTask.IsCompleted)
-            {
-                if (IsCancelled)
-                {
-                    cts.Cancel();
-                    break;
+                    progressLabel = $"{progressInfo.Percent:F1}%";
                 }
-                await Task.Delay(200);
-            }
+                else
+                {
+                    TimeSpan ts = TimeSpan.FromSeconds(progressInfo.TimeSeconds);
+                    progressLabel = ts.Hours > 0
+                        ? $"{ts.Hours:D2}:{ts.Minutes:D2}:{ts.Seconds:D2}"
+                        : $"{ts.Minutes:D2}:{ts.Seconds:D2}";
+                }
 
-            try
+                string msg = $"Сведение в стерео | {progressLabel} | Скорость: {speedStr}";
+                progressCallback(
+                    fileIndex,
+                    totalCount,
+                    msg,
+                    progressInfo.Percent,
+                    progressInfo.Fps,
+                    progressInfo.Bitrate);
+            },
+            cancellationToken: cts.Token);
+
+        while (!ffmpegTask.IsCompleted)
+        {
+            if (IsCancelled)
             {
-                success = await ffmpegTask;
+                cts.Cancel();
+                break;
             }
-            catch (Exception ex)
-            {
-                _logService.Write(
+            await Task.Delay(200);
+        }
+
+        try
+        {
+            return await ffmpegTask;
+        }
+        catch (Exception ex)
+        {
+            _logService.Write(
                 "script.audio_downmix.ffmpeg_failed",
                 LogLevel.Error,
                 LogStatus.Failed,
@@ -434,22 +660,63 @@ public sealed class AudioDownmixScript : AbstractScript
                     .With("InputName", LogProps.FileName(filePath))
                     .With("ErrorCode", "FFMPEG_FAILED")
                     .With("Retryable", true));
-            }
+            return null;
         }
+    }
 
-        if (IsCancelled)
-        {
-            CleanupIfCancelled(outputFilePath);
-            results.Add($"⚠ Отменено: {outputName}");
-            return ExecutionResult.Cancelled(
-                context,
-                results,
-                errorCode: "cancelled",
-                outputFile: outputFilePath,
-                outputExists: File.Exists(outputFilePath),
-                cleanupState: CleanupState.Completed);
-        }
+    /// <summary>
+    /// Убирает недоделанный результат и формирует итог отмены.
+    /// </summary>
+    /// <param name="outputFilePath">Путь результата.</param>
+    /// <param name="outputName">Имя результата для сообщений.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <returns>Итог отмены.</returns>
+    private ExecutionResult BuildCancelledResult(
+        string outputFilePath,
+        string outputName,
+        List<string> results,
+        ExecutionContext context)
+    {
+        CleanupIfCancelled(outputFilePath);
+        results.Add($"⚠ Отменено: {outputName}");
+        return ExecutionResult.Cancelled(
+            context,
+            results,
+            errorCode: "cancelled",
+            outputFile: outputFilePath,
+            outputExists: File.Exists(outputFilePath),
+            cleanupState: CleanupState.Completed);
+    }
 
+    /// <summary>
+    /// Обрабатывает успех или провал прогона и строит итоговый результат файла.
+    /// </summary>
+    /// <param name="success">Результат внешней утилиты.</param>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="outputFilePath">Путь результата.</param>
+    /// <param name="outputName">Имя результата для сообщений.</param>
+    /// <param name="originalName">Имя исходного файла без расширения.</param>
+    /// <param name="deleteOriginal">Требуется ли удалить исходник после успеха.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <returns>Итоговый результат обработки файла.</returns>
+    private async Task<ExecutionResult> BuildDownmixResultAsync(
+        ProcessResult? success,
+        string filePath,
+        string outputFilePath,
+        string outputName,
+        string originalName,
+        bool deleteOriginal,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
         try
         {
             if (success?.IsSuccess == true && File.Exists(outputFilePath))
