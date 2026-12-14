@@ -255,6 +255,19 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
             isLossless = KTools_App.Core.SettingValue.AsBool(losslessObj, false);
         }
 
+        // Порядок добавления групп задаёт порядок карточек в интерфейсе.
+        var fields = new List<SettingField>();
+        fields.AddRange(BuildNvencEncodingFields(isLossless));
+        fields.AddRange(BuildNvencRateControlFields());
+        fields.AddRange(BuildNvencAdvancedFields(temporalAqSupported, temporalAqDisableConditions, lookaheadDefault, multipassDefault));
+        return fields;
+    }
+
+    /// <summary>
+    /// Поля кодирования NVENC: кодек и пресет скорости.
+    /// </summary>
+    private List<SettingField> BuildNvencEncodingFields(bool isLossless)
+    {
         return new List<SettingField>
         {
             new SettingField(
@@ -278,6 +291,16 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
                 column: 1,
                 colSpan: 1
             ),
+        };
+    }
+
+    /// <summary>
+    /// Поля управления битрейтом NVENC: режим, битрейты, QP и буфер VBV.
+    /// </summary>
+    private List<SettingField> BuildNvencRateControlFields()
+    {
+        return new List<SettingField>
+        {
             new SettingField(
                 "auto_bitrate",
                 "Автовычисление границ битрейтов",
@@ -414,6 +437,16 @@ public abstract class BaseNvencCapabilities : INvencCodecCapabilities
                 minimum: 0,
                 maximum: 1000000
             ),
+        };
+    }
+
+    /// <summary>
+    /// Расширенные поля NVENC: адаптивное квантование, lookahead и двухпроходный режим.
+    /// </summary>
+    private List<SettingField> BuildNvencAdvancedFields(bool temporalAqSupported, List<SettingDisableCondition> temporalAqDisableConditions, int lookaheadDefault, string multipassDefault)
+    {
+        return new List<SettingField>
+        {
             new SettingField(
                 "nv_spatial_aq",
                 "Spatial AQ",
