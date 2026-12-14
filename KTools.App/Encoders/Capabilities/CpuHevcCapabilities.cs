@@ -29,6 +29,17 @@ public class CpuHevcCapabilities : BaseSoftwareCapabilities
     {
         bool isLossless = IsLosslessSetting(currentSettings);
 
+        // Порядок вызовов задаёт порядок карточек групп в интерфейсе.
+        var fields = new List<SettingField>();
+        fields.AddRange(BuildPresetFields(isLossless));
+        fields.AddRange(BuildRateControlFields());
+        fields.AddRange(BuildBitrateLimitFields());
+        fields.AddRange(BuildAdvancedFields());
+        return fields;
+    }
+
+    private static List<SettingField> BuildPresetFields(bool isLossless)
+    {
         return new List<SettingField>
         {
             new SettingField(
@@ -42,6 +53,13 @@ public class CpuHevcCapabilities : BaseSoftwareCapabilities
                 column: 1,
                 colSpan: 1
             ),
+        };
+    }
+
+    private static List<SettingField> BuildRateControlFields()
+    {
+        return new List<SettingField>
+        {
             new SettingField(
                 "x265_rc",
                 "Режим качества",
@@ -114,6 +132,13 @@ public class CpuHevcCapabilities : BaseSoftwareCapabilities
                 minimum: 100,
                 maximum: 500000
             ),
+        };
+    }
+
+    private static List<SettingField> BuildBitrateLimitFields()
+    {
+        return new List<SettingField>
+        {
             new SettingField(
                 "x265_min_bitrate",
                 "Мин. битрейт (кбит/с)",
@@ -177,6 +202,13 @@ public class CpuHevcCapabilities : BaseSoftwareCapabilities
                 minimum: 0,
                 maximum: 1000000
             ),
+        };
+    }
+
+    private static List<SettingField> BuildAdvancedFields()
+    {
+        return new List<SettingField>
+        {
             new SettingField(
                 "x265_advanced_options",
                 "Расширенные параметры",
