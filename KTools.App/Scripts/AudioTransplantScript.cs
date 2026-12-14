@@ -131,85 +131,26 @@ public sealed class AudioTransplantScript : AbstractScript
             source: Name,
             properties: LogProps.Create("OutputName", destFileName));
 
-        string sourceFilePath = GetSettingValue(settings, "SourceFile", SourceFilePath);
-        if (string.IsNullOrWhiteSpace(sourceFilePath)) sourceFilePath = SourceFilePath;
-
-        if (string.IsNullOrWhiteSpace(sourceFilePath) || !File.Exists(sourceFilePath))
+        // 1. Файл-источник пересаживаемого аудио
+        (string sourceFilePath, ExecutionResult? sourceFailure) = ResolveSourcePath(settings, results, context);
+        if (sourceFailure is not null)
         {
-            results.Add("Файл-источник пересаживаемого аудио не найден.");
-            return ExecutionResult.Failed(
-                context,
-                results,
-                errorCode: "source-missing",
-                retryable: false);
+            return sourceFailure;
         }
 
         int sourceTrackIndex = GetSettingValue(settings, "SourceTrackIndex", SourceTrackIndex);
         int destTrackIndex = GetSettingValue(settings, "DestTrackIndex", DestTrackIndex);
         int userShiftMs = GetSettingValue(settings, "ShiftMs", ShiftMs);
 
-        // 2. Рассчитываем итоговый физический сдвиг с учетом вычитания задержки AAC (21.33 мс)
-        double actualOffsetMs = userShiftMs - AacPrimingDelayMs;
-        _logService.Write(
-            "script.audio_transplant.offset_applied",
-            LogLevel.Debug,
-            LogStatus.Running,
-            $"Применён сдвиг аудио: запрошено {userShiftMs:0.###} мс, компенсация кодировки AAC {AacPrimingDelayMs:0.###} мс, фактически {actualOffsetMs:0.###} мс",
-            source: Name,
-            properties: LogProps
-                .Create("DurationMs", actualOffsetMs)
-                .With("Codec", "aac"));
+        // 2. Итоговый физический сдвиг с учётом вычитания задержки AAC (21.33 мс)
+        double actualOffsetMs = ResolveActualOffsetMs(userShiftMs);
 
-        // 3. Предварительное прямоточное извлечение сырого аудиопотока через FFmpeg
-        // eac3to не поддерживает контейнеры MP4/M4A и кодеки Opus/Vorbis,
-        // поэтому для неподдерживаемых кодеков сдвиг выполняется через FFmpeg с перекодированием.
-        // eac3to требует сырой элементарный поток (AAC/AC3/DTS и т.д.).
-        string rawExt = "ac3";
-        string sourceCodec = string.Empty;
-        try
-        {
-            var sourceStructure = await _mediaProbeService.ProbeAsync(sourceFilePath, cancellationToken);
-            var audioTracks = sourceStructure?.GetAudioTracks();
-            if (audioTracks != null && sourceTrackIndex < audioTracks.Count)
-            {
-                string codec = audioTracks[sourceTrackIndex].Codec.ToLowerInvariant();
-                sourceCodec = codec;
-                rawExt = codec switch
-                {
-                    "aac" => "aac",
-                    "ac3" => "ac3",
-                    "eac3" => "eac3",
-                    "dts" => "dts",
-                    "dtshd" => "dts",
-                    "truehd" => "thd",
-                    "flac" => "flac",
-                    "mp3" => "mp3",
-                    "opus" => "opus",
-                    _ => Path.GetExtension(sourceFilePath).TrimStart('.').ToLowerInvariant()
-                };
-            }
-            else
-            {
-                string ext = Path.GetExtension(sourceFilePath).TrimStart('.').ToLowerInvariant();
-                rawExt = ext == "m4a" ? "aac" : (string.IsNullOrEmpty(ext) ? "ac3" : ext);
-            }
-        }
-        catch (Exception ex)
-        {
-            _logService.Write(
-                "script.audio_transplant.probe_fallback",
-                LogLevel.Warning,
-                LogStatus.PartiallySucceeded,
-                "Аудиопоток источника заранее не определён, используется определение по расширению файла",
-                ex,
-                Name,
-                properties: LogProps
-                    .Create("InputName", LogProps.FileName(filePath))
-                    .With("ErrorCode", "SOURCE_PROBE_FALLBACK")
-                    .With("Retryable", false));
-            string ext = Path.GetExtension(sourceFilePath).TrimStart('.').ToLowerInvariant();
-            rawExt = ext == "m4a" ? "aac" : (string.IsNullOrEmpty(ext) ? "ac3" : ext);
-        }
+        // 3. Кодек источника и сырое расширение для промежуточного потока
+        (string rawExt, string sourceCodec) = await ResolveSourceAudioAsync(
+            sourceFilePath,
+            sourceTrackIndex,
+            filePath,
+            cancellationToken);
 
         // eac3to не декодирует Opus/Vorbis и ряд других кодеков — для них сдвиг выполняется через FFmpeg.
         bool useEac3to = IsEac3toSupportedCodec(sourceCodec);
@@ -221,238 +162,43 @@ public sealed class AudioTransplantScript : AbstractScript
 
         try
         {
-            if (useEac3to)
-            {
-                progressCallback(fileIndex, totalCount, "Извлечение сырого аудиопотока (FFmpeg stream copy)...", 25.0);
-                _logService.Write(
-                    "script.audio_transplant.raw_extract_started",
-                    LogLevel.Debug,
-                    LogStatus.Running,
-                    $"Прямоточное извлечение аудиодорожки a:{sourceTrackIndex} в формат {LogRedactor.CompactSafeToken(rawExt)}",
-                    source: Name,
-                    properties: LogProps
-                        .Create("Channel", "a:" + sourceTrackIndex.ToString(System.Globalization.CultureInfo.InvariantCulture))
-                        .With("Extension", LogRedactor.CompactSafeToken(rawExt)));
+            // 4. Предварительное прямоточное извлечение сырого аудиопотока
+            await ExtractRawAudioAsync(
+                sourceFilePath,
+                sourceTrackIndex,
+                tempRawAudioPath,
+                rawExt,
+                useEac3to,
+                progressCallback,
+                fileIndex,
+                totalCount);
 
-                var ffmpegDemuxArgs = new List<string>
-                {
-                    "-map", $"0:a:{sourceTrackIndex}",
-                    "-c:a", "copy"
-                };
+            // 5. Сдвиг аудиодорожки: eac3to либо FFmpeg с перекодированием
+            await ShiftAudioAsync(
+                sourceFilePath,
+                sourceTrackIndex,
+                tempShiftedPath,
+                actualOffsetMs,
+                userShiftMs,
+                useEac3to,
+                sourceCodec,
+                rawExt,
+                tempRawAudioPath,
+                progressCallback,
+                fileIndex,
+                totalCount);
 
-                ProcessResult demuxResult = await _ffmpegRunner.RunAsync(
-                    inputPath: sourceFilePath,
-                    outputPath: tempRawAudioPath,
-                    extraArgs: ffmpegDemuxArgs,
-                    overwrite: true,
-                    cancellationToken: CancellationToken);
-
-                if (!demuxResult.IsSuccess || !File.Exists(tempRawAudioPath))
-                {
-                    throw new InvalidOperationException($"Не удалось прямоточно извлечь сырой аудиопоток дорожки {sourceTrackIndex} через FFmpeg.");
-                }
-            }
-
-            int roundedOffsetMs = (int)Math.Round(actualOffsetMs);
-            string shiftArg = roundedOffsetMs >= 0 ? $"+{roundedOffsetMs}ms" : $"{roundedOffsetMs}ms";
-
-            if (!useEac3to)
-            {
-                progressCallback(fileIndex, totalCount, "Сдвиг аудио через FFmpeg (перекодирование)...", 45.0);
-
-                _logService.Write(
-                    "script.audio_transplant.eac3to_unsupported",
-                    LogLevel.Info,
-                    LogStatus.Running,
-                    $"Кодек '{LogRedactor.CompactSafeToken(string.IsNullOrEmpty(sourceCodec) ? rawExt : sourceCodec)}' не поддерживается eac3to, сдвиг выполняется через FFmpeg с перекодированием",
-                    source: Name,
-                    properties: LogProps
-                        .Create("Tool", "ffmpeg")
-                        .With("Codec", LogRedactor.CompactSafeToken(string.IsNullOrEmpty(sourceCodec) ? rawExt : sourceCodec))
-                        .With("DurationMs", userShiftMs));
-
-                bool fallbackOk = await ShiftAudioViaFfmpegAsync(sourceFilePath, sourceTrackIndex, tempShiftedPath, roundedOffsetMs, sourceCodec, rawExt);
-                if (!fallbackOk || !File.Exists(tempShiftedPath))
-                {
-                    throw new InvalidOperationException("Не удалось выполнить сдвиг пересаживаемой аудиодорожки через FFmpeg.");
-                }
-            }
-            else
-            {
-                progressCallback(fileIndex, totalCount, "Прямоточный физический сдвиг аудио (eac3to Bitstream)...", 45.0);
-
-                _logService.Write(
-                    "script.audio_transplant.eac3to_started",
-                    LogLevel.Debug,
-                    LogStatus.Running,
-                    $"Запущен сдвиг аудиодорожки в eac3to со сдвигом {shiftArg} мс",
-                    source: Name,
-                    properties: LogProps
-                        .Create("Tool", "eac3to")
-                        .With("FileName", LogProps.FileName(tempRawAudioPath))
-                        .With("DurationMs", userShiftMs));
-
-                // Передаем в eac3to извлеченный элементарный поток
-                var eac3toArgs = new List<string>
-                {
-                    $"\"{tempRawAudioPath}\"",
-                    $"\"{tempShiftedPath}\"",
-                    shiftArg,
-                    "-silence",
-                    "-progressnumbers",
-                    "-log=nul"
-                };
-
-                ProcessResult eac3Result = await _eac3toRunner.RunAsync(
-                    eac3toArgs,
-                    cancellationToken: CancellationToken,
-                    expectedArtifact: tempShiftedPath);
-
-                if (!eac3Result.IsSuccess || !File.Exists(tempShiftedPath))
-                {
-                    _logService.Write(
-                        "script.audio_transplant.eac3to_fallback",
-                        LogLevel.Warning,
-                        LogStatus.Running,
-                        "Прямоточный сдвиг через eac3to не выполнен, применяется резервный сдвиг через FFmpeg с перекодированием",
-                        source: Name,
-                        properties: LogProps
-                            .Create("Tool", "ffmpeg")
-                            .With("Codec", LogRedactor.CompactSafeToken(string.IsNullOrEmpty(sourceCodec) ? rawExt : sourceCodec))
-                            .With("ErrorCode", eac3Result.ErrorCode ?? "EAC3TO_FAILED"));
-
-                    bool fallbackOk = await ShiftAudioViaFfmpegAsync(sourceFilePath, sourceTrackIndex, tempShiftedPath, roundedOffsetMs, sourceCodec, rawExt);
-                    if (!fallbackOk || !File.Exists(tempShiftedPath))
-                    {
-                        throw new InvalidOperationException("Не удалось выполнить сдвиг пересаживаемой аудиодорожки через eac3to и резервный сдвиг через FFmpeg.");
-                    }
-                }
-            }
-
-            progressCallback(fileIndex, totalCount, "Мультиплексирование в MKV (mkvmerge)...", 70.0);
-
-            // 4. Формирование итогового файла MKV
-            string targetDir = string.IsNullOrWhiteSpace(outputPath) ? Path.GetDirectoryName(filePath)! : outputPath;
-            string targetFileName = $"{Path.GetFileNameWithoutExtension(filePath)}.mkv";
-            finalOutputPath = Path.Combine(targetDir, targetFileName);
-
-            var mkvInputs = new List<MkvInputSource>
-            {
-                new MkvInputSource(tempShiftedPath, new List<string>
-                {
-                    "--language", "0:rus",
-                    "--default-track-flag", "0:yes",
-                    "--forced-display-flag", "0:yes"
-                })
-            };
-
-            // Готовим аргументы снятия флагов по умолчанию с оригинальных аудио и субтитров,
-            // а также собираем заголовки существующих субтитров для разрешения конфликта имён.
-            var destExtraArgs = new List<string>();
-            var existingSubsTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            try
-            {
-                var mediaStructure = await _mediaProbeService.ProbeAsync(filePath, cancellationToken);
-                if (mediaStructure != null)
-                {
-                    foreach (var track in mediaStructure.Tracks)
-                    {
-                        if (track.TrackType.Equals("audio", StringComparison.OrdinalIgnoreCase) ||
-                            track.TrackType.Equals("subtitles", StringComparison.OrdinalIgnoreCase))
-                        {
-                            destExtraArgs.Add("--default-track-flag");
-                            destExtraArgs.Add($"{track.TrackId}:no");
-                            destExtraArgs.Add("--forced-display-flag");
-                            destExtraArgs.Add($"{track.TrackId}:no");
-                        }
-
-                        if (track.TrackType.Equals("subtitles", StringComparison.OrdinalIgnoreCase) &&
-                            !string.IsNullOrWhiteSpace(track.Name))
-                        {
-                            existingSubsTitles.Add(track.Name.Trim());
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _logService.Write(
-                "script.audio_transplant.flags_probe_failed",
-                LogLevel.Debug,
-                LogStatus.Skipped,
-                "Флаги целевого видео автоматически не проанализированы, применены значения по умолчанию",
-                ex,
-                Name,
-                properties: LogProps
-                    .Create("OutputName", destFileName)
-                    .With("ErrorCode", "TARGET_FLAGS_PROBE_FAILED"));
-            }
-
-            // Вшивание внешних субтитров (если указаны)
-            string subtitlesFile = GetSettingValue(settings, "SubtitlesFile", SubtitlesFilePath);
-            if (string.IsNullOrWhiteSpace(subtitlesFile)) subtitlesFile = SubtitlesFilePath;
-            if (!string.IsNullOrWhiteSpace(subtitlesFile) && File.Exists(subtitlesFile))
-            {
-                string requestedTitle = GetSettingValue(settings, "subs_signs_title", SubsSignsTitle);
-                if (string.IsNullOrWhiteSpace(requestedTitle)) requestedTitle = SubsSignsTitle;
-                requestedTitle = SanitizeTrackTitle(requestedTitle);
-                string resolvedTitle = ResolveUniqueSubsTitle(requestedTitle, existingSubsTitles);
-                if (!resolvedTitle.Equals(requestedTitle, StringComparison.Ordinal))
-                {
-                    _logService.Write(
-                        "script.audio_transplant.subs_title_conflict",
-                        LogLevel.Warning,
-                        LogStatus.Changed,
-                        $"Дорожка надписей с заголовком '{requestedTitle}' уже есть в файле, применён заголовок '{resolvedTitle}'",
-                        source: Name,
-                        properties: LogProps
-                            .Create("Key", "subs_signs_title")
-                            .With("Value", resolvedTitle)
-                            .With("OutputName", destFileName));
-                }
-
-                var subsArgs = new List<string>();
-                if (!string.IsNullOrWhiteSpace(resolvedTitle))
-                {
-                    subsArgs.Add("--track-name");
-                    subsArgs.Add($"0:{resolvedTitle}");
-                }
-
-                subsArgs.AddRange(new[]
-                {
-                    "--language", "0:rus",
-                    "--default-track-flag", "0:yes",
-                    "--forced-display-flag", "0:yes",
-                    "--sub-charset", "0:utf-8"
-                });
-                mkvInputs.Add(new MkvInputSource(subtitlesFile, subsArgs));
-            }
-
-            mkvInputs.Add(new MkvInputSource(filePath, destExtraArgs));
-
-            ProcessResult mkvResult = await _mkvmergeRunner.RunAsync(
-                finalOutputPath,
-                mkvInputs,
-                cancellationToken: CancellationToken);
-
-            if (mkvResult.IsSuccess && File.Exists(finalOutputPath))
-            {
-                _logService.Write(
-                "script.audio_transplant.completed",
-                LogLevel.Info,
-                LogStatus.Succeeded,
-                $"Пересадка аудио завершена, выходной файл: '{LogProps.FileName(finalOutputPath)}'",
-                source: Name,
-                properties: LogProps
-                    .Create("OutputName", LogProps.FileName(finalOutputPath))
-                    .With("ArtifactVerified", true));
-                results.Add(finalOutputPath);
-                progressCallback(fileIndex, totalCount, "Завершено успешно.", 100.0);
-            }
-            else
-            {
-                throw new InvalidOperationException("mkvmerge вернул ошибку при сборке итогового MKV файла.");
-            }
+            // 6. Формирование итогового файла MKV
+            finalOutputPath = await AssembleMkvAsync(
+                filePath,
+                destFileName,
+                tempShiftedPath,
+                outputPath,
+                settings,
+                results,
+                progressCallback,
+                fileIndex,
+                totalCount);
 
             return ExecutionResult.Succeeded(
                 context,
@@ -503,6 +249,415 @@ public sealed class AudioTransplantScript : AbstractScript
                 catch { }
             }
         }
+    }
+
+    /// <summary>
+    /// Читает путь к источнику аудио и проверяет, что файл существует.
+    /// </summary>
+    private (string SourceFilePath, ExecutionResult? Failure) ResolveSourcePath(
+        Dictionary<string, object> settings,
+        List<string> results,
+        ExecutionContext context)
+    {
+        string sourceFilePath = GetSettingValue(settings, "SourceFile", SourceFilePath);
+        if (string.IsNullOrWhiteSpace(sourceFilePath)) sourceFilePath = SourceFilePath;
+
+        if (!string.IsNullOrWhiteSpace(sourceFilePath) && File.Exists(sourceFilePath))
+        {
+            return (sourceFilePath, null);
+        }
+
+        results.Add("Файл-источник пересаживаемого аудио не найден.");
+        return (sourceFilePath, ExecutionResult.Failed(
+            context,
+            results,
+            errorCode: "source-missing",
+            retryable: false));
+    }
+
+    /// <summary>
+    /// Считает фактический сдвиг с поправкой на задержку AAC и пишет его в журнал.
+    /// </summary>
+    private double ResolveActualOffsetMs(int userShiftMs)
+    {
+        double actualOffsetMs = userShiftMs - AacPrimingDelayMs;
+        _logService.Write(
+            "script.audio_transplant.offset_applied",
+            LogLevel.Debug,
+            LogStatus.Running,
+            $"Применён сдвиг аудио: запрошено {userShiftMs:0.###} мс, компенсация кодировки AAC {AacPrimingDelayMs:0.###} мс, фактически {actualOffsetMs:0.###} мс",
+            source: Name,
+            properties: LogProps
+                .Create("DurationMs", actualOffsetMs)
+                .With("Codec", "aac"));
+        return actualOffsetMs;
+    }
+
+    /// <summary>
+    /// Определяет кодек выбранной дорожки источника и сырое расширение для промежуточного потока.
+    /// eac3to требует сырой элементарный поток (AAC/AC3/DTS и т.д.).
+    /// </summary>
+    private async Task<(string RawExt, string SourceCodec)> ResolveSourceAudioAsync(
+        string sourceFilePath,
+        int sourceTrackIndex,
+        string filePath,
+        CancellationToken cancellationToken)
+    {
+        string rawExt = "ac3";
+        string sourceCodec = string.Empty;
+        try
+        {
+            var sourceStructure = await _mediaProbeService.ProbeAsync(sourceFilePath, cancellationToken);
+            var audioTracks = sourceStructure?.GetAudioTracks();
+            if (audioTracks != null && sourceTrackIndex < audioTracks.Count)
+            {
+                string codec = audioTracks[sourceTrackIndex].Codec.ToLowerInvariant();
+                sourceCodec = codec;
+                rawExt = codec switch
+                {
+                    "aac" => "aac",
+                    "ac3" => "ac3",
+                    "eac3" => "eac3",
+                    "dts" => "dts",
+                    "dtshd" => "dts",
+                    "truehd" => "thd",
+                    "flac" => "flac",
+                    "mp3" => "mp3",
+                    "opus" => "opus",
+                    _ => Path.GetExtension(sourceFilePath).TrimStart('.').ToLowerInvariant()
+                };
+            }
+            else
+            {
+                string ext = Path.GetExtension(sourceFilePath).TrimStart('.').ToLowerInvariant();
+                rawExt = ext == "m4a" ? "aac" : (string.IsNullOrEmpty(ext) ? "ac3" : ext);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logService.Write(
+                "script.audio_transplant.probe_fallback",
+                LogLevel.Warning,
+                LogStatus.PartiallySucceeded,
+                "Аудиопоток источника заранее не определён, используется определение по расширению файла",
+                ex,
+                Name,
+                properties: LogProps
+                    .Create("InputName", LogProps.FileName(filePath))
+                    .With("ErrorCode", "SOURCE_PROBE_FALLBACK")
+                    .With("Retryable", false));
+            string ext = Path.GetExtension(sourceFilePath).TrimStart('.').ToLowerInvariant();
+            rawExt = ext == "m4a" ? "aac" : (string.IsNullOrEmpty(ext) ? "ac3" : ext);
+        }
+
+        return (rawExt, sourceCodec);
+    }
+
+    /// <summary>
+    /// Прямоточно извлекает выбранную дорожку источника в сырой поток; нужен только для ветки eac3to.
+    /// </summary>
+    private async Task ExtractRawAudioAsync(
+        string sourceFilePath,
+        int sourceTrackIndex,
+        string tempRawAudioPath,
+        string rawExt,
+        bool useEac3to,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount)
+    {
+        if (!useEac3to)
+        {
+            return;
+        }
+
+        progressCallback(fileIndex, totalCount, "Извлечение сырого аудиопотока (FFmpeg stream copy)...", 25.0);
+        _logService.Write(
+            "script.audio_transplant.raw_extract_started",
+            LogLevel.Debug,
+            LogStatus.Running,
+            $"Прямоточное извлечение аудиодорожки a:{sourceTrackIndex} в формат {LogRedactor.CompactSafeToken(rawExt)}",
+            source: Name,
+            properties: LogProps
+                .Create("Channel", "a:" + sourceTrackIndex.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                .With("Extension", LogRedactor.CompactSafeToken(rawExt)));
+
+        var ffmpegDemuxArgs = new List<string>
+        {
+            "-map", $"0:a:{sourceTrackIndex}",
+            "-c:a", "copy"
+        };
+
+        ProcessResult demuxResult = await _ffmpegRunner.RunAsync(
+            inputPath: sourceFilePath,
+            outputPath: tempRawAudioPath,
+            extraArgs: ffmpegDemuxArgs,
+            overwrite: true,
+            cancellationToken: CancellationToken);
+
+        if (!demuxResult.IsSuccess || !File.Exists(tempRawAudioPath))
+        {
+            throw new InvalidOperationException($"Не удалось прямоточно извлечь сырой аудиопоток дорожки {sourceTrackIndex} через FFmpeg.");
+        }
+    }
+
+    /// <summary>
+    /// Сдвигает аудиодорожку во времени: eac3to с прямым сдвигом либо FFmpeg с перекодированием.
+    /// </summary>
+    private async Task ShiftAudioAsync(
+        string sourceFilePath,
+        int sourceTrackIndex,
+        string tempShiftedPath,
+        double actualOffsetMs,
+        int userShiftMs,
+        bool useEac3to,
+        string sourceCodec,
+        string rawExt,
+        string tempRawAudioPath,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount)
+    {
+        int roundedOffsetMs = (int)Math.Round(actualOffsetMs);
+        string shiftArg = roundedOffsetMs >= 0 ? $"+{roundedOffsetMs}ms" : $"{roundedOffsetMs}ms";
+
+        if (!useEac3to)
+        {
+            progressCallback(fileIndex, totalCount, "Сдвиг аудио через FFmpeg (перекодирование)...", 45.0);
+
+            _logService.Write(
+                "script.audio_transplant.eac3to_unsupported",
+                LogLevel.Info,
+                LogStatus.Running,
+                $"Кодек '{LogRedactor.CompactSafeToken(string.IsNullOrEmpty(sourceCodec) ? rawExt : sourceCodec)}' не поддерживается eac3to, сдвиг выполняется через FFmpeg с перекодированием",
+                source: Name,
+                properties: LogProps
+                    .Create("Tool", "ffmpeg")
+                    .With("Codec", LogRedactor.CompactSafeToken(string.IsNullOrEmpty(sourceCodec) ? rawExt : sourceCodec))
+                    .With("DurationMs", userShiftMs));
+
+            bool fallbackOk = await ShiftAudioViaFfmpegAsync(sourceFilePath, sourceTrackIndex, tempShiftedPath, roundedOffsetMs, sourceCodec, rawExt);
+            if (!fallbackOk || !File.Exists(tempShiftedPath))
+            {
+                throw new InvalidOperationException("Не удалось выполнить сдвиг пересаживаемой аудиодорожки через FFmpeg.");
+            }
+
+            return;
+        }
+
+        progressCallback(fileIndex, totalCount, "Прямоточный физический сдвиг аудио (eac3to Bitstream)...", 45.0);
+
+        _logService.Write(
+            "script.audio_transplant.eac3to_started",
+            LogLevel.Debug,
+            LogStatus.Running,
+            $"Запущен сдвиг аудиодорожки в eac3to со сдвигом {shiftArg} мс",
+            source: Name,
+            properties: LogProps
+                .Create("Tool", "eac3to")
+                .With("FileName", LogProps.FileName(tempRawAudioPath))
+                .With("DurationMs", userShiftMs));
+
+        // Передаем в eac3to извлеченный элементарный поток
+        var eac3toArgs = new List<string>
+        {
+            $"\"{tempRawAudioPath}\"",
+            $"\"{tempShiftedPath}\"",
+            shiftArg,
+            "-silence",
+            "-progressnumbers",
+            "-log=nul"
+        };
+
+        ProcessResult eac3Result = await _eac3toRunner.RunAsync(
+            eac3toArgs,
+            cancellationToken: CancellationToken,
+            expectedArtifact: tempShiftedPath);
+
+        if (eac3Result.IsSuccess && File.Exists(tempShiftedPath))
+        {
+            return;
+        }
+
+        _logService.Write(
+            "script.audio_transplant.eac3to_fallback",
+            LogLevel.Warning,
+            LogStatus.Running,
+            "Прямоточный сдвиг через eac3to не выполнен, применяется резервный сдвиг через FFmpeg с перекодированием",
+            source: Name,
+            properties: LogProps
+                .Create("Tool", "ffmpeg")
+                .With("Codec", LogRedactor.CompactSafeToken(string.IsNullOrEmpty(sourceCodec) ? rawExt : sourceCodec))
+                .With("ErrorCode", eac3Result.ErrorCode ?? "EAC3TO_FAILED"));
+
+        bool eac3FallbackOk = await ShiftAudioViaFfmpegAsync(sourceFilePath, sourceTrackIndex, tempShiftedPath, roundedOffsetMs, sourceCodec, rawExt);
+        if (!eac3FallbackOk || !File.Exists(tempShiftedPath))
+        {
+            throw new InvalidOperationException("Не удалось выполнить сдвиг пересаживаемой аудиодорожки через eac3to и резервный сдвиг через FFmpeg.");
+        }
+    }
+
+    /// <summary>
+    /// Собирает итоговый MKV из сдвинутой дорожки, исходного видео и субтитров; возвращает путь к файлу.
+    /// </summary>
+    private async Task<string> AssembleMkvAsync(
+        string filePath,
+        string destFileName,
+        string tempShiftedPath,
+        string? outputPath,
+        Dictionary<string, object> settings,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount)
+    {
+        progressCallback(fileIndex, totalCount, "Мультиплексирование в MKV (mkvmerge)...", 70.0);
+
+        string targetDir = string.IsNullOrWhiteSpace(outputPath) ? Path.GetDirectoryName(filePath)! : outputPath;
+        string targetFileName = $"{Path.GetFileNameWithoutExtension(filePath)}.mkv";
+        string finalOutputPath = Path.Combine(targetDir, targetFileName);
+
+        var mkvInputs = new List<MkvInputSource>
+        {
+            new MkvInputSource(tempShiftedPath, new List<string>
+            {
+                "--language", "0:rus",
+                "--default-track-flag", "0:yes",
+                "--forced-display-flag", "0:yes"
+            })
+        };
+
+        (List<string> destExtraArgs, HashSet<string> existingSubsTitles) = await BuildTargetFlagsAsync(filePath, destFileName);
+
+        AddSubtitlesInput(mkvInputs, settings, existingSubsTitles, destFileName);
+
+        mkvInputs.Add(new MkvInputSource(filePath, destExtraArgs));
+
+        ProcessResult mkvResult = await _mkvmergeRunner.RunAsync(
+            finalOutputPath,
+            mkvInputs,
+            cancellationToken: CancellationToken);
+
+        if (!mkvResult.IsSuccess || !File.Exists(finalOutputPath))
+        {
+            throw new InvalidOperationException("mkvmerge вернул ошибку при сборке итогового MKV файла.");
+        }
+
+        _logService.Write(
+            "script.audio_transplant.completed",
+            LogLevel.Info,
+            LogStatus.Succeeded,
+            $"Пересадка аудио завершена, выходной файл: '{LogProps.FileName(finalOutputPath)}'",
+            source: Name,
+            properties: LogProps
+                .Create("OutputName", LogProps.FileName(finalOutputPath))
+                .With("ArtifactVerified", true));
+        results.Add(finalOutputPath);
+        progressCallback(fileIndex, totalCount, "Завершено успешно.", 100.0);
+        return finalOutputPath;
+    }
+
+    /// <summary>
+    /// Готовит аргументы снятия флагов по умолчанию с оригинальных аудио и субтитров
+    /// и собирает заголовки существующих субтитров для разрешения конфликта имён.
+    /// </summary>
+    private async Task<(List<string> ExtraArgs, HashSet<string> ExistingSubsTitles)> BuildTargetFlagsAsync(
+        string filePath,
+        string destFileName)
+    {
+        var destExtraArgs = new List<string>();
+        var existingSubsTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var mediaStructure = await _mediaProbeService.ProbeAsync(filePath, CancellationToken);
+            if (mediaStructure != null)
+            {
+                foreach (var track in mediaStructure.Tracks)
+                {
+                    if (track.TrackType.Equals("audio", StringComparison.OrdinalIgnoreCase) ||
+                        track.TrackType.Equals("subtitles", StringComparison.OrdinalIgnoreCase))
+                    {
+                        destExtraArgs.Add("--default-track-flag");
+                        destExtraArgs.Add($"{track.TrackId}:no");
+                        destExtraArgs.Add("--forced-display-flag");
+                        destExtraArgs.Add($"{track.TrackId}:no");
+                    }
+
+                    if (track.TrackType.Equals("subtitles", StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(track.Name))
+                    {
+                        existingSubsTitles.Add(track.Name.Trim());
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logService.Write(
+            "script.audio_transplant.flags_probe_failed",
+            LogLevel.Debug,
+            LogStatus.Skipped,
+            "Флаги целевого видео автоматически не проанализированы, применены значения по умолчанию",
+            ex,
+            Name,
+            properties: LogProps
+                .Create("OutputName", destFileName)
+                .With("ErrorCode", "TARGET_FLAGS_PROBE_FAILED"));
+        }
+
+        return (destExtraArgs, existingSubsTitles);
+    }
+
+    /// <summary>
+    /// Добавляет вход субтитров в mkvmerge, если файл указан и существует.
+    /// </summary>
+    private void AddSubtitlesInput(
+        List<MkvInputSource> mkvInputs,
+        Dictionary<string, object> settings,
+        HashSet<string> existingSubsTitles,
+        string destFileName)
+    {
+        // Вшивание внешних субтитров (если указаны)
+        string subtitlesFile = GetSettingValue(settings, "SubtitlesFile", SubtitlesFilePath);
+        if (string.IsNullOrWhiteSpace(subtitlesFile)) subtitlesFile = SubtitlesFilePath;
+        if (string.IsNullOrWhiteSpace(subtitlesFile) || !File.Exists(subtitlesFile))
+        {
+            return;
+        }
+
+        string requestedTitle = GetSettingValue(settings, "subs_signs_title", SubsSignsTitle);
+        if (string.IsNullOrWhiteSpace(requestedTitle)) requestedTitle = SubsSignsTitle;
+        requestedTitle = SanitizeTrackTitle(requestedTitle);
+        string resolvedTitle = ResolveUniqueSubsTitle(requestedTitle, existingSubsTitles);
+        if (!resolvedTitle.Equals(requestedTitle, StringComparison.Ordinal))
+        {
+            _logService.Write(
+                "script.audio_transplant.subs_title_conflict",
+                LogLevel.Warning,
+                LogStatus.Changed,
+                $"Дорожка надписей с заголовком '{requestedTitle}' уже есть в файле, применён заголовок '{resolvedTitle}'",
+                source: Name,
+                properties: LogProps
+                    .Create("Key", "subs_signs_title")
+                    .With("Value", resolvedTitle)
+                    .With("OutputName", destFileName));
+        }
+
+        var subsArgs = new List<string>();
+        if (!string.IsNullOrWhiteSpace(resolvedTitle))
+        {
+            subsArgs.Add("--track-name");
+            subsArgs.Add($"0:{resolvedTitle}");
+        }
+
+        subsArgs.AddRange(new[]
+        {
+            "--language", "0:rus",
+            "--default-track-flag", "0:yes",
+            "--forced-display-flag", "0:yes",
+            "--sub-charset", "0:utf-8"
+        });
+        mkvInputs.Add(new MkvInputSource(subtitlesFile, subsArgs));
     }
 
     /// <summary>
