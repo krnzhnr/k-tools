@@ -113,12 +113,33 @@ public sealed class VideoEncodingScript : AbstractScript
     {
         var availableEncoders = _encoderRegistry.GetAvailableEncoders();
         string defaultEncoder = availableEncoders.FirstOrDefault()?.StableId ?? "cpu";
+
+        var fields = new List<SettingField>();
+        AddVideoCodingFields(fields, availableEncoders, defaultEncoder);
+        AddBitrateFields(fields);
+        AddEncoderSettingsFields(fields, availableEncoders, currentSettings);
+        AddAutoCropFields(fields);
+        AddResizeFields(fields);
+        AddAudioFields(fields);
+        AddSubtitleFields(fields);
+        AddGeneralFields(fields);
+
+        return fields;
+    }
+
+    /// <summary>
+    /// Вкладка «Видео: Кодирование»: энкодер, контейнер и принудительный 10-бит.
+    /// </summary>
+    private void AddVideoCodingFields(
+        List<SettingField> fields,
+        IReadOnlyList<IVideoEncoder> availableEncoders,
+        string defaultEncoder)
+    {
         var encoderOptions = availableEncoders.Select(e => e.DisplayName).ToList();
         var encoderValues = availableEncoders.Select(e => e.StableId).ToList();
 
-        var fields = new List<SettingField>
+        fields.AddRange(new List<SettingField>
         {
-            // --- Вкладка Видео: Кодирование ---
             new SettingField(
                 "encoder",
                 "Энкодер",
@@ -153,26 +174,40 @@ public sealed class VideoEncodingScript : AbstractScript
                     new("cpu_codec", "AVC / H.264")
                 }
             ),
+        });
+    }
 
-            // --- Вкладка Видео: Битрейт ---
-            // Lossless отключается при кодеке AV1 (NVENC): av1_nvenc отклоняет
-            // tune lossless на старте энкодера, скрытый nvenc_codec игнорируется
-            // оценщиком условий для CPU.
-            new SettingField(
-                "lossless",
-                "Режим Lossless",
-                SettingType.Checkbox,
-                false,
-                "Видео:Битрейт",
-                column: 0,
-                colSpan: 1,
-                disableConditions: new List<SettingDisableCondition>
-                {
-                    new("nvenc_codec", "AV1")
-                }
-            )
-        };
+    /// <summary>
+    /// Вкладка «Видео: Битрейт»: режим Lossless.
+    /// </summary>
+    private void AddBitrateFields(List<SettingField> fields)
+    {
+        // Lossless отключается при кодеке AV1 (NVENC): av1_nvenc отклоняет
+        // tune lossless на старте энкодера, скрытый nvenc_codec игнорируется
+        // оценщиком условий для CPU.
+        fields.Add(new SettingField(
+            "lossless",
+            "Режим Lossless",
+            SettingType.Checkbox,
+            false,
+            "Видео:Битрейт",
+            column: 0,
+            colSpan: 1,
+            disableConditions: new List<SettingDisableCondition>
+            {
+                new("nvenc_codec", "AV1")
+            }
+        ));
+    }
 
+    /// <summary>
+    /// Дописывает настройки энкодеров с условием видимости по выбранному энкодеру.
+    /// </summary>
+    private void AddEncoderSettingsFields(
+        List<SettingField> fields,
+        IReadOnlyList<IVideoEncoder> availableEncoders,
+        Dictionary<string, object>? currentSettings)
+    {
         // Динамически внедряем настройки от каждого энкодера с передачей текущего контекста
         foreach (var encoder in availableEncoders)
         {
@@ -189,8 +224,13 @@ public sealed class VideoEncodingScript : AbstractScript
                 fields.Add(settingField);
             }
         }
+    }
 
-        // --- Вкладка Видео: Фильтры ---
+    /// <summary>
+    /// Вкладка «Видео: Фильтры»: автоматическая обрезка чёрных полос (AutoCrop, приоритет 10).
+    /// </summary>
+    private void AddAutoCropFields(List<SettingField> fields)
+    {
         fields.Add(new SettingField(
             "autocrop_enabled",
             "Автоматическая обрезка черных полос",
@@ -298,7 +338,13 @@ public sealed class VideoEncodingScript : AbstractScript
                 )
             }
         ));
-        // --- Вкладка Видео: Фильтры (продолжение) — масштабирование (AutoScale, приоритет 20) ---
+    }
+
+    /// <summary>
+    /// Вкладка «Видео: Фильтры»: масштабирование кадра (AutoScale, приоритет 20).
+    /// </summary>
+    private void AddResizeFields(List<SettingField> fields)
+    {
         // Применяется строго третьим в цепочке -vf после субтитров и кропа.
         // Итоговое разрешение всегда вычисляется от разрешения после кропа (если кроп применён),
         // иначе от исходного разрешения видеодорожки: база умножается на коэффициент
@@ -347,10 +393,15 @@ public sealed class VideoEncodingScript : AbstractScript
                 )
             }
         ));
+    }
 
+    /// <summary>
+    /// Вкладка «Аудио»: кодек, битрейт, каналы и приоритет языка.
+    /// </summary>
+    private void AddAudioFields(List<SettingField> fields)
+    {
         fields.AddRange(new List<SettingField>
         {
-            // --- Вкладка: Аудио ---
             new SettingField(
                 "audio_codec",
                 "Кодек аудио",
@@ -401,8 +452,16 @@ public sealed class VideoEncodingScript : AbstractScript
                 column: 0,
                 colSpan: 2
             ),
+        });
+    }
 
-            // --- Вкладка: Субтитры ---
+    /// <summary>
+    /// Вкладка «Субтитры»: вшивание надписей, поиск и очистка тегов оформления.
+    /// </summary>
+    private void AddSubtitleFields(List<SettingField> fields)
+    {
+        fields.AddRange(new List<SettingField>
+        {
             new SettingField(
                 "burn_in_subtitles",
                 "Вшивать найденные надписи в видеоряд (Burn-in)",
@@ -464,8 +523,16 @@ public sealed class VideoEncodingScript : AbstractScript
                     new("burn_in_subtitles", "True")
                 }
             ),
+        });
+    }
 
-            // --- Вкладка: Общие ---
+    /// <summary>
+    /// Вкладка «Общие»: замена исходного файла результатом.
+    /// </summary>
+    private void AddGeneralFields(List<SettingField> fields)
+    {
+        fields.AddRange(new List<SettingField>
+        {
             new SettingField(
                 "overwrite_source",
                 "Заменить исходный файл готовым результатом после успешной проверки",
@@ -479,8 +546,6 @@ public sealed class VideoEncodingScript : AbstractScript
                 warningText: "Исходный файл заменяется готовым результатом только после успешной проверки. До подтверждения результата исходный файл сохраняется."
             )
         });
-
-        return fields;
     }
 
     public override async Task<ExecutionResult> ExecuteSingleAsync(
