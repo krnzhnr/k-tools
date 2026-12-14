@@ -98,6 +98,167 @@ public sealed class StreamReplacementScript : AbstractScript
         _logService.Write("script.stream_replacement.started", LogLevel.Debug, LogStatus.Running, $"Начата подмена дорожек файла '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
 
         // 1. Считываем назначения замен из настроек
+        var replacements = ParseReplacements(settings, filePath);
+        if (replacements.Count == 0)
+        {
+            return BuildNoReplacementsResult(filePath, results, progressCallback, fileIndex, totalCount, context);
+        }
+
+        // 2. Зондируем структуру исходного файла
+        var (structure, probeFailure) = await ProbeStructureAsync(
+            filePath,
+            results,
+            progressCallback,
+            fileIndex,
+            totalCount,
+            context,
+            cancellationToken);
+        if (structure == null)
+        {
+            return probeFailure!;
+        }
+
+        // 3. Вычисляем выходной путь и проверяем существующий результат
+        string ext = Path.GetExtension(filePath).ToLowerInvariant();
+        bool isMp4 = ext == ".mp4";
+        string stem = Path.GetFileNameWithoutExtension(filePath);
+        string finalOutputFile = ResolveOutputFilePath(filePath, outputPath, ext, settings);
+
+        bool overwrite = _settingsManager.GetSetting("General", "OverwriteExisting", false);
+        ExecutionResult? skipResult = BuildSkipResultIfExists(
+            filePath,
+            finalOutputFile,
+            overwrite,
+            results,
+            progressCallback,
+            fileIndex,
+            totalCount,
+            context);
+        if (skipResult is not null)
+        {
+            return skipResult;
+        }
+
+        progressCallback(fileIndex, totalCount, $"Сборка {stem}...", 0.0);
+
+        // 4. Запуск сборки с подменой дорожек
+        using var cts = CreateLinkedCancellationSource(cancellationToken);
+        var cancelMonitorTask = Task.Run(async () =>
+        {
+            while (!IsCancelled && !cts.IsCancellationRequested)
+            {
+                await Task.Delay(100);
+            }
+            if (IsCancelled)
+            {
+                cts.Cancel();
+            }
+        });
+
+        ProcessResult? success = null;
+        try
+        {
+            if (isMp4)
+            {
+                _logService.Write("script.stream_replacement.ffmpeg_started", LogLevel.Debug, LogStatus.Running, $"Запущен FFmpeg для подмены дорожек в MP4 '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("Tool", "ffmpeg").With("InputName", LogProps.FileName(filePath)).With("Container", "mp4"));
+
+                var ffmpegArgs = PrepareMp4Args(structure.Tracks, replacements, out int replacedCount);
+
+                if (replacedCount == 0)
+                {
+                    return BuildNoEffectiveReplacementsResult(filePath, results, progressCallback, fileIndex, totalCount, context);
+                }
+
+                success = await RunFfmpegBuildAsync(
+                    filePath,
+                    finalOutputFile,
+                    ffmpegArgs,
+                    overwrite,
+                    structure.Duration,
+                    progressCallback,
+                    fileIndex,
+                    totalCount,
+                    cts.Token);
+            }
+            else
+            {
+                _logService.Write("script.stream_replacement.mkvmerge_started", LogLevel.Debug, LogStatus.Running, $"Запущен mkvmerge для подмены дорожек в MKV '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("Tool", "mkvmerge").With("InputName", LogProps.FileName(filePath)).With("Container", "mkv"));
+
+                var mkvInputs = PrepareMkvInputs(filePath, structure.Tracks, replacements, out var extraArgs, out int replacedCount);
+
+                if (replacedCount == 0)
+                {
+                    return BuildNoEffectiveReplacementsResult(filePath, results, progressCallback, fileIndex, totalCount, context);
+                }
+
+                success = await RunMkvmergeBuildAsync(
+                    finalOutputFile,
+                    mkvInputs,
+                    extraArgs,
+                    progressCallback,
+                    fileIndex,
+                    totalCount,
+                    cts.Token);
+            }
+        }
+        catch (Exception ex)
+        {
+            string runErr = $"Критическая ошибка при сборке для '{stem}'";
+            _logService.Write("script.stream_replacement.build_failed", LogLevel.Error, LogStatus.Failed, $"Сборка с подменой дорожек для '{LogProps.FileName(filePath)}' не выполнена", ex, Name, properties: LogProps.Create("ErrorCode", "STREAM_REPLACEMENT_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
+            results.Add(runErr);
+        }
+        finally
+        {
+            cts.Cancel();
+            await cancelMonitorTask;
+        }
+
+        // 5. Обработка отмены пользователем
+        if (IsCancelled)
+        {
+            return BuildCancelledResult(finalOutputFile, results, context);
+        }
+
+        // 6. Итог сборки, замена или удаление исходника
+        bool overwriteSource = GetSettingValue(settings, "overwrite_source", false);
+        bool deleteSource = GetSettingValue(settings, "delete_source", false);
+        var (sourceReplaced, outcomeFailure) = await HandleOutcomeAsync(
+            filePath,
+            finalOutputFile,
+            stem,
+            success,
+            overwriteSource,
+            deleteSource,
+            results,
+            progressCallback,
+            fileIndex,
+            totalCount,
+            context);
+        if (outcomeFailure is not null)
+        {
+            return outcomeFailure;
+        }
+
+        // 7. Итоговый статус выполнения строится по фактическому наличию файлов
+        return BuildFinalResult(
+            context,
+            results,
+            filePath,
+            finalOutputFile,
+            success,
+            overwriteSource,
+            deleteSource,
+            sourceReplaced);
+    }
+
+    /// <summary>
+    /// Разбирает назначения замен для текущего файла в типизированный словарь.
+    /// </summary>
+    /// <param name="settings">Настройки скрипта.</param>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <returns>Словарь «ID дорожки в исходнике → файл-замена».</returns>
+    private Dictionary<int, ReplacementInfo> ParseReplacements(Dictionary<string, object> settings, string filePath)
+    {
         var rawReplacements = GetSettingValue<Dictionary<string, object>?>(settings, "replacements", null);
 
         var replacements = new Dictionary<int, ReplacementInfo>();
@@ -131,19 +292,57 @@ public sealed class StreamReplacementScript : AbstractScript
             }
         }
 
-        if (replacements.Count == 0)
-        {
-            string err = $"❌ Ошибка: не назначено ни одной замены для подмены дорожек в файле '{Path.GetFileName(filePath)}'.";
-            _logService.Write("script.stream_replacement.failed", LogLevel.Error, LogStatus.Failed, err, source: Name, properties: LogProps.Create("ErrorCode", "STREAM_REPLACEMENT_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
-            progressCallback(fileIndex, totalCount, "Ошибка: нет замен", 0.0);
-            results.Add(err);
-            return ExecutionResult.Failed(
-                context,
-                results,
-                errorCode: "no-replacements");
-        }
+        return replacements;
+    }
 
-        // 2. Зондируем структуру исходного файла
+    /// <summary>
+    /// Строит итог отказа, когда для файла не назначено ни одной замены.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <returns>Итог отказа по отсутствию назначенных замен.</returns>
+    private ExecutionResult BuildNoReplacementsResult(
+        string filePath,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
+        string err = $"❌ Ошибка: не назначено ни одной замены для подмены дорожек в файле '{Path.GetFileName(filePath)}'.";
+        _logService.Write("script.stream_replacement.failed", LogLevel.Error, LogStatus.Failed, err, source: Name, properties: LogProps.Create("ErrorCode", "STREAM_REPLACEMENT_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
+        progressCallback(fileIndex, totalCount, "Ошибка: нет замен", 0.0);
+        results.Add(err);
+        return ExecutionResult.Failed(
+            context,
+            results,
+            errorCode: "no-replacements");
+    }
+
+    /// <summary>
+    /// Зондирует структуру файла и превращает сбой зондирования в готовый итог выполнения.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <param name="cancellationToken">Токен отмены.</param>
+    /// <returns>Структура файла либо готовый итог ошибки, если зондирование не удалось.</returns>
+    private async Task<(MediaStructure? Structure, ExecutionResult? Failure)> ProbeStructureAsync(
+        string filePath,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context,
+        CancellationToken cancellationToken)
+    {
         MediaStructure? structure;
         try
         {
@@ -155,12 +354,12 @@ public sealed class StreamReplacementScript : AbstractScript
             _logService.Write("script.stream_replacement.probe_failed", LogLevel.Warning, LogStatus.Skipped, $"Метаданные файла '{LogProps.FileName(filePath)}' не прочитаны, подмена дорожек пропущена", ex, Name, properties: LogProps.Create("ErrorCode", "PROBE_FAILED").With("InputName", LogProps.FileName(filePath)));
             progressCallback(fileIndex, totalCount, "Ошибка ffprobe", 0.0);
             results.Add(probeErr);
-            return ExecutionResult.FromException(
+            return (null, ExecutionResult.FromException(
                 context,
                 ex,
                 results,
                 errorCode: "probe-failed",
-                cleanupState: CleanupState.NotStarted);
+                cleanupState: CleanupState.NotStarted));
         }
 
         if (structure == null)
@@ -169,147 +368,230 @@ public sealed class StreamReplacementScript : AbstractScript
             _logService.Write("script.stream_replacement.failed", LogLevel.Error, LogStatus.Failed, err, source: Name, properties: LogProps.Create("ErrorCode", "STREAM_REPLACEMENT_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
             progressCallback(fileIndex, totalCount, "Ошибка ffprobe", 0.0);
             results.Add(err);
-            return ExecutionResult.Failed(
+            return (null, ExecutionResult.Failed(
                 context,
                 results,
                 errorCode: "probe-empty",
-                retryable: true);
+                retryable: true));
         }
 
-        string ext = Path.GetExtension(filePath).ToLowerInvariant();
-        bool isMp4 = ext == ".mp4";
+        return (structure, null);
+    }
+
+    /// <summary>
+    /// Вычисляет безопасный путь результата в каталоге, заданном пользователем или рядом с исходником.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="outputPath">Каталог, заданный пользователем (может быть пустым).</param>
+    /// <param name="ext">Расширение результата (совпадает с исходным контейнером).</param>
+    /// <param name="settings">Настройки скрипта для безопасного имени.</param>
+    /// <returns>Безопасный путь результата.</returns>
+    private string ResolveOutputFilePath(
+        string filePath,
+        string? outputPath,
+        string ext,
+        Dictionary<string, object> settings)
+    {
         string targetDir = string.IsNullOrEmpty(outputPath)
             ? Path.GetDirectoryName(filePath) ?? AppContext.BaseDirectory
             : outputPath;
 
         string stem = Path.GetFileNameWithoutExtension(filePath);
         string targetFile = Path.Combine(targetDir, $"{stem}{ext}");
-        string finalOutputFile = GetSafeOutputPath(filePath, targetFile, settings);
+        return GetSafeOutputPath(filePath, targetFile, settings);
+    }
 
-        bool overwrite = _settingsManager.GetSetting("General", "OverwriteExisting", false);
-        if (File.Exists(finalOutputFile) && !overwrite)
+    /// <summary>
+    /// Проверяет, что готовый результат уже существует и перезапись запрещена,
+    /// и возвращает итог пропуска либо null, если обработку нужно продолжить.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="finalOutputFile">Путь результата.</param>
+    /// <param name="overwrite">Разрешена ли перезапись существующего результата.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <returns>Итог пропуска либо null.</returns>
+    private ExecutionResult? BuildSkipResultIfExists(
+        string filePath,
+        string finalOutputFile,
+        bool overwrite,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
+        if (!File.Exists(finalOutputFile) || overwrite)
         {
-            string skipExist = $"⏭ ПРОПУСК (файл существует): {Path.GetFileName(finalOutputFile)}";
-            _logService.Write("script.stream_replacement.output_exists", LogLevel.Info, LogStatus.Skipped, skipExist, source: Name, properties: LogProps.Create("OutputName", LogProps.FileName(filePath)).With("ArtifactExists", true));
-            progressCallback(fileIndex, totalCount, $"Пропущен (существует): {Path.GetFileName(finalOutputFile)}", 100.0);
-            results.Add(skipExist);
-            return ExecutionResult.Skipped(
-                context,
-                results,
-                errorCode: "output-exists",
-                outputFile: finalOutputFile,
-                outputExists: true);
+            return null;
         }
 
-        progressCallback(fileIndex, totalCount, $"Сборка {stem}...", 0.0);
+        string skipExist = $"⏭ ПРОПУСК (файл существует): {Path.GetFileName(finalOutputFile)}";
+        _logService.Write("script.stream_replacement.output_exists", LogLevel.Info, LogStatus.Skipped, skipExist, source: Name, properties: LogProps.Create("OutputName", LogProps.FileName(filePath)).With("ArtifactExists", true));
+        progressCallback(fileIndex, totalCount, $"Пропущен (существует): {Path.GetFileName(finalOutputFile)}", 100.0);
+        results.Add(skipExist);
+        return ExecutionResult.Skipped(
+            context,
+            results,
+            errorCode: "output-exists",
+            outputFile: finalOutputFile,
+            outputExists: true);
+    }
 
-        using var cts = CreateLinkedCancellationSource(cancellationToken);
-        var cancelMonitorTask = Task.Run(async () =>
-        {
-            while (!IsCancelled && !cts.IsCancellationRequested)
+    /// <summary>
+    /// Строит итог отказа, когда ни одна назначенная замена не попала в финальную команду.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <returns>Итог отказа по неэффективным заменам.</returns>
+    private ExecutionResult BuildNoEffectiveReplacementsResult(
+        string filePath,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
+        string err = $"❌ Ошибка: ни одна из назначенных замен не была передана в финальную команду для '{Path.GetFileName(filePath)}'.";
+        _logService.Write("script.stream_replacement.failed", LogLevel.Error, LogStatus.Failed, err, source: Name, properties: LogProps.Create("ErrorCode", "STREAM_REPLACEMENT_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
+        progressCallback(fileIndex, totalCount, "Ошибка: 0 замен", 0.0);
+        results.Add(err);
+        return ExecutionResult.Failed(
+            context,
+            results,
+            errorCode: "no-effective-replacements");
+    }
+
+    /// <summary>
+    /// Запускает FFmpeg для сборки MP4 с подменой дорожек и возвращает результат процесса.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="finalOutputFile">Путь результата.</param>
+    /// <param name="ffmpegArgs">Дополнительные аргументы FFmpeg.</param>
+    /// <param name="overwrite">Разрешена ли перезапись существующего результата.</param>
+    /// <param name="totalDuration">Длительность исходного файла для расчёта прогресса.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="cancellationToken">Токен отмены.</param>
+    /// <returns>Результат процесса FFmpeg.</returns>
+    private async Task<ProcessResult?> RunFfmpegBuildAsync(
+        string filePath,
+        string finalOutputFile,
+        List<string> ffmpegArgs,
+        bool overwrite,
+        double totalDuration,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        CancellationToken cancellationToken)
+    {
+        return await _ffmpegRunner.RunAsync(
+            inputPath: filePath,
+            outputPath: finalOutputFile,
+            extraArgs: ffmpegArgs,
+            overwrite: overwrite,
+            totalDuration: totalDuration,
+            onProgress: progress =>
             {
-                await Task.Delay(100);
-            }
-            if (IsCancelled)
+                progressCallback(fileIndex, totalCount, $"Сборка MP4 | {progress.Percent:F1}% | Скорость: {(progress.Speed.HasValue ? $"{progress.Speed.Value:F1}x" : "н/д")}", progress.Percent, progress.Fps, progress.Bitrate);
+            },
+            cancellationToken: cancellationToken
+        );
+    }
+
+    /// <summary>
+    /// Запускает mkvmerge для сборки MKV с подменой дорожек и возвращает результат процесса.
+    /// </summary>
+    /// <param name="finalOutputFile">Путь результата.</param>
+    /// <param name="mkvInputs">Входные источники mkvmerge.</param>
+    /// <param name="extraArgs">Дополнительные аргументы mkvmerge.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="cancellationToken">Токен отмены.</param>
+    /// <returns>Результат процесса mkvmerge.</returns>
+    private async Task<ProcessResult?> RunMkvmergeBuildAsync(
+        string finalOutputFile,
+        List<MkvInputSource> mkvInputs,
+        List<string> extraArgs,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        CancellationToken cancellationToken)
+    {
+        return await _mkvmergeRunner.RunAsync(
+            outputPath: finalOutputFile,
+            inputs: mkvInputs,
+            extraArgs: extraArgs,
+            onProgress: progress =>
             {
-                cts.Cancel();
-            }
-        });
+                progressCallback(fileIndex, totalCount, $"Сборка MKV | {progress:F1}%", progress);
+            },
+            cancellationToken: cancellationToken
+        );
+    }
 
-        ProcessResult? success = null;
-        try
-        {
-            if (isMp4)
-            {
-                _logService.Write("script.stream_replacement.ffmpeg_started", LogLevel.Debug, LogStatus.Running, $"Запущен FFmpeg для подмены дорожек в MP4 '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("Tool", "ffmpeg").With("InputName", LogProps.FileName(filePath)).With("Container", "mp4"));
+    /// <summary>
+    /// Возвращает итог отмены: удаляет недописанный результат и логирует отмену.
+    /// </summary>
+    /// <param name="finalOutputFile">Путь результата.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <returns>Итог отмены обработки.</returns>
+    private ExecutionResult BuildCancelledResult(
+        string finalOutputFile,
+        List<string> results,
+        ExecutionContext context)
+    {
+        CleanupIfCancelled(finalOutputFile);
+        string cancelMsg = $"⚠ Обработка отменена пользователем: {Path.GetFileName(finalOutputFile)}";
+        _logService.Write("script.stream_replacement.cancelled", LogLevel.Info, LogStatus.Cancelled, cancelMsg, source: Name, properties: LogProps.Create("Reason", "UserRequested").With("CleanupState", "NotStarted"));
+        results.Add(cancelMsg);
+        return ExecutionResult.Cancelled(
+            context,
+            results,
+            errorCode: "cancelled",
+            outputFile: finalOutputFile,
+            outputExists: File.Exists(finalOutputFile),
+            cleanupState: CleanupState.Completed);
+    }
 
-                var ffmpegArgs = PrepareMp4Args(structure.Tracks, replacements, out int replacedCount);
-
-                if (replacedCount == 0)
-                {
-                    string err = $"❌ Ошибка: ни одна из назначенных замен не была передана в финальную команду для '{Path.GetFileName(filePath)}'.";
-                    _logService.Write("script.stream_replacement.failed", LogLevel.Error, LogStatus.Failed, err, source: Name, properties: LogProps.Create("ErrorCode", "STREAM_REPLACEMENT_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
-                    progressCallback(fileIndex, totalCount, "Ошибка: 0 замен", 0.0);
-                    results.Add(err);
-                    return ExecutionResult.Failed(
-                        context,
-                        results,
-                        errorCode: "no-effective-replacements");
-                }
-
-                success = await _ffmpegRunner.RunAsync(
-                    inputPath: filePath,
-                    outputPath: finalOutputFile,
-                    extraArgs: ffmpegArgs,
-                    overwrite: overwrite,
-                    totalDuration: structure.Duration,
-                    onProgress: progress =>
-                    {
-                        progressCallback(fileIndex, totalCount, $"Сборка MP4 | {progress.Percent:F1}% | Скорость: {(progress.Speed.HasValue ? $"{progress.Speed.Value:F1}x" : "н/д")}", progress.Percent, progress.Fps, progress.Bitrate);
-                    },
-                    cancellationToken: cts.Token
-                );
-            }
-            else
-            {
-                _logService.Write("script.stream_replacement.mkvmerge_started", LogLevel.Debug, LogStatus.Running, $"Запущен mkvmerge для подмены дорожек в MKV '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("Tool", "mkvmerge").With("InputName", LogProps.FileName(filePath)).With("Container", "mkv"));
-
-                var mkvInputs = PrepareMkvInputs(filePath, structure.Tracks, replacements, out var extraArgs, out int replacedCount);
-
-                if (replacedCount == 0)
-                {
-                    string err = $"❌ Ошибка: ни одна из назначенных замен не была передана в финальную команду для '{Path.GetFileName(filePath)}'.";
-                    _logService.Write("script.stream_replacement.failed", LogLevel.Error, LogStatus.Failed, err, source: Name, properties: LogProps.Create("ErrorCode", "STREAM_REPLACEMENT_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
-                    progressCallback(fileIndex, totalCount, "Ошибка: 0 замен", 0.0);
-                    results.Add(err);
-                    return ExecutionResult.Failed(
-                        context,
-                        results,
-                        errorCode: "no-effective-replacements");
-                }
-
-                success = await _mkvmergeRunner.RunAsync(
-                    outputPath: finalOutputFile,
-                    inputs: mkvInputs,
-                    extraArgs: extraArgs,
-                    onProgress: progress =>
-                    {
-                        progressCallback(fileIndex, totalCount, $"Сборка MKV | {progress:F1}%", progress);
-                    },
-                    cancellationToken: cts.Token
-                );
-            }
-        }
-        catch (Exception ex)
-        {
-            string runErr = $"Критическая ошибка при сборке для '{stem}'";
-            _logService.Write("script.stream_replacement.build_failed", LogLevel.Error, LogStatus.Failed, $"Сборка с подменой дорожек для '{LogProps.FileName(filePath)}' не выполнена", ex, Name, properties: LogProps.Create("ErrorCode", "STREAM_REPLACEMENT_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
-            results.Add(runErr);
-        }
-        finally
-        {
-            cts.Cancel();
-            await cancelMonitorTask;
-        }
-
-        // 4. Обработка результатов завершения
-        if (IsCancelled)
-        {
-            CleanupIfCancelled(finalOutputFile);
-            string cancelMsg = $"⚠ Обработка отменена пользователем: {Path.GetFileName(finalOutputFile)}";
-            _logService.Write("script.stream_replacement.cancelled", LogLevel.Info, LogStatus.Cancelled, cancelMsg, source: Name, properties: LogProps.Create("Reason", "UserRequested").With("CleanupState", "NotStarted"));
-            results.Add(cancelMsg);
-            return ExecutionResult.Cancelled(
-                context,
-                results,
-                errorCode: "cancelled",
-                outputFile: finalOutputFile,
-                outputExists: File.Exists(finalOutputFile),
-                cleanupState: CleanupState.Completed);
-        }
-
-        bool overwriteSource = GetSettingValue(settings, "overwrite_source", false);
-        bool deleteSource = GetSettingValue(settings, "delete_source", false);
+    /// <summary>
+    /// Логирует итог сборки и применяет политику исходника: замена результатом либо удаление оригинала.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="finalOutputFile">Путь результата.</param>
+    /// <param name="stem">Имя исходного файла без расширения для сообщений.</param>
+    /// <param name="success">Результат процесса сборки.</param>
+    /// <param name="overwriteSource">Заменять ли исходник готовым результатом.</param>
+    /// <param name="deleteSource">Удалять ли оригинал после успешной обработки.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <returns>Признак замены исходника и, при исключении, готовый итог ошибки.</returns>
+    private async Task<(bool SourceReplaced, ExecutionResult? Failure)> HandleOutcomeAsync(
+        string filePath,
+        string finalOutputFile,
+        string stem,
+        ProcessResult? success,
+        bool overwriteSource,
+        bool deleteSource,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
         bool sourceReplaced = false;
 
         try
@@ -344,16 +626,41 @@ public sealed class StreamReplacementScript : AbstractScript
             string errorMsg = $"❌ Ошибка выполнения скрипта для {Path.GetFileName(filePath)}";
             results.Add(errorMsg);
             _logService.Write("script.stream_replacement.failed", LogLevel.Error, LogStatus.Failed, $"Подмена дорожек для '{stem}' не выполнена", ex, Name, properties: LogProps.Create("ErrorCode", "STREAM_REPLACEMENT_FAILED").With("Retryable", true));
-            return ExecutionResult.FromException(
+            return (sourceReplaced, ExecutionResult.FromException(
                 context,
                 ex,
                 results,
                 errorCode: "replacement-exception",
                 outputFile: finalOutputFile,
                 outputExists: File.Exists(finalOutputFile),
-                cleanupState: CleanupState.Completed);
+                cleanupState: CleanupState.Completed));
         }
 
+        return (sourceReplaced, null);
+    }
+
+    /// <summary>
+    /// Строит итоговый статус выполнения по фактическому наличию результата и исходника.
+    /// </summary>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="finalOutputFile">Путь результата.</param>
+    /// <param name="success">Результат процесса сборки.</param>
+    /// <param name="overwriteSource">Заменять ли исходник готовым результатом.</param>
+    /// <param name="deleteSource">Удалять ли оригинал после успешной обработки.</param>
+    /// <param name="sourceReplaced">Признак того, что исходник уже заменён готовым результатом.</param>
+    /// <returns>Итог выполнения для одного файла.</returns>
+    private ExecutionResult BuildFinalResult(
+        ExecutionContext context,
+        List<string> results,
+        string filePath,
+        string finalOutputFile,
+        ProcessResult? success,
+        bool overwriteSource,
+        bool deleteSource,
+        bool sourceReplaced)
+    {
         if (sourceReplaced)
         {
             return ExecutionResult.Succeeded(
