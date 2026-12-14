@@ -1566,448 +1566,27 @@ public class DependencyManager : IDependencyManager
         try
         {
             // 1. Асинхронное скачивание архива
-            string downloadUrl = !string.IsNullOrEmpty(dep.CustomDownloadUrl)
-                ? dep.CustomDownloadUrl
-                : $"{DepsBaseUrl}/{dep.ArchiveName}";
-
-            // Для компонентов Whisper без пина хеша динамически получаем актуальный URL
-            // релиза с бинарными сборками, если доступен. Записи с заданным Sha256 качают
-            // строго pinned-URL из реестра (ишью 84: детерминизм и проверяемость поставки).
-            if (key.StartsWith("whisper_", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(dep.Sha256))
+            string downloadUrl = await ResolveDownloadUrlAsync(key, dep);
+            await DownloadArchiveAsync(key, dep, downloadUrl, tempArchivePath);
+            if (!VerifyArchiveHash(key, dep, tempArchivePath))
             {
-                string resolvedUrl = await ResolveWhisperDownloadUrlAsync(key, dep.ArchiveName, downloadUrl);
-                if (!string.IsNullOrEmpty(resolvedUrl))
-                {
-                    downloadUrl = resolvedUrl;
-                }
+                return;
             }
 
-            _logService.Write(
-                "dependency.download_started",
-                LogLevel.Info,
-                LogStatus.Running,
-                $"Начало скачивания архива зависимости '{key}'",
-                null,
-                "DependencyManager",
-                properties: new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["Key"] = key,
-                    ["Stage"] = "download",
-                    ["HostLabel"] = SafeHostLabel(downloadUrl),
-                    ["FileName"] = dep.ArchiveName
-                });
-            var downloadToken = _activeDownloads[key].Token;
-            using (var response = await _httpClient.GetAsync(new Uri(downloadUrl), HttpCompletionOption.ResponseHeadersRead, downloadToken))
+            // 2. Распаковка архива
+            string? destinationFolder = PrepareDestinationFolder(key, dep);
+            if (destinationFolder == null)
             {
-                response.EnsureSuccessStatusCode();
-                long? totalBytes = response.Content.Headers.ContentLength;
-
-                using (var contentStream = await response.Content.ReadAsStreamAsync(downloadToken))
-                using (var fileStream = new FileStream(tempArchivePath, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true))
-                {
-                    var buffer = new byte[8192];
-                    long totalRead = 0;
-                    int bytesRead;
-                    var stopwatch = Stopwatch.StartNew();
-                    long lastBytesRead = 0;
-                    var lastSpeedUpdate = DateTime.UtcNow;
-                    // Троттлинг источника прогресса (ишью 141): событие уходит только при смене
-                    // процента и не чаще окна; кэш _downloadProgress обновляется всегда.
-                    int lastFiredProgressPercent = -1;
-                    int lastFiredProgressTick = Environment.TickCount;
-
-                    var token = downloadToken;
-
-                    while ((bytesRead = await contentStream.ReadAsync(buffer, token)) != 0)
-                    {
-                        token.ThrowIfCancellationRequested();
-
-                        await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead), token);
-                        totalRead += bytesRead;
-
-                        // Расчет и отправка прогресса скачивания
-                        if (totalBytes.HasValue && totalBytes.Value > 0)
-                        {
-                            int pct = (int)((totalRead * 100) / totalBytes.Value);
-                            lock (_downloadProgress)
-                            {
-                                _downloadProgress[key] = pct;
-                            }
-
-                            // Временное окно поверх дедупликации: событие при смене процента
-                            // и не чаще раза в 100 мс; финальные 100% уходят всегда.
-                            // Дедупликация и второе окно живут в DependencySetupViewModel.
-                            if (pct != lastFiredProgressPercent
-                                && (pct >= 100 || unchecked(Environment.TickCount - lastFiredProgressTick) >= ProgressEventThrottleMs))
-                            {
-                                lastFiredProgressPercent = pct;
-                                lastFiredProgressTick = Environment.TickCount;
-                                ProgressChanged?.Invoke(key, pct);
-                            }
-                        }
-
-                        // Расчет и отправка скорости скачивания раз в секунду
-                        var now = DateTime.UtcNow;
-                        double elapsedSeconds = (now - lastSpeedUpdate).TotalSeconds;
-                        if (elapsedSeconds >= 1.0)
-                        {
-                            long bytesDelta = totalRead - lastBytesRead;
-                            double speedBytesPerSec = bytesDelta / elapsedSeconds;
-                            string formattedSpeed = FormatSpeed(speedBytesPerSec);
-                            lock (_downloadSpeed)
-                            {
-                                _downloadSpeed[key] = formattedSpeed;
-                            }
-                            SpeedUpdated?.Invoke(key, formattedSpeed);
-
-                            lastBytesRead = totalRead;
-                            lastSpeedUpdate = now;
-                        }
-                    }
-                }
-            }
-
-            _logService.Write(
-                "dependency.download_completed",
-                LogLevel.Info,
-                LogStatus.Succeeded,
-                $"Файл/архив '{dep.ArchiveName}' успешно скачан на диск",
-                null,
-                "DependencyManager",
-                properties: new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["Key"] = key,
-                    ["Stage"] = "download",
-                    ["FileName"] = dep.ArchiveName
-                });
-
-            // Сверка целостности до распаковки и запуска: подмена детектируется здесь,
-            // отбракованный файл удаляется и установка прерывается с понятной ошибкой.
-            if (!string.IsNullOrWhiteSpace(dep.Sha256))
-            {
-                try
-                {
-                    FileIntegrity.VerifySha256(tempArchivePath, dep.Sha256);
-                    _logService.Write(
-                        "dependency.hash.verified",
-                        LogLevel.Debug,
-                        LogStatus.Succeeded,
-                        "Контрольная сумма скачанного файла совпала с ожидаемой",
-                        source: SourceName,
-                        properties: LogProps
-                            .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                            .With("FileName", LogProps.FileName(dep.ArchiveName))
-                            .With("Fingerprint", LogProps.Fingerprint(dep.Sha256)));
-                }
-                catch (Exception ex) when (ex is InvalidDataException || ex is FileNotFoundException || ex is IOException || ex is UnauthorizedAccessException)
-                {
-                    try
-                    {
-                        if (File.Exists(tempArchivePath))
-                        {
-                            File.Delete(tempArchivePath);
-                        }
-                    }
-                    catch { /* Игнорируем ошибки удаления отбракованного файла */ }
-                    SetStatus(key, DependencyStatus.Error);
-                    _logService.Write(
-                        "dependency.hash.mismatch",
-                        LogLevel.Error,
-                        LogStatus.Failed,
-                        "Скачанный файл не прошёл проверку целостности и удалён, установка прервана",
-                        ex,
-                        SourceName,
-                        properties: LogProps
-                            .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                            .With("FileName", LogProps.FileName(dep.ArchiveName))
-                            .With("ErrorCode", "DEPENDENCY_HASH_MISMATCH"));
-                    InstallFinished?.Invoke(key, false, "Скачанный файл не прошёл проверку целостности (хеш SHA-256 не совпал). Файл удалён, повторите попытку позже.");
-                    return;
-                }
-            }
-            else
-            {
-                _logService.Write(
-                    "dependency.hash.skipped",
-                    LogLevel.Warning,
-                    LogStatus.Skipped,
-                    "Для зависимости не задан ожидаемый хеш, проверка целостности пропущена",
-                    source: SourceName,
-                    properties: LogProps
-                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                        .With("FileName", LogProps.FileName(dep.ArchiveName))
-                        .With("Reason", "HashNotPinned"));
-            }
-
-            string destinationFolder = Path.Combine(BinDir, dep.Subfolder);
-
-            // Гарантируем наличие целевых папок и очистку от старых файлов перед новой распаковкой
-            try
-            {
-                if (Directory.Exists(destinationFolder))
-                {
-                    // Если папка уже существовала, очищаем её содержимое перед установкой/обновлением,
-                    // чтобы исключить дублирование и накопление устаревших файлов
-                    try
-                    {
-                        var di = new DirectoryInfo(destinationFolder);
-                        foreach (var file in di.GetFiles())
-                        {
-                            try { file.Delete(); } catch { /* Игнорируем заблокированные файлы */ }
-                        }
-                        foreach (var dir in di.GetDirectories())
-                        {
-                            try { dir.Delete(true); } catch { /* Игнорируем вложенные каталоги с блокировками */ }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _logService.Write(
-                            "dependency.precleanup_failed",
-                            LogLevel.Warning,
-                            LogStatus.PartiallySucceeded,
-                            "Предупреждение при предварительной очистке папки установки зависимости",
-                            ex,
-                            "DependencyManager",
-                            properties: new Dictionary<string, object?>(StringComparer.Ordinal)
-                            {
-                                ["Key"] = key,
-                                ["Stage"] = "precleanup",
-                                ["ErrorCode"] = "precleanup-failed"
-                            });
-                    }
-                }
-                else
-                {
-                    Directory.CreateDirectory(destinationFolder);
-                }
-            }
-            catch (UnauthorizedAccessException ex)
-            {
-                SetStatus(key, DependencyStatus.Error);
-                string errMsg = $"Нет прав доступа для создания папки установки зависимости '{dep.DisplayName}'. " +
-                    "Это может быть связано с ограничениями MSIX или прав пользователя. " +
-                    "Убедитесь, что приложение запущено от правильного пользователя.";
-                _logService.Write(
-                    "dependency.access_denied",
-                    LogLevel.Error,
-                    LogStatus.Failed,
-                    $"Ошибка доступа при распаковке/установке '{dep.DisplayName}'",
-                    ex,
-                    "DependencyManager",
-                    properties: LogProps
-                        .Create("Key", LogRedactor.CompactSafeToken(key))
-                        .With("Group", dep.DisplayName)
-                        .With("ErrorCode", "DEPENDENCY_INSTALL_ACCESS_DENIED"));
-                InstallFinished?.Invoke(key, false, errMsg);
                 return;
             }
 
             var cancellationToken = _activeDownloads[key].Token;
-
-            if (dep.IsRawExecutable)
-            {
-                _logService.Write(
-                    "dependency.install.binary_copy_started",
-                    LogLevel.Debug,
-                    LogStatus.Running,
-                    "Исполняемый файл зависимости копируется в целевую папку",
-                    source: SourceName,
-                    properties: LogProps
-                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                        .With("FileName", LogProps.FileName(destinationFolder)));
-                string targetPath = Path.Combine(destinationFolder, dep.VerifyBinary);
-                if (File.Exists(targetPath))
-                {
-                    try { File.Delete(targetPath); } catch { /* Игнорируем ошибки удаления старого файла */ }
-                }
-                File.Move(tempArchivePath, targetPath, true);
-                _logService.Write(
-                    "dependency.install.binary_copied",
-                    LogLevel.Debug,
-                    LogStatus.Succeeded,
-                    "Исполняемый файл зависимости скопирован в целевую папку",
-                    source: SourceName,
-                    properties: LogProps
-                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                        .With("FileName", dep.VerifyBinary));
-            }
-            else
-            {
-                // 2. Распаковка архива
-                SetStatus(key, DependencyStatus.Extracting);
-                _logService.Write(
-                    "dependency.install.archive_extract_started",
-                    LogLevel.Debug,
-                    LogStatus.Running,
-                    "Начата распаковка архива зависимости",
-                    source: SourceName,
-                    properties: LogProps
-                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                        .With("FileName", LogProps.FileName(dep.ArchiveName)));
-                await _archiveExtractor.ExtractAsync(dep, tempArchivePath, destinationFolder, cancellationToken);
-                _logService.Write(
-                    "dependency.install.archive_extract_completed",
-                    LogLevel.Debug,
-                    LogStatus.Succeeded,
-                    "Архив зависимости распакован",
-                    source: SourceName,
-                    properties: LogProps
-                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                        .With("FileName", LogProps.FileName(dep.ArchiveName)));
-            }
-
-            // Если устанавливаем декодеры eac3to, нужно запустить тихую установку с повышением прав
-            if (key.Equals("eac3to_decoders", StringComparison.OrdinalIgnoreCase))
-            {
-                string setupPath = Path.Combine(destinationFolder, dep.VerifyBinary);
-                if (File.Exists(setupPath))
-                {
-                    _logService.Write(
-                        "dependency.eac3to_decoders.setup_started",
-                        LogLevel.Debug,
-                        LogStatus.Running,
-                        "Запущен тихий установщик декодеров eac3to с повышением прав",
-                        source: SourceName,
-                        properties: LogProps
-                            .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                            .With("FileName", LogProps.FileName(setupPath))
-                            .With("IsAdmin", true));
-                    // Ишью 84: повышение прав здесь обосновано и сохранено осознанно.
-                    // Официальный установщик декодеров пишет DirectShow-фильтры в System32/SysWOW64
-                    // и разделы HKLM — без администратора установка невозможна. Запуск строго
-                    // по явному действию пользователя на странице «Компоненты», событие логируется
-                    // с IsAdmin. Целостность архива перед запуском уже сверена по Sha256 выше.
-                    var startInfo = new ProcessStartInfo
-                    {
-                        FileName = setupPath,
-                        Arguments = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
-                        UseShellExecute = true,
-                        Verb = "runas"
-                    };
-
-                    try
-                    {
-                        using var process = Process.Start(startInfo);
-                        if (process != null)
-                        {
-                            _logService.Write(
-                                "dependency.eac3to_decoders.setup_waiting",
-                                LogLevel.Debug,
-                                LogStatus.Running,
-                                "Ожидание завершения установщика декодеров eac3to",
-                                source: SourceName,
-                                properties: LogProps.Create("Key", LogRedactor.CompactSafeToken(dep.Key)));
-                            await process.WaitForExitAsync(cancellationToken);
-                            _logService.Write(
-                                "dependency.eac3to_decoders.setup_completed",
-                                LogLevel.Debug,
-                                LogStatus.Succeeded,
-                                "Установщик декодеров eac3to завершил работу",
-                                source: SourceName,
-                                properties: LogProps
-                                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                                    .With("ExitCode", process.ExitCode));
-                        }
-                        else
-                        {
-                            throw new InvalidOperationException("Не удалось инициализировать процесс установщика декодеров.");
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _logService.Write(
-                            "dependency.eac3to_installer_failed",
-                            LogLevel.Error,
-                            LogStatus.Failed,
-                            "Ошибка при выполнении тихого установщика декодеров eac3to",
-                            ex,
-                            "DependencyManager",
-                            properties: LogProps
-                                .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                                .With("Tool", "eac3to_decoders")
-                                .With("ErrorCode", "EAC3TO_SETUP_FAILED"));
-                        throw new InvalidOperationException("Не удалось выполнить тихий установщик декодеров eac3to.", ex);
-                    }
-                }
-                else
-                {
-                    string missingSetupErr = $"Файл установщика декодеров '{setupPath}' не найден после распаковки архива.";
-                    _logService.Write(
-                        "dependency.eac3to_decoders.setup_missing",
-                        LogLevel.Error,
-                        LogStatus.Failed,
-                        "Файл установщика декодеров eac3to не найден",
-                        source: SourceName,
-                        properties: LogProps
-                            .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                            .With("FileName", LogProps.FileName(setupPath))
-                            .With("ErrorCode", "EAC3TO_SETUP_MISSING"));
-                    throw new FileNotFoundException(missingSetupErr);
-                }
-            }
+            await UnpackArchiveAsync(key, dep, tempArchivePath, destinationFolder, cancellationToken);
+            // Декодеры eac3to ставятся их же тихим установщиком с повышением прав
+            await InstallEac3toDecodersAsync(key, dep, destinationFolder, cancellationToken);
 
             // 3. Верификация установки
-            RefreshAllStatuses();
-            if (IsInstalled(key))
-            {
-                lock (_cachedVersions)
-                {
-                    _cachedVersions.Remove(key);
-                    if (key.Equals("ffmpeg", StringComparison.OrdinalIgnoreCase))
-                    {
-                        _cachedVersions.Remove("qaac");
-                    }
-                }
-                InvalidatePersistentCachedVersion(key);
-                if (key.Equals("ffmpeg", StringComparison.OrdinalIgnoreCase))
-                {
-                    InvalidatePersistentCachedVersion("qaac");
-                }
-                lock (_updatesAvailable)
-                {
-                    _updatesAvailable[key] = false;
-                }
-                SetStatus(key, DependencyStatus.Installed);
-                _logService.Write(
-                    "dependency.install.verified",
-                    LogLevel.Info,
-                    LogStatus.Succeeded,
-                    $"Зависимость '{dep.DisplayName}' установлена и проверена",
-                    source: SourceName,
-                    properties: LogProps
-                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                        .With("Group", dep.DisplayName)
-                        .With("Verified", true));
-                InstallFinished?.Invoke(key, true, string.Empty);
-
-                // После установки FFmpeg повторно определяем аппаратные возможности (NVENC):
-                // кэш мог быть инициализирован, когда бинарник ещё отсутствовал.
-                // Интерфейс о завершении пробы уведомляет сам кэш (событие CapabilitiesInitialized),
-                // поэтому отдельное сообщение здесь не отправляется.
-                if (key.Equals("ffmpeg", StringComparison.OrdinalIgnoreCase))
-                {
-                    _hardwareCache.Invalidate();
-                    await _hardwareCache.InitializeAsync();
-                }
-            }
-            else
-            {
-                SetStatus(key, DependencyStatus.Error);
-                string err = $"Файл-маркер '{dep.VerifyBinary}' отсутствует на диске после распаковки.";
-                _logService.Write(
-                    "dependency.install.verify_failed",
-                    LogLevel.Error,
-                    LogStatus.Failed,
-                    $"Зависимость '{dep.DisplayName}' не прошла проверку после установки",
-                    source: SourceName,
-                    properties: LogProps
-                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                        .With("Group", dep.DisplayName)
-                        .With("Verified", false)
-                        .With("ErrorCode", "DEPENDENCY_VERIFY_FAILED"));
-                InstallFinished?.Invoke(key, false, err);
-            }
+            await VerifyInstallationAsync(key, dep);
         }
         catch (OperationCanceledException)
         {
@@ -2075,6 +1654,520 @@ public class DependencyManager : IDependencyManager
     }
 
     /// <summary>
+    /// Определяет адрес архива зависимости: свой адрес из реестра, адрес релиза или динамически разрешённый.
+    /// </summary>
+    /// <param name="key">Уникальный ключ зависимости.</param>
+    /// <param name="dep">Описание зависимости из реестра.</param>
+    /// <returns>Адрес, с которого скачивается архив.</returns>
+    private async Task<string> ResolveDownloadUrlAsync(string key, DependencyInfo dep)
+    {
+        string downloadUrl = !string.IsNullOrEmpty(dep.CustomDownloadUrl)
+            ? dep.CustomDownloadUrl
+            : $"{DepsBaseUrl}/{dep.ArchiveName}";
+
+        // Для компонентов Whisper без пина хеша динамически получаем актуальный URL
+        // релиза с бинарными сборками, если доступен. Записи с заданным Sha256 качают
+        // строго pinned-URL из реестра (ишью 84: детерминизм и проверяемость поставки).
+        if (key.StartsWith("whisper_", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(dep.Sha256))
+        {
+            string resolvedUrl = await ResolveWhisperDownloadUrlAsync(key, dep.ArchiveName, downloadUrl);
+            if (!string.IsNullOrEmpty(resolvedUrl))
+            {
+                downloadUrl = resolvedUrl;
+            }
+        }
+
+        return downloadUrl;
+    }
+
+    /// <summary>
+    /// Скачивает архив зависимости во временный файл, отправляя прогресс и скорость скачивания.
+    /// </summary>
+    /// <param name="key">Уникальный ключ зависимости.</param>
+    /// <param name="dep">Описание зависимости из реестра.</param>
+    /// <param name="downloadUrl">Адрес архива.</param>
+    /// <param name="tempArchivePath">Путь временного файла архива.</param>
+    private async Task DownloadArchiveAsync(string key, DependencyInfo dep, string downloadUrl, string tempArchivePath)
+    {
+        _logService.Write(
+            "dependency.download_started",
+            LogLevel.Info,
+            LogStatus.Running,
+            $"Начало скачивания архива зависимости '{key}'",
+            null,
+            "DependencyManager",
+            properties: new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["Key"] = key,
+                ["Stage"] = "download",
+                ["HostLabel"] = SafeHostLabel(downloadUrl),
+                ["FileName"] = dep.ArchiveName
+            });
+        var downloadToken = _activeDownloads[key].Token;
+        using (var response = await _httpClient.GetAsync(new Uri(downloadUrl), HttpCompletionOption.ResponseHeadersRead, downloadToken))
+        {
+            response.EnsureSuccessStatusCode();
+            long? totalBytes = response.Content.Headers.ContentLength;
+
+            using (var contentStream = await response.Content.ReadAsStreamAsync(downloadToken))
+            using (var fileStream = new FileStream(tempArchivePath, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true))
+            {
+                var buffer = new byte[8192];
+                long totalRead = 0;
+                int bytesRead;
+                var stopwatch = Stopwatch.StartNew();
+                long lastBytesRead = 0;
+                var lastSpeedUpdate = DateTime.UtcNow;
+                // Троттлинг источника прогресса (ишью 141): событие уходит только при смене
+                // процента и не чаще окна; кэш _downloadProgress обновляется всегда.
+                int lastFiredProgressPercent = -1;
+                int lastFiredProgressTick = Environment.TickCount;
+
+                var token = downloadToken;
+
+                while ((bytesRead = await contentStream.ReadAsync(buffer, token)) != 0)
+                {
+                    token.ThrowIfCancellationRequested();
+
+                    await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead), token);
+                    totalRead += bytesRead;
+
+                    // Расчет и отправка прогресса скачивания
+                    if (totalBytes.HasValue && totalBytes.Value > 0)
+                    {
+                        int pct = (int)((totalRead * 100) / totalBytes.Value);
+                        lock (_downloadProgress)
+                        {
+                            _downloadProgress[key] = pct;
+                        }
+
+                        // Временное окно поверх дедупликации: событие при смене процента
+                        // и не чаще раза в 100 мс; финальные 100% уходят всегда.
+                        // Дедупликация и второе окно живут в DependencySetupViewModel.
+                        if (pct != lastFiredProgressPercent
+                            && (pct >= 100 || unchecked(Environment.TickCount - lastFiredProgressTick) >= ProgressEventThrottleMs))
+                        {
+                            lastFiredProgressPercent = pct;
+                            lastFiredProgressTick = Environment.TickCount;
+                            ProgressChanged?.Invoke(key, pct);
+                        }
+                    }
+
+                    // Расчет и отправка скорости скачивания раз в секунду
+                    var now = DateTime.UtcNow;
+                    double elapsedSeconds = (now - lastSpeedUpdate).TotalSeconds;
+                    if (elapsedSeconds >= 1.0)
+                    {
+                        long bytesDelta = totalRead - lastBytesRead;
+                        double speedBytesPerSec = bytesDelta / elapsedSeconds;
+                        string formattedSpeed = FormatSpeed(speedBytesPerSec);
+                        lock (_downloadSpeed)
+                        {
+                            _downloadSpeed[key] = formattedSpeed;
+                        }
+                        SpeedUpdated?.Invoke(key, formattedSpeed);
+
+                        lastBytesRead = totalRead;
+                        lastSpeedUpdate = now;
+                    }
+                }
+            }
+        }
+
+        _logService.Write(
+            "dependency.download_completed",
+            LogLevel.Info,
+            LogStatus.Succeeded,
+            $"Файл/архив '{dep.ArchiveName}' успешно скачан на диск",
+            null,
+            "DependencyManager",
+            properties: new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["Key"] = key,
+                ["Stage"] = "download",
+                ["FileName"] = dep.ArchiveName
+            });
+    }
+
+    /// <summary>
+    /// Сверяет контрольную сумму скачанного архива до распаковки и запуска.
+    /// </summary>
+    /// <param name="key">Уникальный ключ зависимости.</param>
+    /// <param name="dep">Описание зависимости из реестра.</param>
+    /// <param name="tempArchivePath">Путь скачанного архива.</param>
+    /// <returns>true, если архив можно распаковывать; false — установка прервана.</returns>
+    private bool VerifyArchiveHash(string key, DependencyInfo dep, string tempArchivePath)
+    {
+        // Сверка целостности до распаковки и запуска: подмена детектируется здесь,
+        // отбракованный файл удаляется и установка прерывается с понятной ошибкой.
+        if (!string.IsNullOrWhiteSpace(dep.Sha256))
+        {
+            try
+            {
+                FileIntegrity.VerifySha256(tempArchivePath, dep.Sha256);
+                _logService.Write(
+                    "dependency.hash.verified",
+                    LogLevel.Debug,
+                    LogStatus.Succeeded,
+                    "Контрольная сумма скачанного файла совпала с ожидаемой",
+                    source: SourceName,
+                    properties: LogProps
+                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                        .With("FileName", LogProps.FileName(dep.ArchiveName))
+                        .With("Fingerprint", LogProps.Fingerprint(dep.Sha256)));
+                return true;
+            }
+            catch (Exception ex) when (ex is InvalidDataException || ex is FileNotFoundException || ex is IOException || ex is UnauthorizedAccessException)
+            {
+                try
+                {
+                    if (File.Exists(tempArchivePath))
+                    {
+                        File.Delete(tempArchivePath);
+                    }
+                }
+                catch { /* Игнорируем ошибки удаления отбракованного файла */ }
+                SetStatus(key, DependencyStatus.Error);
+                _logService.Write(
+                    "dependency.hash.mismatch",
+                    LogLevel.Error,
+                    LogStatus.Failed,
+                    "Скачанный файл не прошёл проверку целостности и удалён, установка прервана",
+                    ex,
+                    SourceName,
+                    properties: LogProps
+                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                        .With("FileName", LogProps.FileName(dep.ArchiveName))
+                        .With("ErrorCode", "DEPENDENCY_HASH_MISMATCH"));
+                InstallFinished?.Invoke(key, false, "Скачанный файл не прошёл проверку целостности (хеш SHA-256 не совпал). Файл удалён, повторите попытку позже.");
+                return false;
+            }
+        }
+        else
+        {
+            _logService.Write(
+                "dependency.hash.skipped",
+                LogLevel.Warning,
+                LogStatus.Skipped,
+                "Для зависимости не задан ожидаемый хеш, проверка целостности пропущена",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("FileName", LogProps.FileName(dep.ArchiveName))
+                    .With("Reason", "HashNotPinned"));
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Готовит папку установки: создаёт её и очищает от файлов прошлой версии.
+    /// </summary>
+    /// <param name="key">Уникальный ключ зависимости.</param>
+    /// <param name="dep">Описание зависимости из реестра.</param>
+    /// <returns>Путь папки установки либо null, если нет прав доступа.</returns>
+    private string? PrepareDestinationFolder(string key, DependencyInfo dep)
+    {
+        string destinationFolder = Path.Combine(BinDir, dep.Subfolder);
+
+        // Гарантируем наличие целевых папок и очистку от старых файлов перед новой распаковкой
+        try
+        {
+            if (Directory.Exists(destinationFolder))
+            {
+                // Если папка уже существовала, очищаем её содержимое перед установкой/обновлением,
+                // чтобы исключить дублирование и накопление устаревших файлов
+                try
+                {
+                    var di = new DirectoryInfo(destinationFolder);
+                    foreach (var file in di.GetFiles())
+                    {
+                        try { file.Delete(); } catch { /* Игнорируем заблокированные файлы */ }
+                    }
+                    foreach (var dir in di.GetDirectories())
+                    {
+                        try { dir.Delete(true); } catch { /* Игнорируем вложенные каталоги с блокировками */ }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logService.Write(
+                        "dependency.precleanup_failed",
+                        LogLevel.Warning,
+                        LogStatus.PartiallySucceeded,
+                        "Предупреждение при предварительной очистке папки установки зависимости",
+                        ex,
+                        "DependencyManager",
+                        properties: new Dictionary<string, object?>(StringComparer.Ordinal)
+                        {
+                            ["Key"] = key,
+                            ["Stage"] = "precleanup",
+                            ["ErrorCode"] = "precleanup-failed"
+                        });
+                }
+            }
+            else
+            {
+                Directory.CreateDirectory(destinationFolder);
+            }
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            SetStatus(key, DependencyStatus.Error);
+            string errMsg = $"Нет прав доступа для создания папки установки зависимости '{dep.DisplayName}'. " +
+                "Это может быть связано с ограничениями MSIX или прав пользователя. " +
+                "Убедитесь, что приложение запущено от правильного пользователя.";
+            _logService.Write(
+                "dependency.access_denied",
+                LogLevel.Error,
+                LogStatus.Failed,
+                $"Ошибка доступа при распаковке/установке '{dep.DisplayName}'",
+                ex,
+                "DependencyManager",
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(key))
+                    .With("Group", dep.DisplayName)
+                    .With("ErrorCode", "DEPENDENCY_INSTALL_ACCESS_DENIED"));
+            InstallFinished?.Invoke(key, false, errMsg);
+            return null;
+        }
+
+        return destinationFolder;
+    }
+
+    /// <summary>
+    /// Раскладывает скачанный файл по месту: копирует одиночный бинарник или распаковывает архив.
+    /// </summary>
+    /// <param name="key">Уникальный ключ зависимости.</param>
+    /// <param name="dep">Описание зависимости из реестра.</param>
+    /// <param name="tempArchivePath">Путь скачанного файла.</param>
+    /// <param name="destinationFolder">Папка установки.</param>
+    /// <param name="cancellationToken">Токен отмены установки.</param>
+    private async Task UnpackArchiveAsync(string key, DependencyInfo dep, string tempArchivePath, string destinationFolder, CancellationToken cancellationToken)
+    {
+        if (dep.IsRawExecutable)
+        {
+            _logService.Write(
+                "dependency.install.binary_copy_started",
+                LogLevel.Debug,
+                LogStatus.Running,
+                "Исполняемый файл зависимости копируется в целевую папку",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("FileName", LogProps.FileName(destinationFolder)));
+            string targetPath = Path.Combine(destinationFolder, dep.VerifyBinary);
+            if (File.Exists(targetPath))
+            {
+                try { File.Delete(targetPath); } catch { /* Игнорируем ошибки удаления старого файла */ }
+            }
+            File.Move(tempArchivePath, targetPath, true);
+            _logService.Write(
+                "dependency.install.binary_copied",
+                LogLevel.Debug,
+                LogStatus.Succeeded,
+                "Исполняемый файл зависимости скопирован в целевую папку",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("FileName", dep.VerifyBinary));
+        }
+        else
+        {
+            // 2. Распаковка архива
+            SetStatus(key, DependencyStatus.Extracting);
+            _logService.Write(
+                "dependency.install.archive_extract_started",
+                LogLevel.Debug,
+                LogStatus.Running,
+                "Начата распаковка архива зависимости",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("FileName", LogProps.FileName(dep.ArchiveName)));
+            await _archiveExtractor.ExtractAsync(dep, tempArchivePath, destinationFolder, cancellationToken);
+            _logService.Write(
+                "dependency.install.archive_extract_completed",
+                LogLevel.Debug,
+                LogStatus.Succeeded,
+                "Архив зависимости распакован",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("FileName", LogProps.FileName(dep.ArchiveName)));
+        }
+    }
+
+    /// <summary>
+    /// Запускает тихую установку декодеров eac3to с повышением прав после распаковки архива.
+    /// </summary>
+    /// <param name="key">Уникальный ключ зависимости.</param>
+    /// <param name="dep">Описание зависимости из реестра.</param>
+    /// <param name="destinationFolder">Папка установки.</param>
+    /// <param name="cancellationToken">Токен отмены установки.</param>
+    private async Task InstallEac3toDecodersAsync(string key, DependencyInfo dep, string destinationFolder, CancellationToken cancellationToken)
+    {
+        // Если устанавливаем декодеры eac3to, нужно запустить тихую установку с повышением прав
+        if (key.Equals("eac3to_decoders", StringComparison.OrdinalIgnoreCase))
+        {
+            string setupPath = Path.Combine(destinationFolder, dep.VerifyBinary);
+            if (File.Exists(setupPath))
+            {
+                _logService.Write(
+                    "dependency.eac3to_decoders.setup_started",
+                    LogLevel.Debug,
+                    LogStatus.Running,
+                    "Запущен тихий установщик декодеров eac3to с повышением прав",
+                    source: SourceName,
+                    properties: LogProps
+                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                        .With("FileName", LogProps.FileName(setupPath))
+                        .With("IsAdmin", true));
+                // Ишью 84: повышение прав здесь обосновано и сохранено осознанно.
+                // Официальный установщик декодеров пишет DirectShow-фильтры в System32/SysWOW64
+                // и разделы HKLM — без администратора установка невозможна. Запуск строго
+                // по явному действию пользователя на странице «Компоненты», событие логируется
+                // с IsAdmin. Целостность архива перед запуском уже сверена по Sha256 выше.
+                var startInfo = new ProcessStartInfo
+                {
+                    FileName = setupPath,
+                    Arguments = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
+                    UseShellExecute = true,
+                    Verb = "runas"
+                };
+
+                try
+                {
+                    using var process = Process.Start(startInfo);
+                    if (process != null)
+                    {
+                        _logService.Write(
+                            "dependency.eac3to_decoders.setup_waiting",
+                            LogLevel.Debug,
+                            LogStatus.Running,
+                            "Ожидание завершения установщика декодеров eac3to",
+                            source: SourceName,
+                            properties: LogProps.Create("Key", LogRedactor.CompactSafeToken(dep.Key)));
+                        await process.WaitForExitAsync(cancellationToken);
+                        _logService.Write(
+                            "dependency.eac3to_decoders.setup_completed",
+                            LogLevel.Debug,
+                            LogStatus.Succeeded,
+                            "Установщик декодеров eac3to завершил работу",
+                            source: SourceName,
+                            properties: LogProps
+                                .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                                .With("ExitCode", process.ExitCode));
+                    }
+                    else
+                    {
+                        throw new InvalidOperationException("Не удалось инициализировать процесс установщика декодеров.");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logService.Write(
+                        "dependency.eac3to_installer_failed",
+                        LogLevel.Error,
+                        LogStatus.Failed,
+                        "Ошибка при выполнении тихого установщика декодеров eac3to",
+                        ex,
+                        "DependencyManager",
+                        properties: LogProps
+                            .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                            .With("Tool", "eac3to_decoders")
+                            .With("ErrorCode", "EAC3TO_SETUP_FAILED"));
+                    throw new InvalidOperationException("Не удалось выполнить тихий установщик декодеров eac3to.", ex);
+                }
+            }
+            else
+            {
+                string missingSetupErr = $"Файл установщика декодеров '{setupPath}' не найден после распаковки архива.";
+                _logService.Write(
+                    "dependency.eac3to_decoders.setup_missing",
+                    LogLevel.Error,
+                    LogStatus.Failed,
+                    "Файл установщика декодеров eac3to не найден",
+                    source: SourceName,
+                    properties: LogProps
+                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                        .With("FileName", LogProps.FileName(setupPath))
+                        .With("ErrorCode", "EAC3TO_SETUP_MISSING"));
+                throw new FileNotFoundException(missingSetupErr);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Проверяет установку после распаковки: обновляет статусы, сбрасывает кэш версий и пробу NVENC.
+    /// </summary>
+    /// <param name="key">Уникальный ключ зависимости.</param>
+    /// <param name="dep">Описание зависимости из реестра.</param>
+    private async Task VerifyInstallationAsync(string key, DependencyInfo dep)
+    {
+        // 3. Верификация установки
+        RefreshAllStatuses();
+        if (IsInstalled(key))
+        {
+            lock (_cachedVersions)
+            {
+                _cachedVersions.Remove(key);
+                if (key.Equals("ffmpeg", StringComparison.OrdinalIgnoreCase))
+                {
+                    _cachedVersions.Remove("qaac");
+                }
+            }
+            InvalidatePersistentCachedVersion(key);
+            if (key.Equals("ffmpeg", StringComparison.OrdinalIgnoreCase))
+            {
+                InvalidatePersistentCachedVersion("qaac");
+            }
+            lock (_updatesAvailable)
+            {
+                _updatesAvailable[key] = false;
+            }
+            SetStatus(key, DependencyStatus.Installed);
+            _logService.Write(
+                "dependency.install.verified",
+                LogLevel.Info,
+                LogStatus.Succeeded,
+                $"Зависимость '{dep.DisplayName}' установлена и проверена",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("Group", dep.DisplayName)
+                    .With("Verified", true));
+            InstallFinished?.Invoke(key, true, string.Empty);
+
+            // После установки FFmpeg повторно определяем аппаратные возможности (NVENC):
+            // кэш мог быть инициализирован, когда бинарник ещё отсутствовал.
+            // Интерфейс о завершении пробы уведомляет сам кэш (событие CapabilitiesInitialized),
+            // поэтому отдельное сообщение здесь не отправляется.
+            if (key.Equals("ffmpeg", StringComparison.OrdinalIgnoreCase))
+            {
+                _hardwareCache.Invalidate();
+                await _hardwareCache.InitializeAsync();
+            }
+        }
+        else
+        {
+            SetStatus(key, DependencyStatus.Error);
+            string err = $"Файл-маркер '{dep.VerifyBinary}' отсутствует на диске после распаковки.";
+            _logService.Write(
+                "dependency.install.verify_failed",
+                LogLevel.Error,
+                LogStatus.Failed,
+                $"Зависимость '{dep.DisplayName}' не прошла проверку после установки",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("Group", dep.DisplayName)
+                    .With("Verified", false)
+                    .With("ErrorCode", "DEPENDENCY_VERIFY_FAILED"));
+            InstallFinished?.Invoke(key, false, err);
+        }
+    }
+
+    /// <summary>
     /// Отменяет активную задачу загрузки/установки указанной зависимости.
     /// </summary>
     public void CancelInstallation(string key)
@@ -2137,215 +2230,255 @@ public class DependencyManager : IDependencyManager
 
         if (key.Equals("eac3to_decoders", StringComparison.OrdinalIgnoreCase))
         {
-            _logService.Write(
-                "dependency.eac3to_decoders.uninstall_started",
-                LogLevel.Info,
-                LogStatus.Running,
-                "Удаление декодеров eac3to: используется оригинальный деинсталлятор из реестра",
-                source: SourceName,
-                properties: LogProps.Create("Key", LogRedactor.CompactSafeToken(dep.Key)));
-            bool uninstalledViaSetup = false;
-            try
+            await UninstallEac3toDecodersAsync(dep);
+        }
+
+        // Удаление папок с диска и сброс кэшей версий
+        return RemoveDependencyFolders(key, dep);
+    }
+
+    /// <summary>
+    /// Снимает декодеры eac3to: официальным деинсталлятором, при его отсутствии — резервным сценарием.
+    /// </summary>
+    /// <param name="dep">Описание зависимости из реестра.</param>
+    private async Task UninstallEac3toDecodersAsync(DependencyInfo dep)
+    {
+        _logService.Write(
+            "dependency.eac3to_decoders.uninstall_started",
+            LogLevel.Info,
+            LogStatus.Running,
+            "Удаление декодеров eac3to: используется оригинальный деинсталлятор из реестра",
+            source: SourceName,
+            properties: LogProps.Create("Key", LogRedactor.CompactSafeToken(dep.Key)));
+
+        if (!await TryRunOfficialEac3toUninstallerAsync(dep))
+        {
+            await RunEac3toFallbackUninstallAsync(dep);
+        }
+    }
+
+    /// <summary>
+    /// Запускает официальный деинсталлятор декодеров eac3to из реестра с повышением прав.
+    /// </summary>
+    /// <param name="dep">Описание зависимости из реестра.</param>
+    /// <returns>true, если деинсталлятор отработал; иначе false — нужен резервный сценарий.</returns>
+    private async Task<bool> TryRunOfficialEac3toUninstallerAsync(DependencyInfo dep)
+    {
+        try
+        {
+            string? uninstallStr = GetEac3toDecodersUninstallString();
+            if (!string.IsNullOrEmpty(uninstallStr))
             {
-                string? uninstallStr = GetEac3toDecodersUninstallString();
-                if (!string.IsNullOrEmpty(uninstallStr))
+                string exePath = uninstallStr.Trim().Trim('"');
+                if (File.Exists(exePath))
                 {
-                    string exePath = uninstallStr.Trim().Trim('"');
-                    if (File.Exists(exePath))
-                    {
-                        _logService.Write(
-                            "dependency.eac3to_decoders.uninstaller_started",
-                            LogLevel.Debug,
-                            LogStatus.Running,
-                            "Запущен оригинальный деинсталлятор декодеров eac3to в тихом режиме",
-                            source: SourceName,
-                            properties: LogProps
-                                .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                                .With("FileName", LogProps.FileName(exePath))
-                                .With("IsAdmin", true));
-                        // Ишью 84: повышение прав обосновано — официальный деинсталлятор чистит
-                        // системные фильтры и реестр HKLM. Запуск только по явному действию
-                        // пользователя (удаление компонента), событие логируется с IsAdmin.
-                        var startInfo = new ProcessStartInfo
-                        {
-                            FileName = exePath,
-                            Arguments = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
-                            UseShellExecute = true,
-                            Verb = "runas"
-                        };
-                        using var process = Process.Start(startInfo);
-                        if (process != null)
-                        {
-                            await process.WaitForExitAsync();
-                            _logService.Write(
-                                "dependency.eac3to_decoders.uninstaller_completed",
-                                LogLevel.Debug,
-                                LogStatus.Succeeded,
-                                "Деинсталлятор декодеров eac3to завершил работу",
-                                source: SourceName,
-                                properties: LogProps
-                                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                                    .With("ExitCode", process.ExitCode));
-                            uninstalledViaSetup = true;
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _logService.Write(
-                    "dependency.eac3to_uninstall_failed",
-                    LogLevel.Error,
-                    LogStatus.Failed,
-                    "Ошибка при вызове официального деинсталлятора eac3to",
-                    ex,
-                    "DependencyManager",
-                    properties: LogProps
-                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                        .With("Tool", "eac3to_decoders")
-                        .With("ErrorCode", "EAC3TO_UNINSTALLER_FAILED"));
-            }
-
-            if (!uninstalledViaSetup)
-            {
-                _logService.Write(
-                    "dependency.eac3to_decoders.uninstaller_fallback",
-                    LogLevel.Warning,
-                    LogStatus.RetryScheduled,
-                    "Официальный деинсталлятор декодеров eac3to недоступен, применяется резервная ручная деинсталляция",
-                    source: SourceName,
-                    properties: LogProps
-                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                        .With("ErrorCode", "EAC3TO_UNINSTALLER_UNAVAILABLE")
-                        .With("Retryable", true));
-                string tempBatPath = Path.Combine(Path.GetTempPath(), $"uninstall_eac3to_decoders_{Guid.NewGuid():N}.bat");
-                try
-                {
-                    var commands = new List<string>
-                    {
-                        "@echo off",
-                        "chcp 65001 > nul",
-                        "",
-                        ":: Разрегистрация DirectShow-фильтров из SysWOW64",
-                        "if exist \"%SystemRoot%\\SysWOW64\\NeAudio2.ax\" \"%SystemRoot%\\SysWOW64\\regsvr32.exe\" /u /s \"%SystemRoot%\\SysWOW64\\NeAudio2.ax\"",
-                        "if exist \"%SystemRoot%\\SysWOW64\\ASAudioHD.ax\" \"%SystemRoot%\\SysWOW64\\regsvr32.exe\" /u /s \"%SystemRoot%\\SysWOW64\\ASAudioHD.ax\"",
-                        "if exist \"%SystemRoot%\\SysWOW64\\CinemasterAudio.dll\" \"%SystemRoot%\\SysWOW64\\regsvr32.exe\" /u /s \"%SystemRoot%\\SysWOW64\\CinemasterAudio.dll\"",
-                        "",
-                        ":: Разрегистрация DirectShow-фильтров из System32",
-                        "if exist \"%SystemRoot%\\System32\\NeAudio2.ax\" \"%SystemRoot%\\System32\\regsvr32.exe\" /u /s \"%SystemRoot%\\System32\\NeAudio2.ax\"",
-                        "if exist \"%SystemRoot%\\System32\\ASAudioHD.ax\" \"%SystemRoot%\\System32\\regsvr32.exe\" /u /s \"%SystemRoot%\\System32\\ASAudioHD.ax\"",
-                        "if exist \"%SystemRoot%\\System32\\CinemasterAudio.dll\" \"%SystemRoot%\\System32\\regsvr32.exe\" /u /s \"%SystemRoot%\\System32\\CinemasterAudio.dll\"",
-                        "",
-                        ":: Удаление специфичных файлов декодеров из SysWOW64",
-                        "if exist \"%SystemRoot%\\SysWOW64\\NeAudio2.ax\" del /f /q \"%SystemRoot%\\SysWOW64\\NeAudio2.ax\"",
-                        "if exist \"%SystemRoot%\\SysWOW64\\NeDtsDec.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\NeDtsDec.dll\"",
-                        "if exist \"%SystemRoot%\\SysWOW64\\NeEacDec.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\NeEacDec.dll\"",
-                        "if exist \"%SystemRoot%\\SysWOW64\\AdvrCntr2.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\AdvrCntr2.dll\"",
-                        "if exist \"%SystemRoot%\\SysWOW64\\ASAudioHD.ax\" del /f /q \"%SystemRoot%\\SysWOW64\\ASAudioHD.ax\"",
-                        "if exist \"%SystemRoot%\\SysWOW64\\checkactivate.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\checkactivate.dll\"",
-                        "if exist \"%SystemRoot%\\SysWOW64\\MagCore.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\MagCore.dll\"",
-                        "if exist \"%SystemRoot%\\SysWOW64\\MagPCMac.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\MagPCMac.dll\"",
-                        "if exist \"%SystemRoot%\\SysWOW64\\MagUIEngine.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\MagUIEngine.dll\"",
-                        "if exist \"%SystemRoot%\\SysWOW64\\MagUIInter.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\MagUIInter.dll\"",
-                        "if exist \"%SystemRoot%\\SysWOW64\\dtsdecoderdll.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\dtsdecoderdll.dll\"",
-                        "if exist \"%SystemRoot%\\SysWOW64\\CinemasterAudio.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\CinemasterAudio.dll\"",
-                        "",
-                        ":: Удаление специфичных файлов декодеров из System32",
-                        "if exist \"%SystemRoot%\\System32\\NeAudio2.ax\" del /f /q \"%SystemRoot%\\System32\\NeAudio2.ax\"",
-                        "if exist \"%SystemRoot%\\System32\\NeDtsDec.dll\" del /f /q \"%SystemRoot%\\System32\\NeDtsDec.dll\"",
-                        "if exist \"%SystemRoot%\\System32\\NeEacDec.dll\" del /f /q \"%SystemRoot%\\System32\\NeEacDec.dll\"",
-                        "if exist \"%SystemRoot%\\System32\\AdvrCntr2.dll\" del /f /q \"%SystemRoot%\\System32\\AdvrCntr2.dll\"",
-                        "if exist \"%SystemRoot%\\System32\\ASAudioHD.ax\" del /f /q \"%SystemRoot%\\System32\\ASAudioHD.ax\"",
-                        "if exist \"%SystemRoot%\\System32\\checkactivate.dll\" del /f /q \"%SystemRoot%\\System32\\checkactivate.dll\"",
-                        "if exist \"%SystemRoot%\\System32\\MagCore.dll\" del /f /q \"%SystemRoot%\\System32\\MagCore.dll\"",
-                        "if exist \"%SystemRoot%\\System32\\MagPCMac.dll\" del /f /q \"%SystemRoot%\\System32\\MagPCMac.dll\"",
-                        "if exist \"%SystemRoot%\\System32\\MagUIEngine.dll\" del /f /q \"%SystemRoot%\\System32\\MagUIEngine.dll\"",
-                        "if exist \"%SystemRoot%\\System32\\MagUIInter.dll\" del /f /q \"%SystemRoot%\\System32\\MagUIInter.dll\"",
-                        "if exist \"%SystemRoot%\\System32\\dtsdecoderdll.dll\" del /f /q \"%SystemRoot%\\System32\\dtsdecoderdll.dll\"",
-                        "if exist \"%SystemRoot%\\System32\\CinemasterAudio.dll\" del /f /q \"%SystemRoot%\\System32\\CinemasterAudio.dll\"",
-                        "",
-                        ":: Удаление файлов из директории Windows",
-                        "if exist \"%SystemRoot%\\neroAacEnc.exe\" del /f /q \"%SystemRoot%\\neroAacEnc.exe\"",
-                        "if exist \"%SystemRoot%\\surcode\" rd /s /q \"%SystemRoot%\\surcode\"",
-                        "",
-                        ":: Очистка разделов реестра",
-                        "reg delete \"HKLM\\SOFTWARE\\Ahead\\Installation\\Families\\Nero 7\" /f >nul 2>&1",
-                        "reg delete \"HKLM\\SOFTWARE\\Ahead\\Installation\\Families\\Plugins\" /f >nul 2>&1",
-                        "reg delete \"HKLM\\SOFTWARE\\Sonic\\CommonMPEGDecoders\\4.2\\AudioDecoder\" /f >nul 2>&1",
-                        "reg delete \"HKLM\\SOFTWARE\\Minnetonka Audio Software\\SurCode DVD-DTS\" /f >nul 2>&1",
-                        "reg delete \"HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{167887DA-6C4F-4265-8139-8750A543FD52}_is1\" /f >nul 2>&1",
-                        "reg delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{167887DA-6C4F-4265-8139-8750A543FD52}_is1\" /f >nul 2>&1"
-                    };
-
-                    File.WriteAllLines(tempBatPath, commands, System.Text.Encoding.ASCII);
-
                     _logService.Write(
-                        "dependency.eac3to_decoders.manual_uninstall_started",
+                        "dependency.eac3to_decoders.uninstaller_started",
                         LogLevel.Debug,
                         LogStatus.Running,
-                        "Запущен резервный сценарий удаления декодеров eac3to с повышением прав",
+                        "Запущен оригинальный деинсталлятор декодеров eac3to в тихом режиме",
                         source: SourceName,
                         properties: LogProps
                             .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                            .With("FileName", LogProps.FileName(tempBatPath))
+                            .With("FileName", LogProps.FileName(exePath))
                             .With("IsAdmin", true));
-                    // Ишью 84: повышение прав обосновано — резервная чистка системных фильтров
-                    // (System32/SysWOW64) и веток HKLM без официального деинсталлятора.
-                    // Запуск только по явному действию пользователя, скрипт генерируется
-                    // локально (не скачивается), событие логируется с IsAdmin.
+                    // Ишью 84: повышение прав обосновано — официальный деинсталлятор чистит
+                    // системные фильтры и реестр HKLM. Запуск только по явному действию
+                    // пользователя (удаление компонента), событие логируется с IsAdmin.
                     var startInfo = new ProcessStartInfo
                     {
-                        FileName = "cmd.exe",
-                        Arguments = $"/c \"{tempBatPath}\"",
+                        FileName = exePath,
+                        Arguments = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
                         UseShellExecute = true,
-                        Verb = "runas",
-                        CreateNoWindow = true,
-                        WindowStyle = ProcessWindowStyle.Hidden
+                        Verb = "runas"
                     };
-
                     using var process = Process.Start(startInfo);
                     if (process != null)
                     {
                         await process.WaitForExitAsync();
                         _logService.Write(
-                            "dependency.eac3to_decoders.manual_uninstall_completed",
+                            "dependency.eac3to_decoders.uninstaller_completed",
                             LogLevel.Debug,
                             LogStatus.Succeeded,
-                            "Резервное удаление декодеров eac3to завершено",
+                            "Деинсталлятор декодеров eac3to завершил работу",
                             source: SourceName,
                             properties: LogProps
                                 .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
                                 .With("ExitCode", process.ExitCode));
-                    }
-                    else
-                    {
-                        throw new InvalidOperationException("Не удалось запустить процесс удаления.");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logService.Write(
-                        "dependency.nero_fallback_removal_failed",
-                        LogLevel.Error,
-                        LogStatus.Failed,
-                        "Ошибка при резервном удалении декодеров Nero",
-                        ex,
-                        "DependencyManager",
-                        properties: LogProps
-                            .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
-                            .With("Tool", "eac3to_decoders")
-                            .With("ErrorCode", "NERO_FALLBACK_REMOVAL_FAILED"));
-                }
-                finally
-                {
-                    if (File.Exists(tempBatPath))
-                    {
-                        try { File.Delete(tempBatPath); } catch { /* Игнорируем ошибки удаления временного файла */ }
+                        return true;
                     }
                 }
             }
         }
+        catch (Exception ex)
+        {
+            _logService.Write(
+                "dependency.eac3to_uninstall_failed",
+                LogLevel.Error,
+                LogStatus.Failed,
+                "Ошибка при вызове официального деинсталлятора eac3to",
+                ex,
+                "DependencyManager",
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("Tool", "eac3to_decoders")
+                    .With("ErrorCode", "EAC3TO_UNINSTALLER_FAILED"));
+        }
 
+        return false;
+    }
+
+    /// <summary>
+    /// Удаляет декодеры eac3to резервным сценарием: снимает фильтры, файлы и ветки реестра.
+    /// </summary>
+    /// <param name="dep">Описание зависимости из реестра.</param>
+    private async Task RunEac3toFallbackUninstallAsync(DependencyInfo dep)
+    {
+        _logService.Write(
+            "dependency.eac3to_decoders.uninstaller_fallback",
+            LogLevel.Warning,
+            LogStatus.RetryScheduled,
+            "Официальный деинсталлятор декодеров eac3to недоступен, применяется резервная ручная деинсталляция",
+            source: SourceName,
+            properties: LogProps
+                .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                .With("ErrorCode", "EAC3TO_UNINSTALLER_UNAVAILABLE")
+                .With("Retryable", true));
+        string tempBatPath = Path.Combine(Path.GetTempPath(), $"uninstall_eac3to_decoders_{Guid.NewGuid():N}.bat");
+        try
+        {
+            var commands = new List<string>
+            {
+                "@echo off",
+                "chcp 65001 > nul",
+                "",
+                ":: Разрегистрация DirectShow-фильтров из SysWOW64",
+                "if exist \"%SystemRoot%\\SysWOW64\\NeAudio2.ax\" \"%SystemRoot%\\SysWOW64\\regsvr32.exe\" /u /s \"%SystemRoot%\\SysWOW64\\NeAudio2.ax\"",
+                "if exist \"%SystemRoot%\\SysWOW64\\ASAudioHD.ax\" \"%SystemRoot%\\SysWOW64\\regsvr32.exe\" /u /s \"%SystemRoot%\\SysWOW64\\ASAudioHD.ax\"",
+                "if exist \"%SystemRoot%\\SysWOW64\\CinemasterAudio.dll\" \"%SystemRoot%\\SysWOW64\\regsvr32.exe\" /u /s \"%SystemRoot%\\SysWOW64\\CinemasterAudio.dll\"",
+                "",
+                ":: Разрегистрация DirectShow-фильтров из System32",
+                "if exist \"%SystemRoot%\\System32\\NeAudio2.ax\" \"%SystemRoot%\\System32\\regsvr32.exe\" /u /s \"%SystemRoot%\\System32\\NeAudio2.ax\"",
+                "if exist \"%SystemRoot%\\System32\\ASAudioHD.ax\" \"%SystemRoot%\\System32\\regsvr32.exe\" /u /s \"%SystemRoot%\\System32\\ASAudioHD.ax\"",
+                "if exist \"%SystemRoot%\\System32\\CinemasterAudio.dll\" \"%SystemRoot%\\System32\\regsvr32.exe\" /u /s \"%SystemRoot%\\System32\\CinemasterAudio.dll\"",
+                "",
+                ":: Удаление специфичных файлов декодеров из SysWOW64",
+                "if exist \"%SystemRoot%\\SysWOW64\\NeAudio2.ax\" del /f /q \"%SystemRoot%\\SysWOW64\\NeAudio2.ax\"",
+                "if exist \"%SystemRoot%\\SysWOW64\\NeDtsDec.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\NeDtsDec.dll\"",
+                "if exist \"%SystemRoot%\\SysWOW64\\NeEacDec.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\NeEacDec.dll\"",
+                "if exist \"%SystemRoot%\\SysWOW64\\AdvrCntr2.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\AdvrCntr2.dll\"",
+                "if exist \"%SystemRoot%\\SysWOW64\\ASAudioHD.ax\" del /f /q \"%SystemRoot%\\SysWOW64\\ASAudioHD.ax\"",
+                "if exist \"%SystemRoot%\\SysWOW64\\checkactivate.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\checkactivate.dll\"",
+                "if exist \"%SystemRoot%\\SysWOW64\\MagCore.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\MagCore.dll\"",
+                "if exist \"%SystemRoot%\\SysWOW64\\MagPCMac.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\MagPCMac.dll\"",
+                "if exist \"%SystemRoot%\\SysWOW64\\MagUIEngine.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\MagUIEngine.dll\"",
+                "if exist \"%SystemRoot%\\SysWOW64\\MagUIInter.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\MagUIInter.dll\"",
+                "if exist \"%SystemRoot%\\SysWOW64\\dtsdecoderdll.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\dtsdecoderdll.dll\"",
+                "if exist \"%SystemRoot%\\SysWOW64\\CinemasterAudio.dll\" del /f /q \"%SystemRoot%\\SysWOW64\\CinemasterAudio.dll\"",
+                "",
+                ":: Удаление специфичных файлов декодеров из System32",
+                "if exist \"%SystemRoot%\\System32\\NeAudio2.ax\" del /f /q \"%SystemRoot%\\System32\\NeAudio2.ax\"",
+                "if exist \"%SystemRoot%\\System32\\NeDtsDec.dll\" del /f /q \"%SystemRoot%\\System32\\NeDtsDec.dll\"",
+                "if exist \"%SystemRoot%\\System32\\NeEacDec.dll\" del /f /q \"%SystemRoot%\\System32\\NeEacDec.dll\"",
+                "if exist \"%SystemRoot%\\System32\\AdvrCntr2.dll\" del /f /q \"%SystemRoot%\\System32\\AdvrCntr2.dll\"",
+                "if exist \"%SystemRoot%\\System32\\ASAudioHD.ax\" del /f /q \"%SystemRoot%\\System32\\ASAudioHD.ax\"",
+                "if exist \"%SystemRoot%\\System32\\checkactivate.dll\" del /f /q \"%SystemRoot%\\System32\\checkactivate.dll\"",
+                "if exist \"%SystemRoot%\\System32\\MagCore.dll\" del /f /q \"%SystemRoot%\\System32\\MagCore.dll\"",
+                "if exist \"%SystemRoot%\\System32\\MagPCMac.dll\" del /f /q \"%SystemRoot%\\System32\\MagPCMac.dll\"",
+                "if exist \"%SystemRoot%\\System32\\MagUIEngine.dll\" del /f /q \"%SystemRoot%\\System32\\MagUIEngine.dll\"",
+                "if exist \"%SystemRoot%\\System32\\MagUIInter.dll\" del /f /q \"%SystemRoot%\\System32\\MagUIInter.dll\"",
+                "if exist \"%SystemRoot%\\System32\\dtsdecoderdll.dll\" del /f /q \"%SystemRoot%\\System32\\dtsdecoderdll.dll\"",
+                "if exist \"%SystemRoot%\\System32\\CinemasterAudio.dll\" del /f /q \"%SystemRoot%\\System32\\CinemasterAudio.dll\"",
+                "",
+                ":: Удаление файлов из директории Windows",
+                "if exist \"%SystemRoot%\\neroAacEnc.exe\" del /f /q \"%SystemRoot%\\neroAacEnc.exe\"",
+                "if exist \"%SystemRoot%\\surcode\" rd /s /q \"%SystemRoot%\\surcode\"",
+                "",
+                ":: Очистка разделов реестра",
+                "reg delete \"HKLM\\SOFTWARE\\Ahead\\Installation\\Families\\Nero 7\" /f >nul 2>&1",
+                "reg delete \"HKLM\\SOFTWARE\\Ahead\\Installation\\Families\\Plugins\" /f >nul 2>&1",
+                "reg delete \"HKLM\\SOFTWARE\\Sonic\\CommonMPEGDecoders\\4.2\\AudioDecoder\" /f >nul 2>&1",
+                "reg delete \"HKLM\\SOFTWARE\\Minnetonka Audio Software\\SurCode DVD-DTS\" /f >nul 2>&1",
+                "reg delete \"HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{167887DA-6C4F-4265-8139-8750A543FD52}_is1\" /f >nul 2>&1",
+                "reg delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{167887DA-6C4F-4265-8139-8750A543FD52}_is1\" /f >nul 2>&1"
+            };
+
+            File.WriteAllLines(tempBatPath, commands, System.Text.Encoding.ASCII);
+
+            _logService.Write(
+                "dependency.eac3to_decoders.manual_uninstall_started",
+                LogLevel.Debug,
+                LogStatus.Running,
+                "Запущен резервный сценарий удаления декодеров eac3to с повышением прав",
+                source: SourceName,
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("FileName", LogProps.FileName(tempBatPath))
+                    .With("IsAdmin", true));
+            // Ишью 84: повышение прав обосновано — резервная чистка системных фильтров
+            // (System32/SysWOW64) и веток HKLM без официального деинсталлятора.
+            // Запуск только по явному действию пользователя, скрипт генерируется
+            // локально (не скачивается), событие логируется с IsAdmin.
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = $"/c \"{tempBatPath}\"",
+                UseShellExecute = true,
+                Verb = "runas",
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+
+            using var process = Process.Start(startInfo);
+            if (process != null)
+            {
+                await process.WaitForExitAsync();
+                _logService.Write(
+                    "dependency.eac3to_decoders.manual_uninstall_completed",
+                    LogLevel.Debug,
+                    LogStatus.Succeeded,
+                    "Резервное удаление декодеров eac3to завершено",
+                    source: SourceName,
+                    properties: LogProps
+                        .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                        .With("ExitCode", process.ExitCode));
+            }
+            else
+            {
+                throw new InvalidOperationException("Не удалось запустить процесс удаления.");
+            }
+        }
+        catch (Exception ex)
+        {
+            _logService.Write(
+                "dependency.nero_fallback_removal_failed",
+                LogLevel.Error,
+                LogStatus.Failed,
+                "Ошибка при резервном удалении декодеров Nero",
+                ex,
+                "DependencyManager",
+                properties: LogProps
+                    .Create("Key", LogRedactor.CompactSafeToken(dep.Key))
+                    .With("Tool", "eac3to_decoders")
+                    .With("ErrorCode", "NERO_FALLBACK_REMOVAL_FAILED"));
+        }
+        finally
+        {
+            if (File.Exists(tempBatPath))
+            {
+                try { File.Delete(tempBatPath); } catch { /* Игнорируем ошибки удаления временного файла */ }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Удаляет папки зависимости с диска (текущую и оставшуюся от миграции) и сбрасывает кэши версий.
+    /// </summary>
+    /// <param name="key">Уникальный ключ зависимости.</param>
+    /// <param name="dep">Описание зависимости из реестра.</param>
+    /// <returns>true, если папка удалена или её не было; false — удалить не удалось.</returns>
+    private bool RemoveDependencyFolders(string key, DependencyInfo dep)
+    {
         string folderPath = Path.Combine(BinDir, dep.Subfolder);
         // Переходный период миграции (ишью 46): файлы могли остаться в каталоге
         // установки (<exe>\bin), пока канонический каталог уже используется.
