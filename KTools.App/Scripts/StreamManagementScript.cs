@@ -136,17 +136,187 @@ public sealed class StreamManagementScript : AbstractScript
 
         if (selectedTrackIds == null || selectedTrackIds.Count == 0)
         {
-            string skipMsg = $"Обработка пропущена: не выбраны дорожки для '{LogProps.FileName(filePath)}'";
-            _logService.Write("script.stream_management.skipped", LogLevel.Info, LogStatus.Skipped, skipMsg, source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
-            progressCallback(fileIndex, totalCount, $"Пропуск (нет выбора): {Path.GetFileName(filePath)}", 100.0);
-            results.Add(skipMsg);
-            return ExecutionResult.Skipped(
-                context,
-                results,
-                errorCode: "no-track-selection");
+            return BuildNoSelectionResult(filePath, results, progressCallback, fileIndex, totalCount, context);
         }
 
         // 2. Выполняем зондирование структуры файла
+        var (structure, probeFailure) = await ProbeStructureAsync(
+            filePath,
+            results,
+            progressCallback,
+            fileIndex,
+            totalCount,
+            context,
+            cancellationToken);
+        if (structure == null)
+        {
+            return probeFailure!;
+        }
+
+        // 3. Вычисляем ID сохраняемых дорожек на основе режима работы
+        string mode = GetSettingValue(settings, "mode", "Удалить выбранные");
+        var (keepIds, keptTracks) = ResolveKeptTracks(structure.Tracks, selectedTrackIds, mode);
+
+        // 4. Подготавливаем параметры запуска
+        string ext = Path.GetExtension(filePath).ToLowerInvariant();
+        bool useM4a = GetSettingValue(settings, "use_m4a", false);
+        var (ffmpegArgs, targetExt, useFfmpeg) = ResolveTrackSelectionArgs(ext, structure.Tracks, keptTracks, keepIds, useM4a);
+
+        // 5. Вычисляем выходной путь и подготавливаем безопасное имя
+        string stem = Path.GetFileNameWithoutExtension(filePath);
+        string finalOutputFile = ResolveOutputFilePath(filePath, outputPath, targetExt, settings);
+
+        // Проверка флага перезаписи существующего файла
+        bool overwrite = _settingsManager.GetSetting("General", "OverwriteExisting", false);
+        ExecutionResult? skipResult = BuildSkipResultIfExists(
+            finalOutputFile,
+            overwrite,
+            results,
+            progressCallback,
+            fileIndex,
+            totalCount,
+            context);
+        if (skipResult is not null)
+        {
+            return skipResult;
+        }
+
+        // 6. Запуск процесса сборки
+        progressCallback(fileIndex, totalCount, $"Обработка: {stem}...", 0.0);
+
+        using var cts = CreateLinkedCancellationSource(cancellationToken);
+        var cancelMonitorTask = Task.Run(async () =>
+        {
+            while (!IsCancelled && !cts.IsCancellationRequested)
+            {
+                await Task.Delay(100);
+            }
+            if (IsCancelled)
+            {
+                cts.Cancel();
+            }
+        });
+
+        ProcessResult? success = null;
+        try
+        {
+            success = useFfmpeg
+                ? await RunFfmpegFilterAsync(
+                    filePath,
+                    finalOutputFile,
+                    ffmpegArgs,
+                    overwrite,
+                    structure.Duration,
+                    progressCallback,
+                    fileIndex,
+                    totalCount,
+                    cts.Token)
+                : await RunMkvmergeFilterAsync(
+                    filePath,
+                    finalOutputFile,
+                    structure.Tracks,
+                    keepIds,
+                    progressCallback,
+                    fileIndex,
+                    totalCount,
+                    cts.Token);
+        }
+        catch (Exception ex)
+        {
+            string runErr = $"Критическая ошибка при обработке потоков для '{stem}'";
+            _logService.Write("script.stream_management.filter_failed", LogLevel.Error, LogStatus.Failed, $"Фильтрация дорожек для '{LogProps.FileName(filePath)}' не выполнена", ex, Name, properties: LogProps.Create("ErrorCode", "TRACK_FILTER_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
+            results.Add(runErr);
+        }
+        finally
+        {
+            cts.Cancel();
+            await cancelMonitorTask;
+        }
+
+        // 7. Обработка отмены пользователем
+        if (IsCancelled)
+        {
+            return BuildCancelledResult(finalOutputFile, results, context);
+        }
+
+        // 8. Итог сборки, замена или удаление исходника
+        bool overwriteSource = GetSettingValue(settings, "overwrite_source", false);
+        bool deleteSource = GetSettingValue(settings, "delete_source", false);
+        bool sourceReplaceAllowed = string.IsNullOrEmpty(outputPath);
+        bool sourceReplaced = await HandleOutcomeAsync(
+            filePath,
+            finalOutputFile,
+            stem,
+            success,
+            overwriteSource,
+            sourceReplaceAllowed,
+            deleteSource,
+            results,
+            progressCallback,
+            fileIndex,
+            totalCount);
+
+        // 9. Итоговый статус выполнения строится по фактическому наличию файлов
+        return BuildFinalResult(
+            context,
+            results,
+            filePath,
+            finalOutputFile,
+            success,
+            overwriteSource,
+            sourceReplaceAllowed,
+            deleteSource,
+            sourceReplaced);
+    }
+
+    /// <summary>
+    /// Строит итог пропуска, когда для файла не выбрано ни одной дорожки.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <returns>Итог пропуска по отсутствию выбора дорожек.</returns>
+    private ExecutionResult BuildNoSelectionResult(
+        string filePath,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
+        string skipMsg = $"Обработка пропущена: не выбраны дорожки для '{LogProps.FileName(filePath)}'";
+        _logService.Write("script.stream_management.skipped", LogLevel.Info, LogStatus.Skipped, skipMsg, source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
+        progressCallback(fileIndex, totalCount, $"Пропуск (нет выбора): {Path.GetFileName(filePath)}", 100.0);
+        results.Add(skipMsg);
+        return ExecutionResult.Skipped(
+            context,
+            results,
+            errorCode: "no-track-selection");
+    }
+
+    /// <summary>
+    /// Зондирует структуру файла и превращает сбой зондирования в готовый итог выполнения.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <param name="cancellationToken">Токен отмены.</param>
+    /// <returns>Структура файла либо готовый итог ошибки, если зондирование не удалось.</returns>
+    private async Task<(MediaStructure? Structure, ExecutionResult? Failure)> ProbeStructureAsync(
+        string filePath,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context,
+        CancellationToken cancellationToken)
+    {
         MediaStructure? structure;
         try
         {
@@ -158,12 +328,12 @@ public sealed class StreamManagementScript : AbstractScript
             _logService.Write("script.stream_management.probe_failed", LogLevel.Warning, LogStatus.Skipped, $"Метаданные файла '{LogProps.FileName(filePath)}' не прочитаны, анализ дорожек пропущен", ex, Name, properties: LogProps.Create("ErrorCode", "PROBE_FAILED").With("InputName", LogProps.FileName(filePath)));
             progressCallback(fileIndex, totalCount, "Ошибка ffprobe", 0.0);
             results.Add(probeErr);
-            return ExecutionResult.FromException(
+            return (null, ExecutionResult.FromException(
                 context,
                 ex,
                 results,
                 errorCode: "probe-failed",
-                cleanupState: CleanupState.NotStarted);
+                cleanupState: CleanupState.NotStarted));
         }
 
         if (structure == null)
@@ -172,16 +342,29 @@ public sealed class StreamManagementScript : AbstractScript
             _logService.Write("script.stream_management.failed", LogLevel.Error, LogStatus.Failed, err, source: Name, properties: LogProps.Create("ErrorCode", "STREAM_MANAGEMENT_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
             progressCallback(fileIndex, totalCount, "Ошибка ffprobe", 0.0);
             results.Add(err);
-            return ExecutionResult.Failed(
+            return (null, ExecutionResult.Failed(
                 context,
                 results,
                 errorCode: "probe-empty",
-                retryable: true);
+                retryable: true));
         }
 
-        // 3. Вычисляем ID сохраняемых дорожек на основе режима работы
-        string mode = GetSettingValue(settings, "mode", "Удалить выбранные");
-        var allTrackIds = structure.Tracks.Select(t => t.TrackId).ToList();
+        return (structure, null);
+    }
+
+    /// <summary>
+    /// Вычисляет ID сохраняемых дорожек по режиму работы и логирует итог отбора.
+    /// </summary>
+    /// <param name="allTracks">Все дорожки файла.</param>
+    /// <param name="selectedTrackIds">Дорожки, выбранные пользователем.</param>
+    /// <param name="mode">Режим работы: удалить выбранные либо сохранить только выбранные.</param>
+    /// <returns>Множество сохраняемых ID и сами сохраняемые дорожки.</returns>
+    private (HashSet<int> KeepIds, List<MediaTrack> KeptTracks) ResolveKeptTracks(
+        List<MediaTrack> allTracks,
+        List<int> selectedTrackIds,
+        string mode)
+    {
+        var allTrackIds = allTracks.Select(t => t.TrackId).ToList();
         HashSet<int> keepIds;
 
         if (mode == "Сохранить только выбранные")
@@ -193,18 +376,34 @@ public sealed class StreamManagementScript : AbstractScript
             keepIds = new HashSet<int>(allTrackIds.Except(selectedTrackIds));
         }
 
-        var keptTracks = structure.Tracks.Where(t => keepIds.Contains(t.TrackId)).ToList();
+        var keptTracks = allTracks.Where(t => keepIds.Contains(t.TrackId)).ToList();
         _logService.Write("script.stream_management.tracks_selected", LogLevel.Debug, LogStatus.Succeeded, $"К сохранению определено дорожек: {keptTracks.Count} из {allTrackIds.Count}", source: Name, properties: LogProps.Create("Count", keptTracks.Count).With("Total", allTrackIds.Count));
 
-        // 4. Подготавливаем параметры запуска
-        string ext = Path.GetExtension(filePath).ToLowerInvariant();
-        bool isMp4 = ext == ".mp4";
+        return (keepIds, keptTracks);
+    }
+
+    /// <summary>
+    /// Собирает аргументы FFmpeg, расширение результата и признак запуска через FFmpeg.
+    /// </summary>
+    /// <param name="inputExtension">Расширение исходного файла в нижнем регистре.</param>
+    /// <param name="allTracks">Все дорожки файла.</param>
+    /// <param name="keptTracks">Сохраняемые дорожки.</param>
+    /// <param name="keepIds">ID сохраняемых дорожек.</param>
+    /// <param name="useM4a">Упаковать единственную аудиодорожку в M4A.</param>
+    /// <returns>Аргументы FFmpeg, расширение результата и признак запуска через FFmpeg.</returns>
+    private static (List<string> FfmpegArgs, string TargetExtension, bool UseFfmpeg) ResolveTrackSelectionArgs(
+        string inputExtension,
+        List<MediaTrack> allTracks,
+        List<MediaTrack> keptTracks,
+        HashSet<int> keepIds,
+        bool useM4a)
+    {
+        bool isMp4 = inputExtension == ".mp4";
         bool useFfmpeg = isMp4;
         var ffmpegArgs = new List<string>();
-        string targetExt = ext;
+        string targetExt = inputExtension;
 
         var keptTypes = keptTracks.Select(t => t.TrackType).ToHashSet();
-        bool useM4a = GetSettingValue(settings, "use_m4a", false);
 
         if (isMp4)
         {
@@ -244,7 +443,7 @@ public sealed class StreamManagementScript : AbstractScript
                 targetExt = GetRawExtension(track.Codec, ".mka");
             }
 
-            var audioTracks = structure.Tracks.Where(t => t.TrackType == "audio").ToList();
+            var audioTracks = allTracks.Where(t => t.TrackType == "audio").ToList();
             int audioIdx = audioTracks.IndexOf(track);
             if (audioIdx >= 0)
             {
@@ -263,115 +462,201 @@ public sealed class StreamManagementScript : AbstractScript
             targetExt = ".mka";
         }
 
-        // 5. Вычисляем выходной путь и подготавливаем безопасное имя
+        return (ffmpegArgs, targetExt, useFfmpeg);
+    }
+
+    /// <summary>
+    /// Вычисляет безопасный путь результата в каталоге, заданном пользователем или рядом с исходником.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="outputPath">Каталог, заданный пользователем (может быть пустым).</param>
+    /// <param name="targetExt">Расширение результата.</param>
+    /// <param name="settings">Настройки скрипта для безопасного имени.</param>
+    /// <returns>Безопасный путь результата.</returns>
+    private string ResolveOutputFilePath(
+        string filePath,
+        string? outputPath,
+        string targetExt,
+        Dictionary<string, object> settings)
+    {
         string targetDir = string.IsNullOrEmpty(outputPath)
             ? Path.GetDirectoryName(filePath) ?? AppContext.BaseDirectory
             : outputPath;
 
         string stem = Path.GetFileNameWithoutExtension(filePath);
         string targetFile = Path.Combine(targetDir, $"{stem}{targetExt}");
-        string finalOutputFile = GetSafeOutputPath(filePath, targetFile, settings);
+        return GetSafeOutputPath(filePath, targetFile, settings);
+    }
 
-        // Проверка флага перезаписи существующего файла
-        bool overwrite = _settingsManager.GetSetting("General", "OverwriteExisting", false);
-        if (File.Exists(finalOutputFile) && !overwrite)
+    /// <summary>
+    /// Проверяет, что готовый результат уже существует и перезапись запрещена,
+    /// и возвращает итог пропуска либо null, если обработку нужно продолжить.
+    /// </summary>
+    /// <param name="finalOutputFile">Путь результата.</param>
+    /// <param name="overwrite">Разрешена ли перезапись существующего результата.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <returns>Итог пропуска либо null.</returns>
+    private ExecutionResult? BuildSkipResultIfExists(
+        string finalOutputFile,
+        bool overwrite,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
+        if (!File.Exists(finalOutputFile) || overwrite)
         {
-            string skipExist = $"⏭ ПРОПУСК (файл существует): {Path.GetFileName(finalOutputFile)}";
-            _logService.Write("script.stream_management.output_exists", LogLevel.Info, LogStatus.Skipped, skipExist, source: Name, properties: LogProps.Create("OutputName", LogProps.FileName(finalOutputFile)).With("ArtifactExists", true));
-            progressCallback(fileIndex, totalCount, $"Пропуск (существует): {Path.GetFileName(finalOutputFile)}", 100.0);
-            results.Add(skipExist);
-            return ExecutionResult.Skipped(
-                context,
-                results,
-                errorCode: "output-exists",
-                outputFile: finalOutputFile,
-                outputExists: true);
+            return null;
         }
 
-        // 6. Запуск процесса сборки
-        progressCallback(fileIndex, totalCount, $"Обработка: {stem}...", 0.0);
+        string skipExist = $"⏭ ПРОПУСК (файл существует): {Path.GetFileName(finalOutputFile)}";
+        _logService.Write("script.stream_management.output_exists", LogLevel.Info, LogStatus.Skipped, skipExist, source: Name, properties: LogProps.Create("OutputName", LogProps.FileName(finalOutputFile)).With("ArtifactExists", true));
+        progressCallback(fileIndex, totalCount, $"Пропуск (существует): {Path.GetFileName(finalOutputFile)}", 100.0);
+        results.Add(skipExist);
+        return ExecutionResult.Skipped(
+            context,
+            results,
+            errorCode: "output-exists",
+            outputFile: finalOutputFile,
+            outputExists: true);
+    }
 
-        using var cts = CreateLinkedCancellationSource(cancellationToken);
-        var cancelMonitorTask = Task.Run(async () =>
-        {
-            while (!IsCancelled && !cts.IsCancellationRequested)
+    /// <summary>
+    /// Запускает FFmpeg для фильтрации дорожек и возвращает результат процесса.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="finalOutputFile">Путь результата.</param>
+    /// <param name="ffmpegArgs">Дополнительные аргументы FFmpeg.</param>
+    /// <param name="overwrite">Разрешена ли перезапись существующего результата.</param>
+    /// <param name="totalDuration">Длительность исходного файла для расчёта прогресса.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="cancellationToken">Токен отмены.</param>
+    /// <returns>Результат процесса FFmpeg.</returns>
+    private async Task<ProcessResult?> RunFfmpegFilterAsync(
+        string filePath,
+        string finalOutputFile,
+        List<string> ffmpegArgs,
+        bool overwrite,
+        double totalDuration,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        CancellationToken cancellationToken)
+    {
+        _logService.Write("script.stream_management.ffmpeg_started", LogLevel.Debug, LogStatus.Running, $"Запущен FFmpeg для фильтрации дорожек '{LogProps.FileName(filePath)}' -> '{LogProps.FileName(finalOutputFile)}'", source: Name, properties: LogProps.Create("Tool", "ffmpeg").With("InputName", LogProps.FileName(filePath)).With("OutputName", LogProps.FileName(finalOutputFile)));
+        return await _ffmpegRunner.RunAsync(
+            inputPath: filePath,
+            outputPath: finalOutputFile,
+            extraArgs: ffmpegArgs,
+            overwrite: overwrite,
+            totalDuration: totalDuration,
+            onProgress: progress =>
             {
-                await Task.Delay(100);
-            }
-            if (IsCancelled)
-            {
-                cts.Cancel();
-            }
-        });
+                progressCallback(fileIndex, totalCount, $"Обработка (FFmpeg)... {progress.Percent:F1}%", progress.Percent, progress.Fps, progress.Bitrate);
+            },
+            cancellationToken: cancellationToken
+        );
+    }
 
-        ProcessResult? success = null;
-        try
+    /// <summary>
+    /// Запускает mkvmerge для фильтрации дорожек и возвращает результат процесса.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="finalOutputFile">Путь результата.</param>
+    /// <param name="allTracks">Все дорожки файла.</param>
+    /// <param name="keepIds">ID сохраняемых дорожек.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="cancellationToken">Токен отмены.</param>
+    /// <returns>Результат процесса mkvmerge.</returns>
+    private async Task<ProcessResult?> RunMkvmergeFilterAsync(
+        string filePath,
+        string finalOutputFile,
+        List<MediaTrack> allTracks,
+        HashSet<int> keepIds,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        CancellationToken cancellationToken)
+    {
+        _logService.Write("script.stream_management.mkvmerge_started", LogLevel.Debug, LogStatus.Running, $"Запущен mkvmerge для фильтрации дорожек '{LogProps.FileName(filePath)}' -> '{LogProps.FileName(finalOutputFile)}'", source: Name, properties: LogProps.Create("Tool", "mkvmerge").With("InputName", LogProps.FileName(filePath)).With("OutputName", LogProps.FileName(finalOutputFile)));
+        var mkvmergeArgs = BuildTrackArgs(allTracks, keepIds);
+
+        var mkvInputs = new List<MkvInputSource>
         {
-            if (useFfmpeg)
-            {
-                _logService.Write("script.stream_management.ffmpeg_started", LogLevel.Debug, LogStatus.Running, $"Запущен FFmpeg для фильтрации дорожек '{LogProps.FileName(filePath)}' -> '{LogProps.FileName(finalOutputFile)}'", source: Name, properties: LogProps.Create("Tool", "ffmpeg").With("InputName", LogProps.FileName(filePath)).With("OutputName", LogProps.FileName(finalOutputFile)));
-                success = await _ffmpegRunner.RunAsync(
-                    inputPath: filePath,
-                    outputPath: finalOutputFile,
-                    extraArgs: ffmpegArgs,
-                    overwrite: overwrite,
-                    totalDuration: structure.Duration,
-                    onProgress: progress =>
-                    {
-                        progressCallback(fileIndex, totalCount, $"Обработка (FFmpeg)... {progress.Percent:F1}%", progress.Percent, progress.Fps, progress.Bitrate);
-                    },
-                    cancellationToken: cts.Token
-                );
-            }
-            else
-            {
-                _logService.Write("script.stream_management.mkvmerge_started", LogLevel.Debug, LogStatus.Running, $"Запущен mkvmerge для фильтрации дорожек '{LogProps.FileName(filePath)}' -> '{LogProps.FileName(finalOutputFile)}'", source: Name, properties: LogProps.Create("Tool", "mkvmerge").With("InputName", LogProps.FileName(filePath)).With("OutputName", LogProps.FileName(finalOutputFile)));
-                var mkvmergeArgs = BuildTrackArgs(structure.Tracks, keepIds);
+            new MkvInputSource(filePath, mkvmergeArgs)
+        };
 
-                var mkvInputs = new List<MkvInputSource>
-                {
-                    new MkvInputSource(filePath, mkvmergeArgs)
-                };
+        progressCallback(fileIndex, totalCount, "Фильтрация (mkvmerge)...", 30.0);
 
-                progressCallback(fileIndex, totalCount, "Фильтрация (mkvmerge)...", 30.0);
+        return await _mkvmergeRunner.RunAsync(
+            outputPath: finalOutputFile,
+            inputs: mkvInputs,
+            cancellationToken: cancellationToken
+        );
+    }
 
-                success = await _mkvmergeRunner.RunAsync(
-                    outputPath: finalOutputFile,
-                    inputs: mkvInputs,
-                    cancellationToken: cts.Token
-                );
-            }
-        }
-        catch (Exception ex)
-        {
-            string runErr = $"Критическая ошибка при обработке потоков для '{stem}'";
-            _logService.Write("script.stream_management.filter_failed", LogLevel.Error, LogStatus.Failed, $"Фильтрация дорожек для '{LogProps.FileName(filePath)}' не выполнена", ex, Name, properties: LogProps.Create("ErrorCode", "TRACK_FILTER_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
-            results.Add(runErr);
-        }
-        finally
-        {
-            cts.Cancel();
-            await cancelMonitorTask;
-        }
+    /// <summary>
+    /// Возвращает итог отмены: удаляет недописанный результат и логирует отмену.
+    /// </summary>
+    /// <param name="finalOutputFile">Путь результата.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <returns>Итог отмены обработки.</returns>
+    private ExecutionResult BuildCancelledResult(
+        string finalOutputFile,
+        List<string> results,
+        ExecutionContext context)
+    {
+        CleanupIfCancelled(finalOutputFile);
+        string cancelMsg = $"⚠ Обработка отменена пользователем: {Path.GetFileName(finalOutputFile)}";
+        _logService.Write("script.stream_management.cancelled", LogLevel.Info, LogStatus.Cancelled, cancelMsg, source: Name, properties: LogProps.Create("Reason", "UserRequested").With("CleanupState", "NotStarted"));
+        results.Add(cancelMsg);
+        return ExecutionResult.Cancelled(
+            context,
+            results,
+            errorCode: "cancelled",
+            outputFile: finalOutputFile,
+            outputExists: File.Exists(finalOutputFile),
+            cleanupState: CleanupState.Completed);
+    }
 
-        // 7. Обработка результатов
-        if (IsCancelled)
-        {
-            CleanupIfCancelled(finalOutputFile);
-            string cancelMsg = $"⚠ Обработка отменена пользователем: {Path.GetFileName(finalOutputFile)}";
-            _logService.Write("script.stream_management.cancelled", LogLevel.Info, LogStatus.Cancelled, cancelMsg, source: Name, properties: LogProps.Create("Reason", "UserRequested").With("CleanupState", "NotStarted"));
-            results.Add(cancelMsg);
-            return ExecutionResult.Cancelled(
-                context,
-                results,
-                errorCode: "cancelled",
-                outputFile: finalOutputFile,
-                outputExists: File.Exists(finalOutputFile),
-                cleanupState: CleanupState.Completed);
-        }
-
-        bool overwriteSource = GetSettingValue(settings, "overwrite_source", false);
-        bool deleteSource = GetSettingValue(settings, "delete_source", false);
+    /// <summary>
+    /// Логирует итог сборки и применяет политику исходника: замена результатом либо удаление оригинала.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="finalOutputFile">Путь результата.</param>
+    /// <param name="stem">Имя исходного файла без расширения для сообщений.</param>
+    /// <param name="success">Результат процесса сборки.</param>
+    /// <param name="overwriteSource">Заменять ли исходник готовым результатом.</param>
+    /// <param name="sourceReplaceAllowed">Задан ли отдельный каталог вывода (замена исходника тогда запрещена).</param>
+    /// <param name="deleteSource">Удалять ли оригинал после успешной обработки.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <returns>Признак того, что исходник заменён готовым результатом.</returns>
+    private async Task<bool> HandleOutcomeAsync(
+        string filePath,
+        string finalOutputFile,
+        string stem,
+        ProcessResult? success,
+        bool overwriteSource,
+        bool sourceReplaceAllowed,
+        bool deleteSource,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount)
+    {
         bool sourceReplaced = false;
 
         try
@@ -383,7 +668,7 @@ public sealed class StreamManagementScript : AbstractScript
                 _logService.Write("script.stream_management.completed", LogLevel.Info, LogStatus.Succeeded, successMsg, source: Name, properties: LogProps.Create("OutputName", LogProps.FileName(finalOutputFile)).With("Verified", true));
                 results.Add(successMsg);
 
-                if (overwriteSource && string.IsNullOrEmpty(outputPath))
+                if (overwriteSource && sourceReplaceAllowed)
                 {
                     sourceReplaced = await ReplaceSourceWithResultAsync(filePath, finalOutputFile, results);
                 }
@@ -408,6 +693,33 @@ public sealed class StreamManagementScript : AbstractScript
             _logService.Write("script.stream_management.failed", LogLevel.Error, LogStatus.Failed, $"Фильтрация дорожек для '{stem}' не выполнена", ex, Name, properties: LogProps.Create("ErrorCode", "TRACK_FILTER_FAILED").With("Retryable", true));
         }
 
+        return sourceReplaced;
+    }
+
+    /// <summary>
+    /// Строит итоговый статус выполнения по фактическому наличию результата и исходника.
+    /// </summary>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="finalOutputFile">Путь результата.</param>
+    /// <param name="success">Результат процесса сборки.</param>
+    /// <param name="overwriteSource">Заменять ли исходник готовым результатом.</param>
+    /// <param name="sourceReplaceAllowed">Задан ли отдельный каталог вывода (замена исходника тогда запрещена).</param>
+    /// <param name="deleteSource">Удалять ли оригинал после успешной обработки.</param>
+    /// <param name="sourceReplaced">Признак того, что исходник уже заменён готовым результатом.</param>
+    /// <returns>Итог выполнения для одного файла.</returns>
+    private ExecutionResult BuildFinalResult(
+        ExecutionContext context,
+        List<string> results,
+        string filePath,
+        string finalOutputFile,
+        ProcessResult? success,
+        bool overwriteSource,
+        bool sourceReplaceAllowed,
+        bool deleteSource,
+        bool sourceReplaced)
+    {
         if (sourceReplaced)
         {
             return ExecutionResult.Succeeded(
@@ -419,7 +731,7 @@ public sealed class StreamManagementScript : AbstractScript
         }
 
         bool outputReady = File.Exists(finalOutputFile);
-        if (overwriteSource && string.IsNullOrEmpty(outputPath))
+        if (overwriteSource && sourceReplaceAllowed)
         {
             if (success?.IsSuccess != true)
             {
