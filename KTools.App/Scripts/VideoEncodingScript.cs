@@ -510,54 +510,26 @@ public sealed class VideoEncodingScript : AbstractScript
         CancelPreviewCycle();
 
         // 1. Анализируем структуру исходного файла
-        MediaStructure? structure;
-        try
-        {
-            structure = await _mediaProbeService.ProbeAsync(filePath, cancellationToken);
-        }
-        catch (Exception ex)
-        {
-            string probeErr = $"❌ Ошибка анализа метаданных файла: {ex.Message}";
-            _logService.Write("script.video_encoding.probe_failed", LogLevel.Warning, LogStatus.PartiallySucceeded, $"Зондирование файла '{LogProps.FileName(filePath)}' не завершено, кодирование продолжится с начальными параметрами", ex, Name, properties: LogProps.Create("ErrorCode", "PROBE_FAILED").With("InputName", LogProps.FileName(filePath)));
-            progressCallback(fileIndex, totalCount, "Ошибка ffprobe", 0.0);
-            results.Add(probeErr);
-            return ExecutionResult.FromException(
-                context,
-                ex,
-                results,
-                errorCode: "probe-failed",
-                cleanupState: CleanupState.NotStarted);
-        }
+        (MediaStructure? structure, ExecutionResult? probeFailure) = await ProbeStructureAsync(
+            filePath,
+            fileIndex,
+            totalCount,
+            progressCallback,
+            results,
+            context,
+            cancellationToken);
 
-        if (structure == null)
+        if (structure is null)
         {
-            string err = $"❌ ОШИБКА анализа: {Path.GetFileName(filePath)}";
-            _logService.Write("script.video_encoding.failed", LogLevel.Error, LogStatus.Failed, err, source: Name, properties: LogProps.Create("ErrorCode", "VIDEO_ENCODING_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
-            progressCallback(fileIndex, totalCount, "Ошибка ffprobe", 0.0);
-            results.Add(err);
-            return ExecutionResult.Failed(
-                context,
-                results,
-                errorCode: "probe-empty",
-                retryable: true);
+            // Сбой зондирования всегда приходит вместе с null вместо структуры.
+            return probeFailure!;
         }
 
         // 2. Создаем временную директорию для извлечения ресурсов (шрифты, субтитры)
-        string tempDir = Path.Combine(Path.GetTempPath(), "vproc_" + Path.GetRandomFileName().Substring(0, 8));
-        try
+        (string tempDir, ExecutionResult? tempDirFailure) = CreateWorkDirectory(results, context);
+        if (tempDirFailure is not null)
         {
-            Directory.CreateDirectory(tempDir);
-        }
-        catch (Exception ex)
-        {
-            _logService.Write("script.video_encoding.temp_dir_failed", LogLevel.Error, LogStatus.Failed, "Временный каталог для встраивания дорожек не создан", ex, Name, properties: LogProps.Create("ErrorCode", "TEMP_DIR_FAILED").With("CleanupState", "NotStarted"));
-            results.Add("Ошибка создания временной папки");
-            return ExecutionResult.FromException(
-                context,
-                ex,
-                results,
-                errorCode: "temporary-directory-failed",
-                cleanupState: CleanupState.NotStarted);
+            return tempDirFailure;
         }
 
         string? tempSubFile = null;
@@ -571,267 +543,45 @@ public sealed class VideoEncodingScript : AbstractScript
         try
         {
             // 3. Извлечение шрифтов (вложений)
-            var fontAttachments = structure.GetFontAttachments();
-            int fontCount = 0;
-            if (fontAttachments.Count > 0)
-            {
-                progressCallback(fileIndex, totalCount, "Извлечение шрифтов...", 0.0);
-
-                string inputExt = Path.GetExtension(filePath).ToLowerInvariant();
-                bool isMkv = inputExt.Equals(".mkv", StringComparison.OrdinalIgnoreCase) || inputExt.Equals(".mka", StringComparison.OrdinalIgnoreCase);
-
-                var fontRequests = new List<(int StreamIndex, string OutputPath)>();
-                foreach (var font in fontAttachments)
-                {
-                    int ffmpegAttachmentIndex = isMkv
-                        ? structure.Tracks.Count + structure.Attachments.IndexOf(font)
-                        : font.AttachmentId;
-
-                    fontRequests.Add((ffmpegAttachmentIndex, Path.Combine(tempFontsDir, font.FileName)));
-                }
-
-                var extractedSet = new HashSet<string>(
-                    await _ffmpegRunner.ExtractAttachmentsBatchAsync(filePath, fontRequests, CancellationToken),
-                    StringComparer.OrdinalIgnoreCase);
-
-                foreach (var (ffmpegAttachmentIndex, outFontPath) in fontRequests)
-                {
-                    if (IsCancelled) break;
-
-                    bool fSuccess = extractedSet.Contains(outFontPath) || (File.Exists(outFontPath) && new FileInfo(outFontPath).Length > 0);
-                    if (!fSuccess)
-                    {
-                        ProcessResult attachResult = await _ffmpegRunner.ExtractAttachmentAsync(
-                            filePath,
-                            ffmpegAttachmentIndex,
-                            outFontPath,
-                            cancellationToken: CancellationToken);
-                        fSuccess = (attachResult.IsSuccess && File.Exists(outFontPath)) || extractedSet.Contains(outFontPath);
-                    }
-
-                    if (fSuccess)
-                    {
-                        fontCount++;
-                    }
-                }
-                _logService.Write("script.video_encoding.fonts_extracted", LogLevel.Debug, LogStatus.Succeeded, $"Встроенные шрифты извлечены во временный каталог, шрифтов: {fontCount}", source: Name, properties: LogProps.Create("Count", fontCount).With("InputName", LogProps.FileName(filePath)));
-            }
+            await ExtractFontsAsync(
+                filePath,
+                structure,
+                tempFontsDir,
+                fileIndex,
+                totalCount,
+                progressCallback);
 
             // 4. Поиск и извлечение субтитров для вшивания (burn-in)
             bool burnInSubtitles = GetSettingValue(settings, "burn_in_subtitles", true);
             if (burnInSubtitles)
             {
-                var defaultSubKeywords = new List<Dictionary<string, object>>
-                {
-                    new() { { "word", "Надписи" }, { "active", true } }
-                };
-                var subKeywords = GetSettingValue<List<Dictionary<string, object>>?>(settings, "sub_keywords", defaultSubKeywords) ?? defaultSubKeywords;
-                var activeSubKeywords = subKeywords
-                    .Where(d => d.TryGetValue("active", out var act) && SafeGetBool(act))
-                    .Select(d => d.TryGetValue("word", out var w) ? SafeGetString(w)?.ToLowerInvariant() : null)
-                    .Where(w => w != null)
-                    .ToList();
-
-                var subTracks = structure.GetSubtitleTracks();
-                MediaTrack? targetSubTrack = null;
-
-                // Сначала ищем по ключевым словам в названии трека
-                if (activeSubKeywords.Count > 0)
-                {
-                    foreach (var word in activeSubKeywords)
-                    {
-                        targetSubTrack = subTracks.FirstOrDefault(t => t.Name.ToLowerInvariant().Contains(word!));
-                        if (targetSubTrack != null) break;
-                    }
-                }
-
-                // Если по ключевым словам подходящих дорожек не найдено,
-                // действуем строго в соответствии с выбранной настройкой sub_not_found_action.
-                // Сравнение терпимо к регистру и пробелам, чтобы выбор «Спрашивать»
-                // из сохранённых настроек всегда приводил к запросу.
-                if (targetSubTrack == null)
-                {
-                    string notFoundAction = GetSettingValue(settings, "sub_not_found_action", "Пропускать хардсаб");
-                    bool askMode = string.Equals(notFoundAction?.Trim(), "Спрашивать", StringComparison.OrdinalIgnoreCase);
-                    if (askMode && subTracks.Count > 0 && _dialogService != null)
-                    {
-                        _logService.Write(
-                            "script.video_encoding.subtitles_prompt",
-                            LogLevel.Info,
-                            LogStatus.Running,
-                            $"Надписи по ключевым словам не найдены для файла '{LogProps.FileName(filePath)}', запрашивается выбор дорожки у пользователя",
-                            source: Name,
-                            properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
-
-                        progressCallback(fileIndex, totalCount, "Ожидание выбора субтитров...", 0.0);
-
-                        targetSubTrack = await _dialogService.ChooseSubtitleTrackAsync(Path.GetFileName(filePath), subTracks);
-
-                        if (targetSubTrack != null)
-                        {
-                            _logService.Write(
-                                "script.video_encoding.subtitles_chosen",
-                                LogLevel.Info,
-                                LogStatus.Succeeded,
-                                $"Пользователь выбрал дорожку субтитров #{targetSubTrack.TrackId} для вшивания в '{LogProps.FileName(filePath)}'",
-                                source: Name,
-                                properties: LogProps.Create("Index", targetSubTrack.TrackId).With("InputName", LogProps.FileName(filePath)));
-                        }
-                        else
-                        {
-                            _logService.Write(
-                                "script.video_encoding.subtitles_prompt_skipped",
-                                LogLevel.Info,
-                                LogStatus.Skipped,
-                                $"Пользователь пропустил выбор субтитров для '{LogProps.FileName(filePath)}', хардсаб не будет применен",
-                                source: Name,
-                                properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
-                        }
-                    }
-                    else if (!askMode)
-                    {
-                        _logService.Write(
-                            "script.video_encoding.subtitles_not_found_skipped",
-                            LogLevel.Info,
-                            LogStatus.Skipped,
-                            $"Надписи по ключевым словам не найдены для файла '{LogProps.FileName(filePath)}', хардсаб пропущен",
-                            source: Name,
-                            properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Value", notFoundAction));
-                    }
-                    else if (subTracks.Count == 0)
-                    {
-                        _logService.Write(
-                            "script.video_encoding.subtitles_not_found_skipped",
-                            LogLevel.Info,
-                            LogStatus.Skipped,
-                            $"В файле '{LogProps.FileName(filePath)}' нет дорожек субтитров, спрашивать не о чем: хардсаб пропущен",
-                            source: Name,
-                            properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Count", 0).With("Value", notFoundAction));
-                    }
-                    else
-                    {
-                        _logService.Write(
-                            "script.video_encoding.subtitles_prompt_unavailable",
-                            LogLevel.Warning,
-                            LogStatus.Skipped,
-                            $"Выбор дорожки субтитров для файла '{LogProps.FileName(filePath)}' недоступен: служба диалогов не подключена, хардсаб пропущен",
-                            source: Name,
-                            properties: LogProps.Create("ErrorCode", "DIALOG_UNAVAILABLE").With("InputName", LogProps.FileName(filePath)).With("Value", notFoundAction));
-                    }
-                }
+                MediaTrack? targetSubTrack = await SelectSubtitleTrackAsync(
+                    filePath,
+                    structure,
+                    settings,
+                    fileIndex,
+                    totalCount,
+                    progressCallback);
 
                 if (targetSubTrack != null)
                 {
-                    int relSubIdx = subTracks.ToList().IndexOf(targetSubTrack);
-                    tempSubFile = Path.Combine(tempDir, $"subs_{DateTime.Now.Ticks}.ass");
-
-                    progressCallback(fileIndex, totalCount, "Извлечение субтитров...", 0.0);
-                    _logService.Write("script.video_encoding.subtitles_extracted", LogLevel.Debug, LogStatus.Running, $"Субтитры #{targetSubTrack.TrackId} (относительный индекс {relSubIdx}) извлекаются во временный файл", source: Name, properties: LogProps.Create("Index", targetSubTrack.TrackId).With("Tool", "ffmpeg"));
-                    ProcessResult subtitleResult = await _ffmpegRunner.ExtractSubtitleAsync(
+                    tempSubFile = await ExtractBurnInSubtitlesAsync(
                         filePath,
-                        relSubIdx,
-                        tempSubFile,
-                        relative: true,
-                        cancellationToken: CancellationToken);
-                    bool extSubSuccess = subtitleResult.IsSuccess;
-
-                    if (extSubSuccess && File.Exists(tempSubFile))
-                    {
-                        // Очистка субтитров от нежелательных тегов оформления
-                        var stripKeywords = GetSettingValue<List<Dictionary<string, object>>?>(settings, "strip_keywords", null);
-                        var activeStrip = stripKeywords?
-                            .Where(d => d.TryGetValue("active", out var act) && SafeGetBool(act))
-                            .Select(d => d.TryGetValue("word", out var w) ? SafeGetString(w) : null)
-                            .Where(w => w != null)
-                            .ToList() ?? new List<string?>();
-
-                        if (activeStrip.Count > 0)
-                        {
-                            var lines = File.ReadAllLines(tempSubFile, System.Text.Encoding.UTF8);
-                            var cleanLines = new List<string>();
-                            int removedCount = 0;
-
-                            foreach (var line in lines)
-                            {
-                                bool shouldStrip = activeStrip.Any(word => line.Contains(word!));
-                                if (shouldStrip)
-                                {
-                                    removedCount++;
-                                    continue;
-                                }
-                                cleanLines.Add(line);
-                            }
-
-                            if (removedCount > 0)
-                            {
-                                File.WriteAllLines(tempSubFile, cleanLines, new System.Text.UTF8Encoding(false));
-                                _logService.Write("subtitle.cleanup.applied", LogLevel.Debug, LogStatus.Succeeded, $"Очистка субтитров: удалено строк оформления {removedCount}", source: Name, properties: LogProps.Create("Count", removedCount).With("InputName", LogProps.FileName(filePath)));
-                            }
-                        }
-                    }
-                    else
-                    {
-                        tempSubFile = null;
-                        _logService.Write("script.video_encoding.subtitles_skipped", LogLevel.Warning, LogStatus.PartiallySucceeded, "Субтитры для вшивания не извлечены, кодирование продолжится без них", source: Name, properties: LogProps.Create("ErrorCode", "SUBTITLES_EXTRACT_FAILED").With("InputName", LogProps.FileName(filePath)));
-                    }
+                        structure,
+                        settings,
+                        tempDir,
+                        targetSubTrack,
+                        fileIndex,
+                        totalCount,
+                        progressCallback);
                 }
             }
 
             // 5. Поиск аудиодорожки на основе языковых приоритетов
-            var audioLangPriority = GetSettingValue<List<Dictionary<string, object>>?>(settings, "audio_lang_priority", null);
-            var activeLangs = audioLangPriority?
-                .Where(d => d.TryGetValue("active", out var act) && SafeGetBool(act))
-                .Select(d => d.TryGetValue("word", out var w) ? SafeGetString(w)?.ToLowerInvariant().Trim() : null)
-                .Where(w => w != null)
-                .ToList() ?? new List<string?>();
-
-            var audioTracks = structure.GetAudioTracks();
-            MediaTrack? bestAudio = null;
-
-            if (activeLangs.Count > 0)
-            {
-                foreach (var lang in activeLangs)
-                {
-                    bestAudio = audioTracks.FirstOrDefault(t =>
-                    {
-                        string normTrack = AppConstants.NormalizeLanguage(t.Language);
-                        string normLang = AppConstants.NormalizeLanguage(lang!);
-                        return normTrack.Equals(normLang, StringComparison.OrdinalIgnoreCase) ||
-                               normTrack.Contains(normLang, StringComparison.OrdinalIgnoreCase) ||
-                               normLang.Contains(normTrack, StringComparison.OrdinalIgnoreCase);
-                    });
-
-                    if (bestAudio != null) break;
-                }
-            }
-
-            if (bestAudio == null)
-            {
-                bestAudio = audioTracks.FirstOrDefault(t => t.IsDefault || t.IsForced);
-            }
-
-            if (bestAudio == null)
-            {
-                bestAudio = audioTracks.FirstOrDefault();
-            }
-
-            int relAudioIdx = bestAudio != null ? audioTracks.ToList().IndexOf(bestAudio) : 0;
-            if (bestAudio != null)
-            {
-                _logService.Write("script.video_encoding.audio_selected", LogLevel.Debug, LogStatus.Succeeded, $"Выбрана аудиодорожка #{bestAudio.TrackId} (относительный индекс {relAudioIdx}, язык {LogRedactor.CompactSafeToken(bestAudio.Language)})", source: Name, properties: LogProps.Create("Index", bestAudio.TrackId).With("Language", LogRedactor.CompactSafeToken(bestAudio.Language)));
-            }
+            int relAudioIdx = SelectAudioTrackIndex(settings, structure);
 
             // 6. Вычисляем выходные пути
-            string targetDir = string.IsNullOrEmpty(outputPath)
-                ? Path.GetDirectoryName(filePath) ?? AppContext.BaseDirectory
-                : outputPath;
-
-            string containerExt = GetSettingValue(settings, "output_container", ".mkv");
-            if (!containerExt.StartsWith(".")) containerExt = "." + containerExt;
-
-            string stem = Path.GetFileNameWithoutExtension(filePath);
-            string targetFile = Path.Combine(targetDir, $"{stem}{containerExt}");
-            string finalOutputFile = GetSafeOutputPath(filePath, targetFile, settings);
+            (string finalOutputFile, string containerExt) = ResolveFinalOutputPath(filePath, outputPath, settings);
 
             // Объявляем finalOutputFile на уровне выше, чтобы она была доступна в catch блоке
             _finalOutputFileForCleanup = finalOutputFile;
@@ -855,215 +605,24 @@ public sealed class VideoEncodingScript : AbstractScript
             var ffmpegArgs = new List<string>();
 
             // А) Видеопараметры
-            string encoderId = GetSettingValue(settings, "encoder", "cpu");
-            // Миграция сохранённых конфигураций времён отдельного X265Encoder:
-            // старый идентификатор молча трактуется как CPU с кодеком HEVC по умолчанию,
-            // все прежние настройки x265_* продолжают применяться без изменений.
-            if (encoderId.Equals("x265", StringComparison.OrdinalIgnoreCase))
-            {
-                encoderId = "cpu";
-            }
-            bool force10Bit = GetSettingValue(settings, "force_10bit", false);
-            bool lossless = GetSettingValue(settings, "lossless", false);
-
-            var encoderInstance = _encoderRegistry.GetEncoderById(encoderId)
-                ?? _encoderRegistry.GetAvailableEncoders().FirstOrDefault(e => e.DisplayName == encoderId);
-
-            if (encoderInstance == null)
-            {
-                // Фолбэк: очередь с encoder=nvenc на машине без NVENC кодируется программным CPU,
-                // а не роняет задачу. Предупреждение фиксируется в журнале.
-                if (encoderId.Equals("nvenc", StringComparison.OrdinalIgnoreCase))
-                {
-                    encoderInstance = _encoderRegistry.GetEncoderById("cpu")
-                        ?? _encoderRegistry.GetAvailableEncoders().FirstOrDefault(e => e.DisplayName == "CPU");
-                }
-
-                if (encoderInstance == null)
-                {
-                    throw new InvalidOperationException($"Энкодер '{encoderId}' не найден или не поддерживается оборудованием.");
-                }
-
-                _logService.Write(
-                    "script.video_encoding.encoder_fallback",
-                    LogLevel.Warning,
-                    LogStatus.PartiallySucceeded,
-                    $"Аппаратный энкодер '{encoderId}' недоступен на текущем оборудовании, кодирование продолжится программным энкодером CPU",
-                    source: Name,
-                    properties: LogProps.Create("ErrorCode", "ENCODER_FALLBACK_CPU").With("Value", "cpu"));
-            }
-
-            // Активный кодек пробрасываем из настройки того энкодера, который реально выбран:
-            // иначе NVENC всегда получал бы пустое имя и резолвился в HEVC-дефолт.
-            string codecKey = encoderInstance.StableId.Equals("nvenc", StringComparison.OrdinalIgnoreCase)
-                ? NvencEncoder.CodecSettingKey
-                : CpuEncoder.CodecSettingKey;
-
-            var encoderContext = new KTools_App.Encoders.EncoderSharedContext(
-                IsLossless: lossless,
-                Force10Bit: force10Bit,
-                ContainerExtension: containerExt,
-                CodecName: GetSettingValue(settings, codecKey, string.Empty)
-            );
-
+            var (encoderInstance, encoderContext) = ResolveVideoEncoder(settings, containerExt);
             var encoderArgs = encoderInstance.BuildEncoderArguments(settings, encoderContext);
             ffmpegArgs.AddRange(encoderArgs);
 
             // Б) Аудиопараметры
-            string audioCodec = GetSettingValue(settings, "audio_codec", "copy");
-            ffmpegArgs.AddRange(new[] { "-c:a", audioCodec });
-
-            if (audioCodec != "copy")
-            {
-                ffmpegArgs.AddRange(new[] { "-b:a", GetSettingValue(settings, "audio_bitrate", "320k") });
-                string ac = GetSettingValue(settings, "audio_channels", "Original");
-                if (ac == "2")
-                {
-                    // Даунмикс в стерео с коэффициентами HandBrake (обход rematrix_maxval)
-                    ffmpegArgs.AddRange(new[] { "-af", AppConstants.FFmpegAudio.StereoDownmixPanFilter });
-                }
-                else if (ac != "Original")
-                {
-                    ffmpegArgs.AddRange(new[] { "-ac", ac });
-                }
-            }
+            AddAudioArguments(ffmpegArgs, settings);
 
             // В) Видеофильтры (Hardsub приоритет 0, AutoCrop приоритет 10, AutoScale приоритет 20)
-            var videoFilters = new List<string>();
-
-            if (burnInSubtitles && tempSubFile != null && File.Exists(tempSubFile))
-            {
-                string escapedSubPath = EscapeFilterPath(tempSubFile);
-                string escapedFontsDir = EscapeFilterPath(tempFontsDir);
-                videoFilters.Add($"subtitles=filename='{escapedSubPath}':fontsdir='{escapedFontsDir}'");
-            }
-
-            // Исходное разрешение видеодорожки — общая база для кропа и скейла.
-            // Все варианты выходного разрешения вычисляются от кадра после кропа, иначе от исходника.
-            var videoTrackForFilters = structure.GetVideoTracks().FirstOrDefault();
-            string sourceResForFilters = videoTrackForFilters?.Resolution ?? string.Empty;
-            TryParseResolution(sourceResForFilters, out int baseSrcW, out int baseSrcH);
-            int srcW = baseSrcW;
-            int srcH = baseSrcH;
-            string sourceRes = sourceResForFilters;
-
-            // Итог кропа (приоритет 10) — база для скейла (приоритет 20).
-            int croppedW = 0;
-            int croppedH = 0;
-            bool cropApplied = false;
-
-            bool autoCropEnabled = GetSettingValue(settings, "autocrop_enabled", false);
-            if (autoCropEnabled)
-            {
-                // Повторное зондирование не запускаем: пригодный кэш фонового превью переиспользуется,
-                // иначе детектирование выполняется общим методом и складывается в кэш для превью.
-                string cropFingerprint = BuildCropFingerprint(settings);
-                CropDetectionResult cropResult;
-                if (TryGetCachedCrop(filePath, cropFingerprint, out CropPreviewEntry? cachedCrop) && cachedCrop != null)
-                {
-                    cropResult = new CropDetectionResult(cachedCrop.Applied, cachedCrop.Width, cachedCrop.Height, cachedCrop.Filter);
-                }
-                else
-                {
-                    cropResult = await DetectCropMultiPointAsync(
-                        filePath,
-                        settings,
-                        srcW,
-                        srcH,
-                        structure.Duration,
-                        progressCallback,
-                        fileIndex,
-                        totalCount,
-                        CancellationToken);
-                    StoreCropCache(filePath, cropFingerprint, cropResult);
-                }
-
-                if (cropResult is { Applied: true, Filter: not null })
-                {
-                    videoFilters.Add(cropResult.Filter);
-                    croppedW = cropResult.Width;
-                    croppedH = cropResult.Height;
-                    cropApplied = true;
-
-                    string cropBadgeText = !string.IsNullOrEmpty(sourceRes)
-                        ? $"{sourceRes} ➔ {cropResult.Width}x{cropResult.Height}"
-                        : $"{cropResult.Width}x{cropResult.Height}";
-
-                    var queueItem = FilesQueue.FirstOrDefault(f =>
-                        f.FilePath.Equals(filePath, StringComparison.OrdinalIgnoreCase));
-                    if (queueItem != null)
-                    {
-                        queueItem.CropBadgeText = cropBadgeText;
-                        _logService.Write("crop.badge.updated", LogLevel.Debug, LogStatus.Changed, $"Бейдж кадрирования обновлён для '{LogProps.FileName(filePath)}': {cropBadgeText}", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
-                    }
-                }
-            }
-
-            // В) Продолжение: масштабирование (AutoScale, приоритет 20) строго после кропа.
-            // Базой расчёта служит разрешение после кропа, иначе исходное разрешение видеодорожки.
-            // База умножается на коэффициент строго пропорционально, итог приводится к стандартному ряду.
-            bool resizeEnabled = GetSettingValue(settings, "resize_enabled", false);
-            if (resizeEnabled)
-            {
-                string resizeFactorText = GetFactorText(settings, "resize_factor", "0.5");
-                string resizeAlgorithm = GetSettingValue(settings, "resize_algorithm", "lanczos") ?? "lanczos";
-                bool allowUpscale = GetSettingValue(settings, "resize_allow_upscale", false);
-
-                if (!string.Equals(resizeAlgorithm, "lanczos", StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(resizeAlgorithm, "bicubic", StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(resizeAlgorithm, "bilinear", StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(resizeAlgorithm, "spline", StringComparison.OrdinalIgnoreCase))
-                {
-                    resizeAlgorithm = "lanczos";
-                }
-
-                int effBaseW = cropApplied ? croppedW : baseSrcW;
-                int effBaseH = cropApplied ? croppedH : baseSrcH;
-
-                bool computed = TryComputeScaleTarget(effBaseW, effBaseH, resizeFactorText, out int targetW, out int targetH, out string skipReason);
-                if (computed && !allowUpscale && (targetW > effBaseW || targetH > effBaseH))
-                {
-                    computed = false;
-                    skipReason = "UpscaleDenied";
-                }
-
-                if (computed)
-                {
-                    string scaleFilter = BuildScaleFilter(targetW, targetH, resizeAlgorithm);
-                    videoFilters.Add(scaleFilter);
-                    _logService.Write("scale.applied", LogLevel.Info, LogStatus.Succeeded, $"Масштабирование применено: {effBaseW}x{effBaseH} ➔ {targetW}x{targetH} (алгоритм {resizeAlgorithm})", source: Name, properties: LogProps.Create("Resolution", $"{targetW}x{targetH}").With("Value", scaleFilter).With("Mode", "factor"));
-
-                    var scaleQueueItem = FilesQueue.FirstOrDefault(f =>
-                        f.FilePath.Equals(filePath, StringComparison.OrdinalIgnoreCase));
-                    if (scaleQueueItem != null)
-                    {
-                        if (cropApplied && !string.IsNullOrEmpty(scaleQueueItem.CropBadgeText))
-                        {
-                            scaleQueueItem.CropBadgeText += $" ➔ {targetW}x{targetH}";
-                        }
-                        else
-                        {
-                            scaleQueueItem.CropBadgeText = !string.IsNullOrEmpty(sourceResForFilters)
-                                ? $"{sourceResForFilters} ➔ {targetW}x{targetH}"
-                                : $"{targetW}x{targetH}";
-                        }
-                    }
-                }
-                else
-                {
-                    string skipMessage = skipReason switch
-                    {
-                        "ResolutionUnknown" => "Масштабирование пропущено: не удалось определить разрешение исходного видео",
-                        "UpscaleDenied" => $"Масштабирование пропущено: целевое разрешение больше текущего {effBaseW}x{effBaseH}, а увеличение запрещено настройкой",
-                        "TargetEqualsSource" => "Масштабирование пропущено: целевое разрешение совпадает с текущим",
-                        "InvalidTarget" => "Масштабирование пропущено: задано некорректное целевое разрешение",
-                        "InvalidFactor" => "Масштабирование пропущено: задан некорректный коэффициент масштаба",
-                        _ => "Масштабирование пропущено: целевое разрешение не вычислено"
-                    };
-                    string baseResolutionText = effBaseW > 0 && effBaseH > 0 ? $"{effBaseW}x{effBaseH}" : "unknown";
-                    _logService.Write("scale.skipped", LogLevel.Debug, LogStatus.Skipped, skipMessage, source: Name, properties: LogProps.Create("Reason", skipReason).With("Resolution", baseResolutionText).With("Value", resizeFactorText));
-                }
-            }
+            List<string> videoFilters = await BuildVideoFiltersAsync(
+                filePath,
+                settings,
+                structure,
+                tempSubFile,
+                tempFontsDir,
+                burnInSubtitles,
+                fileIndex,
+                totalCount,
+                progressCallback);
 
             if (videoFilters.Count > 0)
             {
@@ -1071,141 +630,38 @@ public sealed class VideoEncodingScript : AbstractScript
                 ffmpegArgs.Add(string.Join(",", videoFilters));
             }
 
-            // ГПУ-конвертация пиксельного формата (например, 8→10 бит через scale_cuda):
-            // только когда цепочка пуста — кроп, ресайз и субтитры всё равно стаскивают
-            // кадр на CPU, и там конвертация уже идёт в том же проходе бесплатно.
-            // Проба scale_cuda не пройдена — действует прежний CPU-путь через -pix_fmt.
-            // Важно: -pix_fmt при GPU-пути убирается — иначе ffmpeg добавляет в конец
-            // программный format-фильтр и склейка cuda→CPU падает на инициализации.
-            // Декодеру приказывается держать кадры на GPU (-hwaccel_output_format cuda),
-            // иначе вход фильтра получит уже скачанный кадр и тоже упадёт.
-            bool gpuFormatUsed = false;
-            string? gpuFormatFilter = null;
-            if (videoFilters.Count == 0 && _encoderRegistry.IsGpuFormatConversionSupported)
-            {
-                gpuFormatFilter = encoderInstance.GetGpuFormatFilter(settings, encoderContext);
-            }
-            if (!string.IsNullOrEmpty(gpuFormatFilter))
-            {
-                int pixFmtIndex = ffmpegArgs.IndexOf("-pix_fmt");
-                if (pixFmtIndex >= 0 && pixFmtIndex + 1 < ffmpegArgs.Count)
-                {
-                    ffmpegArgs.RemoveRange(pixFmtIndex, 2);
-                }
-                ffmpegArgs.Add("-vf");
-                ffmpegArgs.Add(gpuFormatFilter);
-                gpuFormatUsed = true;
-                _logService.Write("scale_cuda.applied", LogLevel.Debug, LogStatus.Succeeded, $"Конвертация пиксельного формата выполняется на GPU: '{gpuFormatFilter}'", source: Name, properties: LogProps.Create("Value", gpuFormatFilter).With("Tool", "ffmpeg"));
-            }
+            // ГПУ-конвертация пиксельного формата (например, 8→10 бит через scale_cuda)
+            (bool gpuFormatUsed, string? gpuFormatFilter) = ApplyGpuFormatConversion(
+                ffmpegArgs,
+                videoFilters,
+                settings,
+                encoderInstance,
+                encoderContext);
 
             // Г) Маппинг и общие флаги
-            ffmpegArgs.AddRange(new[] {
-                "-map", "0:v:0",
-                "-map", $"0:a:{relAudioIdx}?"
-            });
-
-            var containerTag = encoderInstance.GetContainerTag(settings, encoderContext);
-            if (!string.IsNullOrEmpty(containerTag))
-            {
-                ffmpegArgs.AddRange(new[] { "-tag:v", containerTag });
-            }
-
-            if (containerExt.Equals(".mp4", StringComparison.OrdinalIgnoreCase))
-            {
-                ffmpegArgs.AddRange(new[] { "-movflags", "+faststart" });
-            }
-
-            ffmpegArgs.AddRange(new[] {
-                "-map_metadata", "-1"
-            });
-
-            // Д) Аппаратное декодирование на входе.
-            // При GPU-конвертации кадры обязаны оставаться на GPU до самого энкодера,
-            // иначе scale_cuda получит скачанный кадр и упадёт на инициализации.
-            var inputArgs = await encoderInstance.BuildInputArgumentsAsync(structure, CancellationToken);
-            if (gpuFormatUsed)
-            {
-                inputArgs.AddRange(new[] { "-hwaccel_output_format", "cuda" });
-            }
+            AddMappingAndContainerArguments(
+                ffmpegArgs,
+                relAudioIdx,
+                containerExt,
+                settings,
+                encoderInstance,
+                encoderContext);
 
             // 8. Запуск процесса кодирования
-            _logService.Write("script.video_encoding.ffmpeg_started", LogLevel.Debug, LogStatus.Running, $"Запущен FFmpeg для кодирования видео '{LogProps.FileName(filePath)}' -> '{LogProps.FileName(finalOutputFile)}'", source: Name, properties: LogProps.Create("Tool", "ffmpeg").With("InputName", LogProps.FileName(filePath)).With("OutputName", LogProps.FileName(finalOutputFile)));
-            progressCallback(fileIndex, totalCount, "Кодирование видео...", 0.0);
+            ProcessResult? success = await RunEncoderAsync(
+                filePath,
+                finalOutputFile,
+                ffmpegArgs,
+                overwrite,
+                structure,
+                gpuFormatUsed,
+                gpuFormatFilter,
+                encoderInstance,
+                encoderContext,
+                progressCallback,
+                fileIndex,
+                totalCount);
 
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken);
-
-            ProcessResult? success = null;
-            try
-            {
-                success = await _ffmpegRunner.RunAsync(
-                    inputPath: filePath,
-                    outputPath: finalOutputFile,
-                    extraArgs: ffmpegArgs,
-                    inputArgs: inputArgs.Count > 0 ? inputArgs : null,
-                    overwrite: overwrite,
-                    totalDuration: structure.Duration,
-                    onProgress: progress =>
-                    {
-                        string msg = $"Кодирование | {progress.Percent:F1}%";
-                        if (progress.Fps.HasValue) msg += $" | FPS: {Convert.ToInt32(progress.Fps.Value)}";
-                        if (!string.IsNullOrEmpty(progress.Bitrate)) msg += $" | {progress.Bitrate}";
-                        if (progress.Speed.HasValue) msg += $" | Скорость: {progress.Speed.Value:F1}x";
-                        if (!string.IsNullOrEmpty(progress.Eta)) msg += $" | ETA: {progress.Eta}";
-
-                        progressCallback(fileIndex, totalCount, msg, progress.Percent, progress.Fps, progress.Bitrate);
-                    },
-                    cancellationToken: cts.Token
-                );
-            }
-            finally
-            {
-            }
-
-            // Рантайм-фолбэк: GPU-фильтр падает на этапе инициализации, если декодер
-            // отдал кадры из системной памяти (экзотический кодек без NVDEC).
-            // Падение быстрое (ни одного кадра), поэтому повтор тем же CPU-путём
-            // через -pix_fmt безопасен и выполняется ровно один раз.
-            if (!IsCancelled && gpuFormatUsed && success?.IsSuccess != true
-                && success?.OutputTail?.Contains("scale_cuda", StringComparison.OrdinalIgnoreCase) == true)
-            {
-                int vfIndex = ffmpegArgs.IndexOf("-vf");
-                if (vfIndex >= 0 && vfIndex + 1 < ffmpegArgs.Count)
-                {
-                    ffmpegArgs.RemoveRange(vfIndex, 2);
-                }
-                // Возвращаем явный -pix_fmt: без него повтор закодировал бы в 8 бит,
-                // молча нарушив запрошенный force_10bit.
-                ffmpegArgs.AddRange(new[] { "-pix_fmt", encoderInstance.GetPixelFormat(encoderContext) });
-                // Убираем и требование держать кадры на GPU: повтор идёт CPU-путём,
-                // входной формат заново выберет сам декодер через авто-даунлоад.
-                int hwOutIndex = inputArgs.IndexOf("-hwaccel_output_format");
-                if (hwOutIndex >= 0 && hwOutIndex + 1 < inputArgs.Count)
-                {
-                    inputArgs.RemoveRange(hwOutIndex, 2);
-                }
-                gpuFormatUsed = false;
-                _logService.Write("scale_cuda.fallback_to_cpu", LogLevel.Warning, LogStatus.RetryScheduled, $"GPU-конвертация отклонена декодером, повторяется тем же CPU-путём: '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("Reason", "ScaleCudaInitFailed").With("Value", gpuFormatFilter ?? string.Empty));
-                progressCallback(fileIndex, totalCount, "Повтор CPU-путём...", 0.0);
-                success = await _ffmpegRunner.RunAsync(
-                    inputPath: filePath,
-                    outputPath: finalOutputFile,
-                    extraArgs: ffmpegArgs,
-                    inputArgs: inputArgs.Count > 0 ? inputArgs : null,
-                    overwrite: overwrite,
-                    totalDuration: structure.Duration,
-                    onProgress: progress =>
-                    {
-                        string msg = $"Кодирование | {progress.Percent:F1}%";
-                        if (progress.Fps.HasValue) msg += $" | FPS: {Convert.ToInt32(progress.Fps.Value)}";
-                        if (!string.IsNullOrEmpty(progress.Bitrate)) msg += $" | {progress.Bitrate}";
-                        if (progress.Speed.HasValue) msg += $" | Скорость: {progress.Speed.Value:F1}x";
-                        if (!string.IsNullOrEmpty(progress.Eta)) msg += $" | ETA: {progress.Eta}";
-
-                        progressCallback(fileIndex, totalCount, msg, progress.Percent, progress.Fps, progress.Bitrate);
-                    },
-                    cancellationToken: cts.Token
-                );
-            }
             resultSucceeded = success?.IsSuccess == true;
             resultOutputFile = finalOutputFile;
 
@@ -1225,27 +681,16 @@ public sealed class VideoEncodingScript : AbstractScript
                     cleanupState: CleanupState.Completed);
             }
 
-            if (success?.IsSuccess == true && File.Exists(finalOutputFile))
-            {
-                progressCallback(fileIndex, totalCount, "Завершено!", 100.0);
-                string successMsg = $"✅ ОБРАБОТАНО: {Path.GetFileName(finalOutputFile)}";
-                _logService.Write("script.video_encoding.completed", LogLevel.Info, LogStatus.Succeeded, successMsg, source: Name, properties: LogProps.Create("OutputName", LogProps.FileName(finalOutputFile)).With("Verified", true));
-                results.Add(successMsg);
-
-                bool overwriteSource = GetSettingValue(settings, "overwrite_source", false);
-                if (overwriteSource && string.IsNullOrEmpty(outputPath))
-                {
-                    replaceSourceRequested = true;
-                    sourceReplaced = await ReplaceSourceWithResultAsync(filePath, finalOutputFile, results);
-                }
-            }
-            else
-            {
-                await CleanupFailedOutputFileAsync(finalOutputFile);
-                string failMsg = $"❌ ОШИБКА кодирования файла: {Path.GetFileName(filePath)}";
-                _logService.Write("script.video_encoding.failed", LogLevel.Error, LogStatus.Failed, failMsg, source: Name, properties: LogProps.Create("ErrorCode", "VIDEO_ENCODING_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
-                results.Add(failMsg);
-            }
+            (replaceSourceRequested, sourceReplaced) = await HandleEncodingOutcomeAsync(
+                filePath,
+                finalOutputFile,
+                settings,
+                outputPath,
+                success,
+                progressCallback,
+                fileIndex,
+                totalCount,
+                results);
         }
         catch (Exception ex)
         {
@@ -1272,30 +717,946 @@ public sealed class VideoEncodingScript : AbstractScript
         {
             _isExecuting = false;
             // Очищаем временную папку
-            try
+            DeleteWorkDirectory(tempDir);
+        }
+
+        return BuildFinalOutcome(
+            filePath,
+            outputPath,
+            settings,
+            results,
+            context,
+            sourceReplaced,
+            replaceSourceRequested,
+            resultSucceeded,
+            resultOutputFile);
+    }
+
+    /// <summary>
+    /// Зондирует структуру исходного файла и возвращает сбой, если анализ не удался.
+    /// </summary>
+    private async Task<(MediaStructure? Structure, ExecutionResult? Failure)> ProbeStructureAsync(
+        string filePath,
+        int fileIndex,
+        int totalCount,
+        ScriptProgressCallback progressCallback,
+        List<string> results,
+        ExecutionContext context,
+        CancellationToken cancellationToken)
+    {
+        MediaStructure? structure;
+        try
+        {
+            structure = await _mediaProbeService.ProbeAsync(filePath, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            string probeErr = $"❌ Ошибка анализа метаданных файла: {ex.Message}";
+            _logService.Write("script.video_encoding.probe_failed", LogLevel.Warning, LogStatus.PartiallySucceeded, $"Зондирование файла '{LogProps.FileName(filePath)}' не завершено, кодирование продолжится с начальными параметрами", ex, Name, properties: LogProps.Create("ErrorCode", "PROBE_FAILED").With("InputName", LogProps.FileName(filePath)));
+            progressCallback(fileIndex, totalCount, "Ошибка ffprobe", 0.0);
+            results.Add(probeErr);
+            return (null, ExecutionResult.FromException(
+                context,
+                ex,
+                results,
+                errorCode: "probe-failed",
+                cleanupState: CleanupState.NotStarted));
+        }
+
+        if (structure == null)
+        {
+            string err = $"❌ ОШИБКА анализа: {Path.GetFileName(filePath)}";
+            _logService.Write("script.video_encoding.failed", LogLevel.Error, LogStatus.Failed, err, source: Name, properties: LogProps.Create("ErrorCode", "VIDEO_ENCODING_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
+            progressCallback(fileIndex, totalCount, "Ошибка ffprobe", 0.0);
+            results.Add(err);
+            return (null, ExecutionResult.Failed(
+                context,
+                results,
+                errorCode: "probe-empty",
+                retryable: true));
+        }
+
+        return (structure, null);
+    }
+
+    /// <summary>
+    /// Создаёт временный каталог для извлечения ресурсов (шрифты, субтитры).
+    /// </summary>
+    private (string TempDir, ExecutionResult? Failure) CreateWorkDirectory(
+        List<string> results,
+        ExecutionContext context)
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "vproc_" + Path.GetRandomFileName().Substring(0, 8));
+        try
+        {
+            Directory.CreateDirectory(tempDir);
+        }
+        catch (Exception ex)
+        {
+            _logService.Write("script.video_encoding.temp_dir_failed", LogLevel.Error, LogStatus.Failed, "Временный каталог для встраивания дорожек не создан", ex, Name, properties: LogProps.Create("ErrorCode", "TEMP_DIR_FAILED").With("CleanupState", "NotStarted"));
+            results.Add("Ошибка создания временной папки");
+            return (tempDir, ExecutionResult.FromException(
+                context,
+                ex,
+                results,
+                errorCode: "temporary-directory-failed",
+                cleanupState: CleanupState.NotStarted));
+        }
+        return (tempDir, null);
+    }
+
+    /// <summary>
+    /// Извлекает встроенные шрифты во временный каталог.
+    /// </summary>
+    private async Task ExtractFontsAsync(
+        string filePath,
+        MediaStructure structure,
+        string tempFontsDir,
+        int fileIndex,
+        int totalCount,
+        ScriptProgressCallback progressCallback)
+    {
+        var fontAttachments = structure.GetFontAttachments();
+        int fontCount = 0;
+        if (fontAttachments.Count > 0)
+        {
+            progressCallback(fileIndex, totalCount, "Извлечение шрифтов...", 0.0);
+
+            string inputExt = Path.GetExtension(filePath).ToLowerInvariant();
+            bool isMkv = inputExt.Equals(".mkv", StringComparison.OrdinalIgnoreCase) || inputExt.Equals(".mka", StringComparison.OrdinalIgnoreCase);
+
+            var fontRequests = new List<(int StreamIndex, string OutputPath)>();
+            foreach (var font in fontAttachments)
             {
-                if (Directory.Exists(tempDir))
+                int ffmpegAttachmentIndex = isMkv
+                    ? structure.Tracks.Count + structure.Attachments.IndexOf(font)
+                    : font.AttachmentId;
+
+                fontRequests.Add((ffmpegAttachmentIndex, Path.Combine(tempFontsDir, font.FileName)));
+            }
+
+            var extractedSet = new HashSet<string>(
+                await _ffmpegRunner.ExtractAttachmentsBatchAsync(filePath, fontRequests, CancellationToken),
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (var (ffmpegAttachmentIndex, outFontPath) in fontRequests)
+            {
+                if (IsCancelled) break;
+
+                bool fSuccess = extractedSet.Contains(outFontPath) || (File.Exists(outFontPath) && new FileInfo(outFontPath).Length > 0);
+                if (!fSuccess)
                 {
-                    Directory.Delete(tempDir, recursive: true);
+                    ProcessResult attachResult = await _ffmpegRunner.ExtractAttachmentAsync(
+                        filePath,
+                        ffmpegAttachmentIndex,
+                        outFontPath,
+                        cancellationToken: CancellationToken);
+                    fSuccess = (attachResult.IsSuccess && File.Exists(outFontPath)) || extractedSet.Contains(outFontPath);
+                }
+
+                if (fSuccess)
+                {
+                    fontCount++;
                 }
             }
-            catch (Exception ex)
+            _logService.Write("script.video_encoding.fonts_extracted", LogLevel.Debug, LogStatus.Succeeded, $"Встроенные шрифты извлечены во временный каталог, шрифтов: {fontCount}", source: Name, properties: LogProps.Create("Count", fontCount).With("InputName", LogProps.FileName(filePath)));
+        }
+    }
+
+    /// <summary>
+    /// Находит дорожку субтитров для вшивания: по ключевым словам, затем по настройке или вопросу пользователю.
+    /// </summary>
+    private async Task<MediaTrack?> SelectSubtitleTrackAsync(
+        string filePath,
+        MediaStructure structure,
+        Dictionary<string, object> settings,
+        int fileIndex,
+        int totalCount,
+        ScriptProgressCallback progressCallback)
+    {
+        var defaultSubKeywords = new List<Dictionary<string, object>>
+        {
+            new() { { "word", "Надписи" }, { "active", true } }
+        };
+        var subKeywords = GetSettingValue<List<Dictionary<string, object>>?>(settings, "sub_keywords", defaultSubKeywords) ?? defaultSubKeywords;
+        var activeSubKeywords = subKeywords
+            .Where(d => d.TryGetValue("active", out var act) && SafeGetBool(act))
+            .Select(d => d.TryGetValue("word", out var w) ? SafeGetString(w)?.ToLowerInvariant() : null)
+            .Where(w => w != null)
+            .ToList();
+
+        var subTracks = structure.GetSubtitleTracks();
+        MediaTrack? targetSubTrack = null;
+
+        // Сначала ищем по ключевым словам в названии трека
+        if (activeSubKeywords.Count > 0)
+        {
+            foreach (var word in activeSubKeywords)
             {
-                _logService.Write(
-                    "video_encoding.cleanup_failed",
-                    LogLevel.Warning,
-                    LogStatus.PartiallySucceeded,
-                    "Не удалось удалить временную папку кодирования",
-                    ex,
-                    "VideoEncodingScript",
-                    properties: new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        ["Stage"] = "cleanup",
-                        ["CleanupState"] = "failed"
-                    });
+                targetSubTrack = subTracks.FirstOrDefault(t => t.Name.ToLowerInvariant().Contains(word!));
+                if (targetSubTrack != null) break;
             }
         }
 
+        // Если по ключевым словам подходящих дорожек не найдено,
+        // действуем строго в соответствии с выбранной настройкой sub_not_found_action.
+        // Сравнение терпимо к регистру и пробелам, чтобы выбор «Спрашивать»
+        // из сохранённых настроек всегда приводил к запросу.
+        if (targetSubTrack == null)
+        {
+            string notFoundAction = GetSettingValue(settings, "sub_not_found_action", "Пропускать хардсаб");
+            bool askMode = string.Equals(notFoundAction?.Trim(), "Спрашивать", StringComparison.OrdinalIgnoreCase);
+            if (askMode && subTracks.Count > 0 && _dialogService != null)
+            {
+                _logService.Write(
+                    "script.video_encoding.subtitles_prompt",
+                    LogLevel.Info,
+                    LogStatus.Running,
+                    $"Надписи по ключевым словам не найдены для файла '{LogProps.FileName(filePath)}', запрашивается выбор дорожки у пользователя",
+                    source: Name,
+                    properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
+
+                progressCallback(fileIndex, totalCount, "Ожидание выбора субтитров...", 0.0);
+
+                targetSubTrack = await _dialogService.ChooseSubtitleTrackAsync(Path.GetFileName(filePath), subTracks);
+
+                if (targetSubTrack != null)
+                {
+                    _logService.Write(
+                        "script.video_encoding.subtitles_chosen",
+                        LogLevel.Info,
+                        LogStatus.Succeeded,
+                        $"Пользователь выбрал дорожку субтитров #{targetSubTrack.TrackId} для вшивания в '{LogProps.FileName(filePath)}'",
+                        source: Name,
+                        properties: LogProps.Create("Index", targetSubTrack.TrackId).With("InputName", LogProps.FileName(filePath)));
+                }
+                else
+                {
+                    _logService.Write(
+                        "script.video_encoding.subtitles_prompt_skipped",
+                        LogLevel.Info,
+                        LogStatus.Skipped,
+                        $"Пользователь пропустил выбор субтитров для '{LogProps.FileName(filePath)}', хардсаб не будет применен",
+                        source: Name,
+                        properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
+                }
+            }
+            else if (!askMode)
+            {
+                _logService.Write(
+                    "script.video_encoding.subtitles_not_found_skipped",
+                    LogLevel.Info,
+                    LogStatus.Skipped,
+                    $"Надписи по ключевым словам не найдены для файла '{LogProps.FileName(filePath)}', хардсаб пропущен",
+                    source: Name,
+                    properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Value", notFoundAction));
+            }
+            else if (subTracks.Count == 0)
+            {
+                _logService.Write(
+                    "script.video_encoding.subtitles_not_found_skipped",
+                    LogLevel.Info,
+                    LogStatus.Skipped,
+                    $"В файле '{LogProps.FileName(filePath)}' нет дорожек субтитров, спрашивать не о чем: хардсаб пропущен",
+                    source: Name,
+                    properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Count", 0).With("Value", notFoundAction));
+            }
+            else
+            {
+                _logService.Write(
+                    "script.video_encoding.subtitles_prompt_unavailable",
+                    LogLevel.Warning,
+                    LogStatus.Skipped,
+                    $"Выбор дорожки субтитров для файла '{LogProps.FileName(filePath)}' недоступен: служба диалогов не подключена, хардсаб пропущен",
+                    source: Name,
+                    properties: LogProps.Create("ErrorCode", "DIALOG_UNAVAILABLE").With("InputName", LogProps.FileName(filePath)).With("Value", notFoundAction));
+            }
+        }
+        return targetSubTrack;
+    }
+
+    /// <summary>
+    /// Извлекает выбранную дорожку субтитров во временный файл и чистит теги оформления.
+    /// Возвращает путь к временному файлу субтитров или null, если извлечь не удалось.
+    /// </summary>
+    private async Task<string?> ExtractBurnInSubtitlesAsync(
+        string filePath,
+        MediaStructure structure,
+        Dictionary<string, object> settings,
+        string tempDir,
+        MediaTrack targetSubTrack,
+        int fileIndex,
+        int totalCount,
+        ScriptProgressCallback progressCallback)
+    {
+        var subTracks = structure.GetSubtitleTracks();
+        int relSubIdx = subTracks.ToList().IndexOf(targetSubTrack);
+        string? tempSubFile = Path.Combine(tempDir, $"subs_{DateTime.Now.Ticks}.ass");
+
+        progressCallback(fileIndex, totalCount, "Извлечение субтитров...", 0.0);
+        _logService.Write("script.video_encoding.subtitles_extracted", LogLevel.Debug, LogStatus.Running, $"Субтитры #{targetSubTrack.TrackId} (относительный индекс {relSubIdx}) извлекаются во временный файл", source: Name, properties: LogProps.Create("Index", targetSubTrack.TrackId).With("Tool", "ffmpeg"));
+        ProcessResult subtitleResult = await _ffmpegRunner.ExtractSubtitleAsync(
+            filePath,
+            relSubIdx,
+            tempSubFile,
+            relative: true,
+            cancellationToken: CancellationToken);
+        bool extSubSuccess = subtitleResult.IsSuccess;
+
+        if (extSubSuccess && File.Exists(tempSubFile))
+        {
+            ApplySubtitleTagCleanup(tempSubFile, settings, filePath);
+        }
+        else
+        {
+            tempSubFile = null;
+            _logService.Write("script.video_encoding.subtitles_skipped", LogLevel.Warning, LogStatus.PartiallySucceeded, "Субтитры для вшивания не извлечены, кодирование продолжится без них", source: Name, properties: LogProps.Create("ErrorCode", "SUBTITLES_EXTRACT_FAILED").With("InputName", LogProps.FileName(filePath)));
+        }
+        return tempSubFile;
+    }
+
+    /// <summary>
+    /// Удаляет из извлечённых субтитров строки с нежелательными тегами оформления.
+    /// </summary>
+    private void ApplySubtitleTagCleanup(
+        string tempSubFile,
+        Dictionary<string, object> settings,
+        string filePath)
+    {
+        // Очистка субтитров от нежелательных тегов оформления
+        var stripKeywords = GetSettingValue<List<Dictionary<string, object>>?>(settings, "strip_keywords", null);
+        var activeStrip = stripKeywords?
+            .Where(d => d.TryGetValue("active", out var act) && SafeGetBool(act))
+            .Select(d => d.TryGetValue("word", out var w) ? SafeGetString(w) : null)
+            .Where(w => w != null)
+            .ToList() ?? new List<string?>();
+
+        if (activeStrip.Count > 0)
+        {
+            var lines = File.ReadAllLines(tempSubFile, System.Text.Encoding.UTF8);
+            var cleanLines = new List<string>();
+            int removedCount = 0;
+
+            foreach (var line in lines)
+            {
+                bool shouldStrip = activeStrip.Any(word => line.Contains(word!));
+                if (shouldStrip)
+                {
+                    removedCount++;
+                    continue;
+                }
+                cleanLines.Add(line);
+            }
+
+            if (removedCount > 0)
+            {
+                File.WriteAllLines(tempSubFile, cleanLines, new System.Text.UTF8Encoding(false));
+                _logService.Write("subtitle.cleanup.applied", LogLevel.Debug, LogStatus.Succeeded, $"Очистка субтитров: удалено строк оформления {removedCount}", source: Name, properties: LogProps.Create("Count", removedCount).With("InputName", LogProps.FileName(filePath)));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Выбирает аудиодорожку по языковым приоритетам и возвращает её относительный индекс.
+    /// </summary>
+    private int SelectAudioTrackIndex(
+        Dictionary<string, object> settings,
+        MediaStructure structure)
+    {
+        var audioLangPriority = GetSettingValue<List<Dictionary<string, object>>?>(settings, "audio_lang_priority", null);
+        var activeLangs = audioLangPriority?
+            .Where(d => d.TryGetValue("active", out var act) && SafeGetBool(act))
+            .Select(d => d.TryGetValue("word", out var w) ? SafeGetString(w)?.ToLowerInvariant().Trim() : null)
+            .Where(w => w != null)
+            .ToList() ?? new List<string?>();
+
+        var audioTracks = structure.GetAudioTracks();
+        MediaTrack? bestAudio = null;
+
+        if (activeLangs.Count > 0)
+        {
+            foreach (var lang in activeLangs)
+            {
+                bestAudio = audioTracks.FirstOrDefault(t =>
+                {
+                    string normTrack = AppConstants.NormalizeLanguage(t.Language);
+                    string normLang = AppConstants.NormalizeLanguage(lang!);
+                    return normTrack.Equals(normLang, StringComparison.OrdinalIgnoreCase) ||
+                           normTrack.Contains(normLang, StringComparison.OrdinalIgnoreCase) ||
+                           normLang.Contains(normTrack, StringComparison.OrdinalIgnoreCase);
+                });
+
+                if (bestAudio != null) break;
+            }
+        }
+
+        if (bestAudio == null)
+        {
+            bestAudio = audioTracks.FirstOrDefault(t => t.IsDefault || t.IsForced);
+        }
+
+        if (bestAudio == null)
+        {
+            bestAudio = audioTracks.FirstOrDefault();
+        }
+
+        int relAudioIdx = bestAudio != null ? audioTracks.ToList().IndexOf(bestAudio) : 0;
+        if (bestAudio != null)
+        {
+            _logService.Write("script.video_encoding.audio_selected", LogLevel.Debug, LogStatus.Succeeded, $"Выбрана аудиодорожка #{bestAudio.TrackId} (относительный индекс {relAudioIdx}, язык {LogRedactor.CompactSafeToken(bestAudio.Language)})", source: Name, properties: LogProps.Create("Index", bestAudio.TrackId).With("Language", LogRedactor.CompactSafeToken(bestAudio.Language)));
+        }
+        return relAudioIdx;
+    }
+
+    /// <summary>
+    /// Вычисляет итоговый путь файла и нормализует расширение контейнера.
+    /// </summary>
+    private (string FinalOutputFile, string ContainerExtension) ResolveFinalOutputPath(
+        string filePath,
+        string? outputPath,
+        Dictionary<string, object> settings)
+    {
+        string targetDir = string.IsNullOrEmpty(outputPath)
+            ? Path.GetDirectoryName(filePath) ?? AppContext.BaseDirectory
+            : outputPath;
+
+        string containerExt = GetSettingValue(settings, "output_container", ".mkv");
+        if (!containerExt.StartsWith(".")) containerExt = "." + containerExt;
+
+        string stem = Path.GetFileNameWithoutExtension(filePath);
+        string targetFile = Path.Combine(targetDir, $"{stem}{containerExt}");
+        string finalOutputFile = GetSafeOutputPath(filePath, targetFile, settings);
+
+        return (finalOutputFile, containerExt);
+    }
+
+    /// <summary>
+    /// Выбирает энкодер по настройке (с фолбэком NVENC → CPU) и собирает общий контекст кодирования.
+    /// </summary>
+    private (IVideoEncoder Encoder, KTools_App.Encoders.EncoderSharedContext Context) ResolveVideoEncoder(
+        Dictionary<string, object> settings,
+        string containerExt)
+    {
+        string encoderId = GetSettingValue(settings, "encoder", "cpu");
+        // Миграция сохранённых конфигураций времён отдельного X265Encoder:
+        // старый идентификатор молча трактуется как CPU с кодеком HEVC по умолчанию,
+        // все прежние настройки x265_* продолжают применяться без изменений.
+        if (encoderId.Equals("x265", StringComparison.OrdinalIgnoreCase))
+        {
+            encoderId = "cpu";
+        }
+        bool force10Bit = GetSettingValue(settings, "force_10bit", false);
+        bool lossless = GetSettingValue(settings, "lossless", false);
+
+        var encoderInstance = _encoderRegistry.GetEncoderById(encoderId)
+            ?? _encoderRegistry.GetAvailableEncoders().FirstOrDefault(e => e.DisplayName == encoderId);
+
+        if (encoderInstance == null)
+        {
+            // Фолбэк: очередь с encoder=nvenc на машине без NVENC кодируется программным CPU,
+            // а не роняет задачу. Предупреждение фиксируется в журнале.
+            if (encoderId.Equals("nvenc", StringComparison.OrdinalIgnoreCase))
+            {
+                encoderInstance = _encoderRegistry.GetEncoderById("cpu")
+                    ?? _encoderRegistry.GetAvailableEncoders().FirstOrDefault(e => e.DisplayName == "CPU");
+            }
+
+            if (encoderInstance == null)
+            {
+                throw new InvalidOperationException($"Энкодер '{encoderId}' не найден или не поддерживается оборудованием.");
+            }
+
+            _logService.Write(
+                "script.video_encoding.encoder_fallback",
+                LogLevel.Warning,
+                LogStatus.PartiallySucceeded,
+                $"Аппаратный энкодер '{encoderId}' недоступен на текущем оборудовании, кодирование продолжится программным энкодером CPU",
+                source: Name,
+                properties: LogProps.Create("ErrorCode", "ENCODER_FALLBACK_CPU").With("Value", "cpu"));
+        }
+
+        // Активный кодек пробрасываем из настройки того энкодера, который реально выбран:
+        // иначе NVENC всегда получал бы пустое имя и резолвился в HEVC-дефолт.
+        string codecKey = encoderInstance.StableId.Equals("nvenc", StringComparison.OrdinalIgnoreCase)
+            ? NvencEncoder.CodecSettingKey
+            : CpuEncoder.CodecSettingKey;
+
+        var encoderContext = new KTools_App.Encoders.EncoderSharedContext(
+            IsLossless: lossless,
+            Force10Bit: force10Bit,
+            ContainerExtension: containerExt,
+            CodecName: GetSettingValue(settings, codecKey, string.Empty)
+        );
+        return (encoderInstance, encoderContext);
+    }
+
+    /// <summary>
+    /// Добавляет к аргументам FFmpeg параметры аудиокодека.
+    /// </summary>
+    private void AddAudioArguments(
+        List<string> ffmpegArgs,
+        Dictionary<string, object> settings)
+    {
+        string audioCodec = GetSettingValue(settings, "audio_codec", "copy");
+        ffmpegArgs.AddRange(new[] { "-c:a", audioCodec });
+
+        if (audioCodec != "copy")
+        {
+            ffmpegArgs.AddRange(new[] { "-b:a", GetSettingValue(settings, "audio_bitrate", "320k") });
+            string ac = GetSettingValue(settings, "audio_channels", "Original");
+            if (ac == "2")
+            {
+                // Даунмикс в стерео с коэффициентами HandBrake (обход rematrix_maxval)
+                ffmpegArgs.AddRange(new[] { "-af", AppConstants.FFmpegAudio.StereoDownmixPanFilter });
+            }
+            else if (ac != "Original")
+            {
+                ffmpegArgs.AddRange(new[] { "-ac", ac });
+            }
+        }
+    }
+
+    /// <summary>
+    /// Собирает цепочку видеофильтров: хардсаб, кадрирование, масштабирование.
+    /// </summary>
+    private async Task<List<string>> BuildVideoFiltersAsync(
+        string filePath,
+        Dictionary<string, object> settings,
+        MediaStructure structure,
+        string? tempSubFile,
+        string tempFontsDir,
+        bool burnInSubtitles,
+        int fileIndex,
+        int totalCount,
+        ScriptProgressCallback progressCallback)
+    {
+        var videoFilters = new List<string>();
+
+        if (burnInSubtitles && tempSubFile != null && File.Exists(tempSubFile))
+        {
+            string escapedSubPath = EscapeFilterPath(tempSubFile);
+            string escapedFontsDir = EscapeFilterPath(tempFontsDir);
+            videoFilters.Add($"subtitles=filename='{escapedSubPath}':fontsdir='{escapedFontsDir}'");
+        }
+
+        // Исходное разрешение видеодорожки — общая база для кропа и скейла.
+        // Все варианты выходного разрешения вычисляются от кадра после кропа, иначе от исходника.
+        var videoTrackForFilters = structure.GetVideoTracks().FirstOrDefault();
+        string sourceResForFilters = videoTrackForFilters?.Resolution ?? string.Empty;
+        TryParseResolution(sourceResForFilters, out int baseSrcW, out int baseSrcH);
+        int srcW = baseSrcW;
+        int srcH = baseSrcH;
+        string sourceRes = sourceResForFilters;
+
+        (int CroppedWidth, int CroppedHeight, bool CropApplied) crop = await ApplyAutoCropAsync(
+            filePath,
+            settings,
+            structure,
+            srcW,
+            srcH,
+            sourceRes,
+            videoFilters,
+            fileIndex,
+            totalCount,
+            progressCallback);
+
+        // В) Продолжение: масштабирование (AutoScale, приоритет 20) строго после кропа.
+        // Базой расчёта служит разрешение после кропа, иначе исходное разрешение видеодорожки.
+        // База умножается на коэффициент строго пропорционально, итог приводится к стандартному ряду.
+        bool resizeEnabled = GetSettingValue(settings, "resize_enabled", false);
+        if (resizeEnabled)
+        {
+            ApplyAutoScale(
+                filePath,
+                settings,
+                baseSrcW,
+                baseSrcH,
+                crop.CroppedWidth,
+                crop.CroppedHeight,
+                crop.CropApplied,
+                sourceResForFilters,
+                videoFilters);
+        }
+
+        return videoFilters;
+    }
+
+    /// <summary>
+    /// Применяет кадрирование по данным автокропа и возвращает итоговый размер кадра.
+    /// </summary>
+    private async Task<(int CroppedWidth, int CroppedHeight, bool CropApplied)> ApplyAutoCropAsync(
+        string filePath,
+        Dictionary<string, object> settings,
+        MediaStructure structure,
+        int srcW,
+        int srcH,
+        string sourceRes,
+        List<string> videoFilters,
+        int fileIndex,
+        int totalCount,
+        ScriptProgressCallback progressCallback)
+    {
+        // Итог кропа (приоритет 10) — база для скейла (приоритет 20).
+        int croppedW = 0;
+        int croppedH = 0;
+        bool cropApplied = false;
+
+        if (!GetSettingValue(settings, "autocrop_enabled", false))
+        {
+            return (croppedW, croppedH, cropApplied);
+        }
+
+        // Повторное зондирование не запускаем: пригодный кэш фонового превью переиспользуется,
+        // иначе детектирование выполняется общим методом и складывается в кэш для превью.
+        string cropFingerprint = BuildCropFingerprint(settings);
+        CropDetectionResult cropResult;
+        if (TryGetCachedCrop(filePath, cropFingerprint, out CropPreviewEntry? cachedCrop) && cachedCrop != null)
+        {
+            cropResult = new CropDetectionResult(cachedCrop.Applied, cachedCrop.Width, cachedCrop.Height, cachedCrop.Filter);
+        }
+        else
+        {
+            cropResult = await DetectCropMultiPointAsync(
+                filePath,
+                settings,
+                srcW,
+                srcH,
+                structure.Duration,
+                progressCallback,
+                fileIndex,
+                totalCount,
+                CancellationToken);
+            StoreCropCache(filePath, cropFingerprint, cropResult);
+        }
+
+        if (cropResult is { Applied: true, Filter: not null })
+        {
+            videoFilters.Add(cropResult.Filter);
+            croppedW = cropResult.Width;
+            croppedH = cropResult.Height;
+            cropApplied = true;
+
+            string cropBadgeText = !string.IsNullOrEmpty(sourceRes)
+                ? $"{sourceRes} ➔ {cropResult.Width}x{cropResult.Height}"
+                : $"{cropResult.Width}x{cropResult.Height}";
+
+            var queueItem = FilesQueue.FirstOrDefault(f =>
+                f.FilePath.Equals(filePath, StringComparison.OrdinalIgnoreCase));
+            if (queueItem != null)
+            {
+                queueItem.CropBadgeText = cropBadgeText;
+                _logService.Write("crop.badge.updated", LogLevel.Debug, LogStatus.Changed, $"Бейдж кадрирования обновлён для '{LogProps.FileName(filePath)}': {cropBadgeText}", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
+            }
+        }
+
+        return (croppedW, croppedH, cropApplied);
+    }
+
+    /// <summary>
+    /// Добавляет фильтр масштабирования и обновляет бейдж разрешения в очереди.
+    /// </summary>
+    private void ApplyAutoScale(
+        string filePath,
+        Dictionary<string, object> settings,
+        int baseSrcW,
+        int baseSrcH,
+        int croppedW,
+        int croppedH,
+        bool cropApplied,
+        string sourceResForFilters,
+        List<string> videoFilters)
+    {
+        string resizeFactorText = GetFactorText(settings, "resize_factor", "0.5");
+        string resizeAlgorithm = GetSettingValue(settings, "resize_algorithm", "lanczos") ?? "lanczos";
+        bool allowUpscale = GetSettingValue(settings, "resize_allow_upscale", false);
+
+        if (!string.Equals(resizeAlgorithm, "lanczos", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(resizeAlgorithm, "bicubic", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(resizeAlgorithm, "bilinear", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(resizeAlgorithm, "spline", StringComparison.OrdinalIgnoreCase))
+        {
+            resizeAlgorithm = "lanczos";
+        }
+
+        int effBaseW = cropApplied ? croppedW : baseSrcW;
+        int effBaseH = cropApplied ? croppedH : baseSrcH;
+
+        bool computed = TryComputeScaleTarget(effBaseW, effBaseH, resizeFactorText, out int targetW, out int targetH, out string skipReason);
+        if (computed && !allowUpscale && (targetW > effBaseW || targetH > effBaseH))
+        {
+            computed = false;
+            skipReason = "UpscaleDenied";
+        }
+
+        if (computed)
+        {
+            string scaleFilter = BuildScaleFilter(targetW, targetH, resizeAlgorithm);
+            videoFilters.Add(scaleFilter);
+            _logService.Write("scale.applied", LogLevel.Info, LogStatus.Succeeded, $"Масштабирование применено: {effBaseW}x{effBaseH} ➔ {targetW}x{targetH} (алгоритм {resizeAlgorithm})", source: Name, properties: LogProps.Create("Resolution", $"{targetW}x{targetH}").With("Value", scaleFilter).With("Mode", "factor"));
+
+            var scaleQueueItem = FilesQueue.FirstOrDefault(f =>
+                f.FilePath.Equals(filePath, StringComparison.OrdinalIgnoreCase));
+            if (scaleQueueItem != null)
+            {
+                if (cropApplied && !string.IsNullOrEmpty(scaleQueueItem.CropBadgeText))
+                {
+                    scaleQueueItem.CropBadgeText += $" ➔ {targetW}x{targetH}";
+                }
+                else
+                {
+                    scaleQueueItem.CropBadgeText = !string.IsNullOrEmpty(sourceResForFilters)
+                        ? $"{sourceResForFilters} ➔ {targetW}x{targetH}"
+                        : $"{targetW}x{targetH}";
+                }
+            }
+        }
+        else
+        {
+            string skipMessage = skipReason switch
+            {
+                "ResolutionUnknown" => "Масштабирование пропущено: не удалось определить разрешение исходного видео",
+                "UpscaleDenied" => $"Масштабирование пропущено: целевое разрешение больше текущего {effBaseW}x{effBaseH}, а увеличение запрещено настройкой",
+                "TargetEqualsSource" => "Масштабирование пропущено: целевое разрешение совпадает с текущим",
+                "InvalidTarget" => "Масштабирование пропущено: задано некорректное целевое разрешение",
+                "InvalidFactor" => "Масштабирование пропущено: задан некорректный коэффициент масштаба",
+                _ => "Масштабирование пропущено: целевое разрешение не вычислено"
+            };
+            string baseResolutionText = effBaseW > 0 && effBaseH > 0 ? $"{effBaseW}x{effBaseH}" : "unknown";
+            _logService.Write("scale.skipped", LogLevel.Debug, LogStatus.Skipped, skipMessage, source: Name, properties: LogProps.Create("Reason", skipReason).With("Resolution", baseResolutionText).With("Value", resizeFactorText));
+        }
+    }
+
+    /// <summary>
+    /// Подменяет программный -pix_fmt фильтром scale_cuda, если он поддержан и цепочка фильтров пуста.
+    /// </summary>
+    private (bool GpuFormatUsed, string? GpuFormatFilter) ApplyGpuFormatConversion(
+        List<string> ffmpegArgs,
+        List<string> videoFilters,
+        Dictionary<string, object> settings,
+        IVideoEncoder encoderInstance,
+        KTools_App.Encoders.EncoderSharedContext encoderContext)
+    {
+        // ГПУ-конвертация пиксельного формата (например, 8→10 бит через scale_cuda):
+        // только когда цепочка пуста — кроп, ресайз и субтитры всё равно стаскивают
+        // кадр на CPU, и там конвертация уже идёт в том же проходе бесплатно.
+        // Проба scale_cuda не пройдена — действует прежний CPU-путь через -pix_fmt.
+        // Важно: -pix_fmt при GPU-пути убирается — иначе ffmpeg добавляет в конец
+        // программный format-фильтр и склейка cuda→CPU падает на инициализации.
+        // Декодеру приказывается держать кадры на GPU (-hwaccel_output_format cuda),
+        // иначе вход фильтра получит уже скачанный кадр и тоже упадёт.
+        bool gpuFormatUsed = false;
+        string? gpuFormatFilter = null;
+        if (videoFilters.Count == 0 && _encoderRegistry.IsGpuFormatConversionSupported)
+        {
+            gpuFormatFilter = encoderInstance.GetGpuFormatFilter(settings, encoderContext);
+        }
+        if (!string.IsNullOrEmpty(gpuFormatFilter))
+        {
+            int pixFmtIndex = ffmpegArgs.IndexOf("-pix_fmt");
+            if (pixFmtIndex >= 0 && pixFmtIndex + 1 < ffmpegArgs.Count)
+            {
+                ffmpegArgs.RemoveRange(pixFmtIndex, 2);
+            }
+            ffmpegArgs.Add("-vf");
+            ffmpegArgs.Add(gpuFormatFilter);
+            gpuFormatUsed = true;
+            _logService.Write("scale_cuda.applied", LogLevel.Debug, LogStatus.Succeeded, $"Конвертация пиксельного формата выполняется на GPU: '{gpuFormatFilter}'", source: Name, properties: LogProps.Create("Value", gpuFormatFilter).With("Tool", "ffmpeg"));
+        }
+        return (gpuFormatUsed, gpuFormatFilter);
+    }
+
+    /// <summary>
+    /// Добавляет маппинг дорожек, тег контейнера и флаги общих параметров.
+    /// </summary>
+    private void AddMappingAndContainerArguments(
+        List<string> ffmpegArgs,
+        int relAudioIdx,
+        string containerExt,
+        Dictionary<string, object> settings,
+        IVideoEncoder encoderInstance,
+        KTools_App.Encoders.EncoderSharedContext encoderContext)
+    {
+        ffmpegArgs.AddRange(new[] {
+            "-map", "0:v:0",
+            "-map", $"0:a:{relAudioIdx}?"
+        });
+
+        var containerTag = encoderInstance.GetContainerTag(settings, encoderContext);
+        if (!string.IsNullOrEmpty(containerTag))
+        {
+            ffmpegArgs.AddRange(new[] { "-tag:v", containerTag });
+        }
+
+        if (containerExt.Equals(".mp4", StringComparison.OrdinalIgnoreCase))
+        {
+            ffmpegArgs.AddRange(new[] { "-movflags", "+faststart" });
+        }
+
+        ffmpegArgs.AddRange(new[] {
+            "-map_metadata", "-1"
+        });
+    }
+
+    /// <summary>
+    /// Запускает FFmpeg и при падении GPU-фильтра один раз повторяет прогон CPU-путём.
+    /// </summary>
+    private async Task<ProcessResult?> RunEncoderAsync(
+        string filePath,
+        string finalOutputFile,
+        List<string> ffmpegArgs,
+        bool overwrite,
+        MediaStructure structure,
+        bool gpuFormatUsed,
+        string? gpuFormatFilter,
+        IVideoEncoder encoderInstance,
+        KTools_App.Encoders.EncoderSharedContext encoderContext,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount)
+    {
+        // Д) Аппаратное декодирование на входе.
+        // При GPU-конвертации кадры обязаны оставаться на GPU до самого энкодера,
+        // иначе scale_cuda получит скачанный кадр и упадёт на инициализации.
+        var inputArgs = await encoderInstance.BuildInputArgumentsAsync(structure, CancellationToken);
+        if (gpuFormatUsed)
+        {
+            inputArgs.AddRange(new[] { "-hwaccel_output_format", "cuda" });
+        }
+
+        _logService.Write("script.video_encoding.ffmpeg_started", LogLevel.Debug, LogStatus.Running, $"Запущен FFmpeg для кодирования видео '{LogProps.FileName(filePath)}' -> '{LogProps.FileName(finalOutputFile)}'", source: Name, properties: LogProps.Create("Tool", "ffmpeg").With("InputName", LogProps.FileName(filePath)).With("OutputName", LogProps.FileName(finalOutputFile)));
+        progressCallback(fileIndex, totalCount, "Кодирование видео...", 0.0);
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken);
+
+        ProcessResult? success = null;
+        try
+        {
+            success = await _ffmpegRunner.RunAsync(
+                inputPath: filePath,
+                outputPath: finalOutputFile,
+                extraArgs: ffmpegArgs,
+                inputArgs: inputArgs.Count > 0 ? inputArgs : null,
+                overwrite: overwrite,
+                totalDuration: structure.Duration,
+                onProgress: progress =>
+                {
+                    string msg = $"Кодирование | {progress.Percent:F1}%";
+                    if (progress.Fps.HasValue) msg += $" | FPS: {Convert.ToInt32(progress.Fps.Value)}";
+                    if (!string.IsNullOrEmpty(progress.Bitrate)) msg += $" | {progress.Bitrate}";
+                    if (progress.Speed.HasValue) msg += $" | Скорость: {progress.Speed.Value:F1}x";
+                    if (!string.IsNullOrEmpty(progress.Eta)) msg += $" | ETA: {progress.Eta}";
+
+                    progressCallback(fileIndex, totalCount, msg, progress.Percent, progress.Fps, progress.Bitrate);
+                },
+                cancellationToken: cts.Token
+            );
+        }
+        finally
+        {
+        }
+
+        // Рантайм-фолбэк: GPU-фильтр падает на этапе инициализации, если декодер
+        // отдал кадры из системной памяти (экзотический кодек без NVDEC).
+        // Падение быстрое (ни одного кадра), поэтому повтор тем же CPU-путём
+        // через -pix_fmt безопасен и выполняется ровно один раз.
+        if (!IsCancelled && gpuFormatUsed && success?.IsSuccess != true
+            && success?.OutputTail?.Contains("scale_cuda", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            int vfIndex = ffmpegArgs.IndexOf("-vf");
+            if (vfIndex >= 0 && vfIndex + 1 < ffmpegArgs.Count)
+            {
+                ffmpegArgs.RemoveRange(vfIndex, 2);
+            }
+            // Возвращаем явный -pix_fmt: без него повтор закодировал бы в 8 бит,
+            // молча нарушив запрошенный force_10bit.
+            ffmpegArgs.AddRange(new[] { "-pix_fmt", encoderInstance.GetPixelFormat(encoderContext) });
+            // Убираем и требование держать кадры на GPU: повтор идёт CPU-путём,
+            // входной формат заново выберет сам декодер через авто-даунлоад.
+            int hwOutIndex = inputArgs.IndexOf("-hwaccel_output_format");
+            if (hwOutIndex >= 0 && hwOutIndex + 1 < inputArgs.Count)
+            {
+                inputArgs.RemoveRange(hwOutIndex, 2);
+            }
+            gpuFormatUsed = false;
+            _logService.Write("scale_cuda.fallback_to_cpu", LogLevel.Warning, LogStatus.RetryScheduled, $"GPU-конвертация отклонена декодером, повторяется тем же CPU-путём: '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("Reason", "ScaleCudaInitFailed").With("Value", gpuFormatFilter ?? string.Empty));
+            progressCallback(fileIndex, totalCount, "Повтор CPU-путём...", 0.0);
+            success = await _ffmpegRunner.RunAsync(
+                inputPath: filePath,
+                outputPath: finalOutputFile,
+                extraArgs: ffmpegArgs,
+                inputArgs: inputArgs.Count > 0 ? inputArgs : null,
+                overwrite: overwrite,
+                totalDuration: structure.Duration,
+                onProgress: progress =>
+                {
+                    string msg = $"Кодирование | {progress.Percent:F1}%";
+                    if (progress.Fps.HasValue) msg += $" | FPS: {Convert.ToInt32(progress.Fps.Value)}";
+                    if (!string.IsNullOrEmpty(progress.Bitrate)) msg += $" | {progress.Bitrate}";
+                    if (progress.Speed.HasValue) msg += $" | Скорость: {progress.Speed.Value:F1}x";
+                    if (!string.IsNullOrEmpty(progress.Eta)) msg += $" | ETA: {progress.Eta}";
+
+                    progressCallback(fileIndex, totalCount, msg, progress.Percent, progress.Fps, progress.Bitrate);
+                },
+                cancellationToken: cts.Token
+            );
+        }
+
+        return success;
+    }
+
+    /// <summary>
+    /// Фиксирует успех или сбой кодирования и при необходимости заменяет исходный файл результатом.
+    /// Возвращает признаки «замена запрошена» и «исходник заменён».
+    /// </summary>
+    private async Task<(bool ReplaceRequested, bool SourceReplaced)> HandleEncodingOutcomeAsync(
+        string filePath,
+        string finalOutputFile,
+        Dictionary<string, object> settings,
+        string? outputPath,
+        ProcessResult? success,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        List<string> results)
+    {
+        if (success?.IsSuccess == true && File.Exists(finalOutputFile))
+        {
+            progressCallback(fileIndex, totalCount, "Завершено!", 100.0);
+            string successMsg = $"✅ ОБРАБОТАНО: {Path.GetFileName(finalOutputFile)}";
+            _logService.Write("script.video_encoding.completed", LogLevel.Info, LogStatus.Succeeded, successMsg, source: Name, properties: LogProps.Create("OutputName", LogProps.FileName(finalOutputFile)).With("Verified", true));
+            results.Add(successMsg);
+
+            bool overwriteSource = GetSettingValue(settings, "overwrite_source", false);
+            if (overwriteSource && string.IsNullOrEmpty(outputPath))
+            {
+                return (true, await ReplaceSourceWithResultAsync(filePath, finalOutputFile, results));
+            }
+        }
+        else
+        {
+            await CleanupFailedOutputFileAsync(finalOutputFile);
+            string failMsg = $"❌ ОШИБКА кодирования файла: {Path.GetFileName(filePath)}";
+            _logService.Write("script.video_encoding.failed", LogLevel.Error, LogStatus.Failed, failMsg, source: Name, properties: LogProps.Create("ErrorCode", "VIDEO_ENCODING_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
+            results.Add(failMsg);
+        }
+
+        return (false, false);
+    }
+
+    /// <summary>
+    /// Формирует итоговый результат: успех, частичный успех, сбой или неудачную замену исходника.
+    /// </summary>
+    private ExecutionResult BuildFinalOutcome(
+        string filePath,
+        string? outputPath,
+        Dictionary<string, object> settings,
+        List<string> results,
+        ExecutionContext context,
+        bool sourceReplaced,
+        bool replaceSourceRequested,
+        bool? resultSucceeded,
+        string? resultOutputFile)
+    {
         bool finalOverwriteSource = GetSettingValue(settings, "overwrite_source", false) && string.IsNullOrEmpty(outputPath);
         if (sourceReplaced)
         {
@@ -1359,6 +1720,35 @@ public sealed class VideoEncodingScript : AbstractScript
             outputFile: outputFile,
             outputExists: File.Exists(outputFile),
             cleanupState: CleanupState.Completed);
+    }
+
+    /// <summary>
+    /// Удаляет временный каталог кодирования и фиксирует сбой удаления в журнале.
+    /// </summary>
+    private void DeleteWorkDirectory(string tempDir)
+    {
+        try
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logService.Write(
+                "video_encoding.cleanup_failed",
+                LogLevel.Warning,
+                LogStatus.PartiallySucceeded,
+                "Не удалось удалить временную папку кодирования",
+                ex,
+                "VideoEncodingScript",
+                properties: new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["Stage"] = "cleanup",
+                    ["CleanupState"] = "failed"
+                });
+        }
     }
 
     /// <summary>
