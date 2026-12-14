@@ -117,7 +117,7 @@ public sealed class AudioChannelsScript : AbstractScript
         }
         var results = new List<string>();
 
-        // Извлекаем пользовательские настройки
+        // 1. Извлекаем пользовательские настройки
         bool mergeStereo = GetSettingValue(
             settings,
             "MergeStereo",
@@ -129,6 +129,192 @@ public sealed class AudioChannelsScript : AbstractScript
 
         string originalName = Path.GetFileNameWithoutExtension(filePath);
 
+        // 2. Динамическая проверка необходимых зависимостей
+        ExecutionResult? dependencyFailure = CheckDependencies(filePath, results, context);
+        if (dependencyFailure is not null)
+        {
+            return dependencyFailure;
+        }
+
+        // 3. Целевая директория и пути выходных файлов
+        (string targetDir, string outputFilePath, string basePath) = ResolveOutputPaths(
+            filePath,
+            outputPath,
+            settings,
+            originalName);
+
+        // Перед запуском очищаем старые файлы с такими же именами (если они есть)
+        CleanupAllOutputs(basePath);
+
+        // 4. Временная директория, пригодная для eac3to по кодировке пути
+        string tempDir = EnsureTempDirectory(targetDir);
+
+        // 5. Предварительное декодирование в WAV, если контейнер не поддержан eac3to нативно
+        (string eac3toInputPath, string? tempInputWavPath, ExecutionResult? preDecodeFailure) =
+            await PreDecodeIfNeededAsync(
+                filePath,
+                originalName,
+                tempDir,
+                outputFilePath,
+                basePath,
+                results,
+                progressCallback,
+                fileIndex,
+                totalCount,
+                context,
+                cancellationToken);
+
+        if (preDecodeFailure is not null)
+        {
+            return preDecodeFailure;
+        }
+
+        // 6. Аргументы и запуск eac3to для разделения на моно-файлы
+        string shortInputPath = _pathManager.GetShortPath(eac3toInputPath);
+        string tempBaseName = $"temp_split_{Guid.NewGuid():N}";
+        string tempOutputFilePath = Path.Combine(tempDir, $"{tempBaseName}.wavs");
+
+        // Подготовка аргументов для eac3to с абсолютным путем назначения (гарантированно ASCII)
+        var eac3toArgs = new List<string>
+        {
+            $"\"{shortInputPath}\"",
+            $"\"{tempOutputFilePath}\""
+        };
+
+        progressCallback(
+            fileIndex,
+            totalCount,
+            "Разделение каналов через eac3to...",
+            0.0);
+
+        using var cts = CreateLinkedCancellationSource(cancellationToken);
+        ProcessResult? success = await RunEac3toSplitAsync(
+            eac3toArgs,
+            tempDir,
+            tempInputWavPath,
+            filePath,
+            originalName,
+            cts);
+
+        // 7. Отмена и сбой самого eac3to
+        if (IsCancelled)
+        {
+            return BuildSplitCancelledResult(
+                filePath,
+                originalName,
+                outputFilePath,
+                tempDir,
+                tempBaseName,
+                basePath,
+                results,
+                context);
+        }
+
+        if (success?.IsSuccess != true)
+        {
+            return BuildSplitFailedResult(
+                filePath,
+                outputFilePath,
+                tempDir,
+                tempBaseName,
+                basePath,
+                results,
+                context);
+        }
+
+        // 8. Перенос моно-файлов, склейка стереопар и отчёт по созданным каналам
+        var mergeFailures = new List<string>();
+        try
+        {
+            ExecutionResult? moveFailure = MoveMonoFiles(
+                tempDir,
+                tempBaseName,
+                basePath,
+                filePath,
+                originalName,
+                outputFilePath,
+                results,
+                context);
+
+            if (moveFailure is not null)
+            {
+                return moveFailure;
+            }
+
+            // Если разделение прошло успешно и включена склейка стереопар
+            if (mergeStereo)
+            {
+                await MergeStereoPairsAsync(
+                    basePath,
+                    mergeFailures,
+                    results,
+                    progressCallback,
+                    fileIndex,
+                    totalCount,
+                    cts.Token);
+            }
+
+            if (IsCancelled)
+            {
+                CleanupAllOutputs(basePath);
+                results.Add($"⚠ Отменено: {originalName}");
+                return ExecutionResult.Cancelled(
+                    context,
+                    results,
+                    errorCode: "cancelled",
+                    outputFile: outputFilePath,
+                    outputExists: false,
+                    cleanupState: CleanupState.Completed);
+            }
+
+            await ReportCreatedChannelsAsync(
+                basePath,
+                originalName,
+                filePath,
+                deleteOriginal,
+                results,
+                progressCallback,
+                fileIndex,
+                totalCount);
+        }
+        catch (Exception ex)
+        {
+            CleanupTempOutputs(tempDir, tempBaseName);
+            CleanupAllOutputs(basePath);
+            string errorMsg = $"❌ Ошибка выполнения скрипта для {Path.GetFileName(filePath)}: {ex.Message}";
+            results.Add(errorMsg);
+            _logService.Write(
+                "script.audio_channels.failed",
+                LogLevel.Error,
+                LogStatus.Failed,
+                $"Обработка каналов для '{originalName}' не выполнена",
+                ex,
+                Name,
+                properties: LogProps
+                    .Create("InputName", LogProps.FileName(filePath))
+                    .With("ErrorCode", "AUDIO_CHANNEL_SPLIT_FAILED")
+                    .With("Retryable", true));
+            mergeFailures.Clear();
+        }
+
+        // 9. Итог строится только по фактически существующим выходным файлам
+        return BuildFinalChannelResult(
+            filePath,
+            basePath,
+            deleteOriginal,
+            mergeFailures,
+            results,
+            context);
+    }
+
+    /// <summary>
+    /// Проверяет наличие внешних утилит и возвращает сбой, если чего-то не хватает.
+    /// </summary>
+    private ExecutionResult? CheckDependencies(
+        string filePath,
+        List<string> results,
+        ExecutionContext context)
+    {
         // Динамическая проверка необходимых зависимостей
         var missingDependencies = new List<string>();
         foreach (string dependency in RequiredDependencies)
@@ -139,29 +325,41 @@ public sealed class AudioChannelsScript : AbstractScript
             }
         }
 
-        if (missingDependencies.Count > 0)
+        if (missingDependencies.Count == 0)
         {
-            string errMsg = "❌ Ошибка: Для работы скрипта необходимы установленные утилиты: " +
-                            string.Join(", ", missingDependencies) + ".";
-            results.Add(errMsg);
-            _logService.Write(
-                "script.audio_channels.failed",
-                LogLevel.Error,
-                LogStatus.Failed,
-                errMsg,
-                source: Name,
-                context: context.ToLogContext(),
-                properties: LogProps
-                    .Create("ErrorCode", "AUDIO_CHANNEL_SPLIT_FAILED")
-                    .With("InputName", LogProps.FileName(filePath)));
-            return ExecutionResult.Failed(
-                context,
-                results,
-                errorCode: "missing-dependency",
-                retryable: true,
-                cleanupState: CleanupState.NotRequired);
+            return null;
         }
 
+        string errMsg = "❌ Ошибка: Для работы скрипта необходимы установленные утилиты: " +
+                        string.Join(", ", missingDependencies) + ".";
+        results.Add(errMsg);
+        _logService.Write(
+            "script.audio_channels.failed",
+            LogLevel.Error,
+            LogStatus.Failed,
+            errMsg,
+            source: Name,
+            context: context.ToLogContext(),
+            properties: LogProps
+                .Create("ErrorCode", "AUDIO_CHANNEL_SPLIT_FAILED")
+                .With("InputName", LogProps.FileName(filePath)));
+        return ExecutionResult.Failed(
+            context,
+            results,
+            errorCode: "missing-dependency",
+            retryable: true,
+            cleanupState: CleanupState.NotRequired);
+    }
+
+    /// <summary>
+    /// Вычисляет целевую директорию, путь запроса к eac3to и базовый путь выходных файлов.
+    /// </summary>
+    private (string TargetDir, string OutputFile, string BasePath) ResolveOutputPaths(
+        string filePath,
+        string? outputPath,
+        Dictionary<string, object> settings,
+        string originalName)
+    {
         // Определение целевой директории сохранения
         string targetDir = string.IsNullOrEmpty(outputPath)
             ? Path.GetDirectoryName(filePath) ?? AppContext.BaseDirectory
@@ -175,9 +373,14 @@ public sealed class AudioChannelsScript : AbstractScript
 
         string basePath = Path.ChangeExtension(outputFilePath, null);
 
-        // Перед запуском очищаем старые файлы с такими же именами (если они есть)
-        CleanupAllOutputs(basePath);
+        return (targetDir, outputFilePath, basePath);
+    }
 
+    /// <summary>
+    /// Подбирает временную директорию для eac3to и создаёт её при необходимости.
+    /// </summary>
+    private string EnsureTempDirectory(string targetDir)
+    {
         // Предотвращаем зависание и сбой eac3to из-за кириллического пути.
         // Если целевой путь содержит не-ASCII символы, сохраняем временные файлы в гарантированно
         // ASCII-совместимую директорию C:\Users\Public\KTools_Temp (к которой у любого пользователя есть права записи),
@@ -220,6 +423,26 @@ public sealed class AudioChannelsScript : AbstractScript
             tempDir = Path.GetTempPath();
         }
 
+        return tempDir;
+    }
+
+    /// <summary>
+    /// Декодирует входной файл во временный WAV через FFmpeg, если eac3to не понимает контейнер.
+    /// При сбое или отмене возвращает заполненный результат выполнения.
+    /// </summary>
+    private async Task<(string InputPath, string? TempInputWavPath, ExecutionResult? Failure)> PreDecodeIfNeededAsync(
+        string filePath,
+        string originalName,
+        string tempDir,
+        string outputFilePath,
+        string basePath,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context,
+        CancellationToken cancellationToken)
+    {
         // Проверяем, поддерживает ли eac3to формат входного файла нативно.
         // Если нет (например, .m4a), предварительно декодируем его в WAV с помощью FFmpeg.
         var nativeExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -229,144 +452,136 @@ public sealed class AudioChannelsScript : AbstractScript
 
         string fileExtension = Path.GetExtension(filePath);
         bool shouldPreDecode = !nativeExtensions.Contains(fileExtension);
-        string eac3toInputPath = filePath;
-        string? tempInputWavPath = null;
-
-        if (shouldPreDecode)
+        if (!shouldPreDecode)
         {
-            _logService.Write(
-                "script.audio_channels.predecode_started",
-                LogLevel.Debug,
-                LogStatus.Running,
-                $"Контейнер {LogRedactor.CompactSafeToken(fileExtension)} не поддерживается eac3to напрямую, выполняется предварительное декодирование в WAV",
-                source: Name,
-                properties: LogProps
-                    .Create("Tool", "eac3to")
-                    .With("Extension", LogRedactor.CompactSafeToken(fileExtension))
-                    .With("Container", "wav"));
-            progressCallback(
-                fileIndex,
-                totalCount,
-                "Декодирование во временный WAV...",
-                0.0);
-
-            tempInputWavPath = Path.Combine(tempDir, $"temp_input_{Guid.NewGuid():N}.wav");
-
-            var decodeArgs = new List<string> { "-c:a", "pcm_s24le" };
-            using var decodeCts = CreateLinkedCancellationSource(cancellationToken);
-
-            var decodeTask = _ffmpegRunner.RunAsync(
-                inputPath: filePath,
-                outputPath: tempInputWavPath,
-                extraArgs: decodeArgs,
-                overwrite: true,
-                onProgress: p =>
-                {
-                    string pLabel = p.Percent > 0 ? $"{p.Percent:F1}%" : $"{p.TimeSeconds:F1} сек";
-                    progressCallback(fileIndex, totalCount, $"Декодирование во временный WAV ({pLabel})...", p.Percent, p.Fps, p.Bitrate);
-                },
-                cancellationToken: decodeCts.Token);
-
-            while (!decodeTask.IsCompleted)
-            {
-                if (IsCancelled)
-                {
-                    decodeCts.Cancel();
-                    break;
-                }
-                await Task.Delay(200);
-            }
-
-            ProcessResult? decodeSuccess = null;
-            try
-            {
-                decodeSuccess = await decodeTask;
-            }
-            catch (Exception ex)
-            {
-                _logService.Write(
-                "script.audio_channels.predecode_failed",
-                LogLevel.Error,
-                LogStatus.Failed,
-                $"Предварительное декодирование файла '{originalName}' через FFmpeg не выполнено",
-                ex,
-                Name,
-                properties: LogProps
-                    .Create("Tool", "ffmpeg")
-                    .With("InputName", LogProps.FileName(filePath))
-                    .With("ErrorCode", "PREDECODE_FAILED")
-                    .With("Retryable", true));
-            }
-
-            if (IsCancelled || decodeSuccess?.IsSuccess != true || !File.Exists(tempInputWavPath))
-            {
-                await CleanupFailedOutputFileAsync(tempInputWavPath);
-                CleanupAllOutputs(basePath);
-                if (IsCancelled)
-                {
-                    results.Add($"⚠ Отменено: {originalName}");
-                    _logService.Write(
-                "script.audio_channels.predecode_cancelled",
-                LogLevel.Info,
-                LogStatus.Cancelled,
-                $"Предварительное декодирование файля '{originalName}' отменено",
-                source: Name,
-                properties: LogProps
-                    .Create("InputName", LogProps.FileName(filePath))
-                    .With("Reason", "UserRequested")
-                    .With("CleanupState", "NotStarted"));
-                }
-                else
-                {
-                    results.Add($"❌ Ошибка декодирования исходного файла для {Path.GetFileName(filePath)}");
-                    _logService.Write(
-                "script.audio_channels.predecode_failed",
-                LogLevel.Error,
-                LogStatus.Failed,
-                $"Предварительное декодирование в WAV для '{LogProps.FileName(filePath)}' не выполнено",
-                source: Name,
-                properties: LogProps
-                    .Create("InputName", LogProps.FileName(filePath))
-                    .With("ErrorCode", "PREDECODE_FAILED")
-                    .With("Retryable", true));
-                }
-                return IsCancelled
-                    ? ExecutionResult.Cancelled(
-                        context,
-                        results,
-                        errorCode: "cancelled",
-                        outputFile: outputFilePath,
-                        outputExists: false,
-                        cleanupState: CleanupState.Completed)
-                    : ExecutionResult.Failed(
-                        context,
-                        results,
-                        errorCode: "predecode-failed",
-                        outputFile: outputFilePath,
-                        outputExists: false);
-            }
-
-            eac3toInputPath = tempInputWavPath;
+            return (filePath, null, null);
         }
 
-        string shortInputPath = _pathManager.GetShortPath(eac3toInputPath);
-        string tempBaseName = $"temp_split_{Guid.NewGuid():N}";
-        string tempOutputFilePath = Path.Combine(tempDir, $"{tempBaseName}.wavs");
-
-        // Подготовка аргументов для eac3to с абсолютным путем назначения (гарантированно ASCII)
-        var eac3toArgs = new List<string>
-        {
-            $"\"{shortInputPath}\"",
-            $"\"{tempOutputFilePath}\""
-        };
-
+        _logService.Write(
+            "script.audio_channels.predecode_started",
+            LogLevel.Debug,
+            LogStatus.Running,
+            $"Контейнер {LogRedactor.CompactSafeToken(fileExtension)} не поддерживается eac3to напрямую, выполняется предварительное декодирование в WAV",
+            source: Name,
+            properties: LogProps
+                .Create("Tool", "eac3to")
+                .With("Extension", LogRedactor.CompactSafeToken(fileExtension))
+                .With("Container", "wav"));
         progressCallback(
             fileIndex,
             totalCount,
-            "Разделение каналов через eac3to...",
+            "Декодирование во временный WAV...",
             0.0);
 
-        using var cts = CreateLinkedCancellationSource(cancellationToken);
+        string tempInputWavPath = Path.Combine(tempDir, $"temp_input_{Guid.NewGuid():N}.wav");
+
+        var decodeArgs = new List<string> { "-c:a", "pcm_s24le" };
+        using var decodeCts = CreateLinkedCancellationSource(cancellationToken);
+
+        var decodeTask = _ffmpegRunner.RunAsync(
+            inputPath: filePath,
+            outputPath: tempInputWavPath,
+            extraArgs: decodeArgs,
+            overwrite: true,
+            onProgress: p =>
+            {
+                string pLabel = p.Percent > 0 ? $"{p.Percent:F1}%" : $"{p.TimeSeconds:F1} сек";
+                progressCallback(fileIndex, totalCount, $"Декодирование во временный WAV ({pLabel})...", p.Percent, p.Fps, p.Bitrate);
+            },
+            cancellationToken: decodeCts.Token);
+
+        while (!decodeTask.IsCompleted)
+        {
+            if (IsCancelled)
+            {
+                decodeCts.Cancel();
+                break;
+            }
+            await Task.Delay(200);
+        }
+
+        ProcessResult? decodeSuccess = null;
+        try
+        {
+            decodeSuccess = await decodeTask;
+        }
+        catch (Exception ex)
+        {
+            _logService.Write(
+            "script.audio_channels.predecode_failed",
+            LogLevel.Error,
+            LogStatus.Failed,
+            $"Предварительное декодирование файла '{originalName}' через FFmpeg не выполнено",
+            ex,
+            Name,
+            properties: LogProps
+                .Create("Tool", "ffmpeg")
+                .With("InputName", LogProps.FileName(filePath))
+                .With("ErrorCode", "PREDECODE_FAILED")
+                .With("Retryable", true));
+        }
+
+        if (!IsCancelled && decodeSuccess?.IsSuccess == true && File.Exists(tempInputWavPath))
+        {
+            return (tempInputWavPath, tempInputWavPath, null);
+        }
+
+        // Очистка неполного WAV и всех заготовок выходных каналов
+        await CleanupFailedOutputFileAsync(tempInputWavPath);
+        CleanupAllOutputs(basePath);
+
+        if (IsCancelled)
+        {
+            results.Add($"⚠ Отменено: {originalName}");
+            _logService.Write(
+            "script.audio_channels.predecode_cancelled",
+            LogLevel.Info,
+            LogStatus.Cancelled,
+            $"Предварительное декодирование файля '{originalName}' отменено",
+            source: Name,
+            properties: LogProps
+                .Create("InputName", LogProps.FileName(filePath))
+                .With("Reason", "UserRequested")
+                .With("CleanupState", "NotStarted"));
+            return (filePath, tempInputWavPath, ExecutionResult.Cancelled(
+                context,
+                results,
+                errorCode: "cancelled",
+                outputFile: outputFilePath,
+                outputExists: false,
+                cleanupState: CleanupState.Completed));
+        }
+
+        results.Add($"❌ Ошибка декодирования исходного файла для {Path.GetFileName(filePath)}");
+        _logService.Write(
+            "script.audio_channels.predecode_failed",
+            LogLevel.Error,
+            LogStatus.Failed,
+            $"Предварительное декодирование в WAV для '{LogProps.FileName(filePath)}' не выполнено",
+            source: Name,
+            properties: LogProps
+                .Create("InputName", LogProps.FileName(filePath))
+                .With("ErrorCode", "PREDECODE_FAILED")
+                .With("Retryable", true));
+        return (filePath, tempInputWavPath, ExecutionResult.Failed(
+            context,
+            results,
+            errorCode: "predecode-failed",
+            outputFile: outputFilePath,
+            outputExists: false));
+    }
+
+    /// <summary>
+    /// Запускает eac3to и дожидается его завершения, снимая временный входной WAV в любом исходе.
+    /// </summary>
+    private async Task<ProcessResult?> RunEac3toSplitAsync(
+        List<string> eac3toArgs,
+        string tempDir,
+        string? tempInputWavPath,
+        string filePath,
+        string originalName,
+        CancellationTokenSource cts)
+    {
         var eac3toTask = _eac3toRunner.RunAsync(
             eac3toArgs,
             workingDir: tempDir,
@@ -419,236 +634,272 @@ public sealed class AudioChannelsScript : AbstractScript
             }
         }
 
-        if (IsCancelled)
-        {
-            CleanupTempOutputs(tempDir, tempBaseName);
-            CleanupAllOutputs(basePath);
-            results.Add($"⚠ Отменено: {originalName}");
-            _logService.Write(
-                "script.audio_channels.cancelled",
-                LogLevel.Info,
-                LogStatus.Cancelled,
-                $"Разделение каналов для '{originalName}' отменено",
-                source: Name,
-                properties: LogProps
-                    .Create("InputName", LogProps.FileName(filePath))
-                    .With("Reason", "UserRequested")
-                    .With("CleanupState", "Completed"));
-            return ExecutionResult.Cancelled(
-                context,
-                results,
-                errorCode: "cancelled",
-                outputFile: outputFilePath,
-                outputExists: false,
-                cleanupState: CleanupState.Completed);
-        }
+        return success;
+    }
 
-        if (success?.IsSuccess != true)
-        {
-            CleanupTempOutputs(tempDir, tempBaseName);
-            CleanupAllOutputs(basePath);
-            string errorMsg = $"❌ Ошибка eac3to при разделении " +
-                              $"{Path.GetFileName(filePath)}";
-            results.Add(errorMsg);
-            _logService.Write(
-                "script.audio_channels.eac3to_failed",
-                LogLevel.Error,
-                LogStatus.Failed,
-                $"Разделение каналов в eac3to для '{LogProps.FileName(filePath)}' не выполнено",
-                source: Name,
-                properties: LogProps
-                    .Create("Tool", "eac3to")
-                    .With("InputName", LogProps.FileName(filePath))
-                    .With("ErrorCode", "EAC3TO_FAILED")
-                    .With("Retryable", true));
-            return ExecutionResult.Failed(
-                context,
-                results,
-                errorCode: "process-failed",
-                outputFile: outputFilePath,
-                outputExists: false);
-        }
+    /// <summary>
+    /// Формирует результат отмены, пришедшей во время работы eac3to.
+    /// </summary>
+    private ExecutionResult BuildSplitCancelledResult(
+        string filePath,
+        string originalName,
+        string outputFilePath,
+        string tempDir,
+        string tempBaseName,
+        string basePath,
+        List<string> results,
+        ExecutionContext context)
+    {
+        CleanupTempOutputs(tempDir, tempBaseName);
+        CleanupAllOutputs(basePath);
+        results.Add($"⚠ Отменено: {originalName}");
+        _logService.Write(
+            "script.audio_channels.cancelled",
+            LogLevel.Info,
+            LogStatus.Cancelled,
+            $"Разделение каналов для '{originalName}' отменено",
+            source: Name,
+            properties: LogProps
+                .Create("InputName", LogProps.FileName(filePath))
+                .With("Reason", "UserRequested")
+                .With("CleanupState", "Completed"));
+        return ExecutionResult.Cancelled(
+            context,
+            results,
+            errorCode: "cancelled",
+            outputFile: outputFilePath,
+            outputExists: false,
+            cleanupState: CleanupState.Completed);
+    }
 
-        var mergeFailures = new List<string>();
+    /// <summary>
+    /// Формирует результат сбоя eac3to и убирает временные файлы.
+    /// </summary>
+    private ExecutionResult BuildSplitFailedResult(
+        string filePath,
+        string outputFilePath,
+        string tempDir,
+        string tempBaseName,
+        string basePath,
+        List<string> results,
+        ExecutionContext context)
+    {
+        CleanupTempOutputs(tempDir, tempBaseName);
+        CleanupAllOutputs(basePath);
+        string errorMsg = $"❌ Ошибка eac3to при разделении " +
+                          $"{Path.GetFileName(filePath)}";
+        results.Add(errorMsg);
+        _logService.Write(
+            "script.audio_channels.eac3to_failed",
+            LogLevel.Error,
+            LogStatus.Failed,
+            $"Разделение каналов в eac3to для '{LogProps.FileName(filePath)}' не выполнено",
+            source: Name,
+            properties: LogProps
+                .Create("Tool", "eac3to")
+                .With("InputName", LogProps.FileName(filePath))
+                .With("ErrorCode", "EAC3TO_FAILED")
+                .With("Retryable", true));
+        return ExecutionResult.Failed(
+            context,
+            results,
+            errorCode: "process-failed",
+            outputFile: outputFilePath,
+            outputExists: false);
+    }
+
+    /// <summary>
+    /// Переносит и переименовывает созданные eac3to моно-файлы; при сбое возвращает результат ошибки.
+    /// </summary>
+    private ExecutionResult? MoveMonoFiles(
+        string tempDir,
+        string tempBaseName,
+        string basePath,
+        string filePath,
+        string originalName,
+        string outputFilePath,
+        List<string> results,
+        ExecutionContext context)
+    {
+        // Переносим и переименовываем созданные eac3то файлы
         try
         {
-            // Переносим и переименовываем созданные eac3то файлы
-            try
+            if (Directory.Exists(tempDir))
             {
-                if (Directory.Exists(tempDir))
+                string[] tempFiles = Directory.GetFiles(tempDir, $"{tempBaseName}*");
+                foreach (string tempFile in tempFiles)
                 {
-                    string[] tempFiles = Directory.GetFiles(tempDir, $"{tempBaseName}*");
-                    foreach (string tempFile in tempFiles)
+                    string fileName = Path.GetFileName(tempFile);
+                    string suffix = fileName.Substring(tempBaseName.Length); // например, ".L.wav"
+                    string finalPath = basePath + suffix;
+
+                    if (File.Exists(finalPath))
                     {
-                        string fileName = Path.GetFileName(tempFile);
-                        string suffix = fileName.Substring(tempBaseName.Length); // например, ".L.wav"
-                        string finalPath = basePath + suffix;
-
-                        if (File.Exists(finalPath))
-                        {
-                            File.Delete(finalPath);
-                        }
-                        MoveFileSafe(tempFile, finalPath);
-                        _logService.Write(
-                "script.audio_channels.mono_moved",
-                LogLevel.Debug,
-                LogStatus.Succeeded,
-                $"Временный монофайл перемещён: '{LogProps.FileName(tempFile)}' -> '{LogProps.FileName(finalPath)}'",
-                source: Name,
-                properties: LogProps
-                    .Create("OutputName", LogProps.FileName(finalPath))
-                    .With("Container", "wav"));
+                        File.Delete(finalPath);
                     }
+                    MoveFileSafe(tempFile, finalPath);
+                    _logService.Write(
+            "script.audio_channels.mono_moved",
+            LogLevel.Debug,
+            LogStatus.Succeeded,
+            $"Временный монофайл перемещён: '{LogProps.FileName(tempFile)}' -> '{LogProps.FileName(finalPath)}'",
+            source: Name,
+            properties: LogProps
+                .Create("OutputName", LogProps.FileName(finalPath))
+                .With("Container", "wav"));
                 }
-            }
-            catch (Exception ex)
-            {
-                CleanupTempOutputs(tempDir, tempBaseName);
-                CleanupAllOutputs(basePath);
-                string errorMsg = $"❌ Ошибка перемещения моно-каналов для {Path.GetFileName(filePath)}";
-                results.Add(errorMsg);
-                _logService.Write(
-                "script.audio_channels.rename_failed",
-                LogLevel.Error,
-                LogStatus.Failed,
-                $"Временные монофайлы после eac3to для '{originalName}' переименовать не удалось",
-                ex,
-                Name,
-                properties: LogProps
-                    .Create("InputName", LogProps.FileName(filePath))
-                    .With("ErrorCode", "TEMP_MONO_RENAME_FAILED")
-                    .With("CleanupState", "Failed"));
-                return ExecutionResult.Failed(
-                    context,
-                    results,
-                    errorCode: "output-move-failed",
-                    outputFile: outputFilePath,
-                    outputExists: false);
-            }
-
-
-            // Если разделение прошло успешно и включена склейка стереопар
-            if (mergeStereo)
-            {
-                progressCallback(
-                    fileIndex,
-                    totalCount,
-                    "Склеивание стереопар через FFmpeg...",
-                    50.0);
-
-                string fileL = $"{basePath}.L.wav";
-                string fileR = $"{basePath}.R.wav";
-                string fileSl = $"{basePath}.SL.wav";
-                string fileSr = $"{basePath}.SR.wav";
-                string fileBl = $"{basePath}.BL.wav";
-                string fileBr = $"{basePath}.BR.wav";
-
-                // Склеиваем Front L + R
-                if (File.Exists(fileL) && File.Exists(fileR) &&
-                    !await MergeStereoChannelsAsync(fileL, fileR, $"{basePath}.LR.wav", cts.Token))
-                {
-                    mergeFailures.Add(Path.GetFileName($"{basePath}.LR.wav"));
-                }
-
-                // Склеиваем Surround L + R
-                if (File.Exists(fileSl) && File.Exists(fileSr) &&
-                    !await MergeStereoChannelsAsync(fileSl, fileSr, $"{basePath}.SLSR.wav", cts.Token))
-                {
-                    mergeFailures.Add(Path.GetFileName($"{basePath}.SLSR.wav"));
-                }
-
-                // Склеиваем Back L + R
-                if (File.Exists(fileBl) && File.Exists(fileBr) &&
-                    !await MergeStereoChannelsAsync(fileBl, fileBr, $"{basePath}.BLBR.wav", cts.Token))
-                {
-                    mergeFailures.Add(Path.GetFileName($"{basePath}.BLBR.wav"));
-                }
-
-                foreach (string failed in mergeFailures)
-                {
-                    results.Add($"⚠ Не удалось склеить стереопару: {failed}");
-                }
-            }
-
-            if (IsCancelled)
-            {
-                CleanupAllOutputs(basePath);
-                results.Add($"⚠ Отменено: {originalName}");
-                return ExecutionResult.Cancelled(
-                    context,
-                    results,
-                    errorCode: "cancelled",
-                    outputFile: outputFilePath,
-                    outputExists: false,
-                    cleanupState: CleanupState.Completed);
-            }
-
-            var createdFiles = new List<string>();
-            foreach (string suffix in ChannelSuffixes)
-            {
-                string path = $"{basePath}{suffix}";
-                if (File.Exists(path))
-                {
-                    createdFiles.Add(Path.GetFileName(path));
-                }
-            }
-
-            if (createdFiles.Count > 0)
-            {
-                progressCallback(
-                    fileIndex,
-                    totalCount,
-                    "Успешно завершено!",
-                    100.0);
-
-                results.Add($"✅ Разделение завершено для: {originalName}");
-                foreach (var file in createdFiles)
-                {
-                    results.Add($"  • Создан канал: {file}");
-                }
-
-                _logService.Write(
-                "script.audio_channels.completed",
-                LogLevel.Info,
-                LogStatus.Succeeded,
-                $"Разделение каналов для '{originalName}' завершено, создано файлов: {createdFiles.Count}",
-                source: Name,
-                properties: LogProps
-                    .Create("InputName", LogProps.FileName(filePath))
-                    .With("Count", createdFiles.Count)
-                    .With("Verified", true));
-
-                if (deleteOriginal)
-                {
-                    await DeleteSourceAsync(filePath, results);
-                }
-            }
-            else
-            {
-                results.Add($"❌ Не найдено выходных файлов для " +
-                            $"{Path.GetFileName(filePath)}");
             }
         }
         catch (Exception ex)
         {
             CleanupTempOutputs(tempDir, tempBaseName);
             CleanupAllOutputs(basePath);
-            string errorMsg = $"❌ Ошибка выполнения скрипта для {Path.GetFileName(filePath)}: {ex.Message}";
+            string errorMsg = $"❌ Ошибка перемещения моно-каналов для {Path.GetFileName(filePath)}";
             results.Add(errorMsg);
             _logService.Write(
-                "script.audio_channels.failed",
-                LogLevel.Error,
-                LogStatus.Failed,
-                $"Обработка каналов для '{originalName}' не выполнена",
-                ex,
-                Name,
-                properties: LogProps
-                    .Create("InputName", LogProps.FileName(filePath))
-                    .With("ErrorCode", "AUDIO_CHANNEL_SPLIT_FAILED")
-                    .With("Retryable", true));
-            mergeFailures.Clear();
+            "script.audio_channels.rename_failed",
+            LogLevel.Error,
+            LogStatus.Failed,
+            $"Временные монофайлы после eac3to для '{originalName}' переименовать не удалось",
+            ex,
+            Name,
+            properties: LogProps
+                .Create("InputName", LogProps.FileName(filePath))
+                .With("ErrorCode", "TEMP_MONO_RENAME_FAILED")
+                .With("CleanupState", "Failed"));
+            return ExecutionResult.Failed(
+                context,
+                results,
+                errorCode: "output-move-failed",
+                outputFile: outputFilePath,
+                outputExists: false);
         }
 
+        return null;
+    }
+
+    /// <summary>
+    /// Склеивает доступные пары моно-каналов в стереофайлы и отмечает неудачи в журнале.
+    /// </summary>
+    private async Task MergeStereoPairsAsync(
+        string basePath,
+        List<string> mergeFailures,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        CancellationToken cancellationToken)
+    {
+        progressCallback(
+            fileIndex,
+            totalCount,
+            "Склеивание стереопар через FFmpeg...",
+            50.0);
+
+        string fileL = $"{basePath}.L.wav";
+        string fileR = $"{basePath}.R.wav";
+        string fileSl = $"{basePath}.SL.wav";
+        string fileSr = $"{basePath}.SR.wav";
+        string fileBl = $"{basePath}.BL.wav";
+        string fileBr = $"{basePath}.BR.wav";
+
+        // Склеиваем Front L + R
+        if (File.Exists(fileL) && File.Exists(fileR) &&
+            !await MergeStereoChannelsAsync(fileL, fileR, $"{basePath}.LR.wav", cancellationToken))
+        {
+            mergeFailures.Add(Path.GetFileName($"{basePath}.LR.wav"));
+        }
+
+        // Склеиваем Surround L + R
+        if (File.Exists(fileSl) && File.Exists(fileSr) &&
+            !await MergeStereoChannelsAsync(fileSl, fileSr, $"{basePath}.SLSR.wav", cancellationToken))
+        {
+            mergeFailures.Add(Path.GetFileName($"{basePath}.SLSR.wav"));
+        }
+
+        // Склеиваем Back L + R
+        if (File.Exists(fileBl) && File.Exists(fileBr) &&
+            !await MergeStereoChannelsAsync(fileBl, fileBr, $"{basePath}.BLBR.wav", cancellationToken))
+        {
+            mergeFailures.Add(Path.GetFileName($"{basePath}.BLBR.wav"));
+        }
+
+        foreach (string failed in mergeFailures)
+        {
+            results.Add($"⚠ Не удалось склеить стереопару: {failed}");
+        }
+    }
+
+    /// <summary>
+    /// Перечисляет созданные каналы, сообщает о завершении и при необходимости удаляет исходник.
+    /// </summary>
+    private async Task ReportCreatedChannelsAsync(
+        string basePath,
+        string originalName,
+        string filePath,
+        bool deleteOriginal,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount)
+    {
+        var createdFiles = new List<string>();
+        foreach (string suffix in ChannelSuffixes)
+        {
+            string path = $"{basePath}{suffix}";
+            if (File.Exists(path))
+            {
+                createdFiles.Add(Path.GetFileName(path));
+            }
+        }
+
+        if (createdFiles.Count == 0)
+        {
+            results.Add($"❌ Не найдено выходных файлов для " +
+                        $"{Path.GetFileName(filePath)}");
+            return;
+        }
+
+        progressCallback(
+            fileIndex,
+            totalCount,
+            "Успешно завершено!",
+            100.0);
+
+        results.Add($"✅ Разделение завершено для: {originalName}");
+        foreach (var file in createdFiles)
+        {
+            results.Add($"  • Создан канал: {file}");
+        }
+
+        _logService.Write(
+        "script.audio_channels.completed",
+        LogLevel.Info,
+        LogStatus.Succeeded,
+        $"Разделение каналов для '{originalName}' завершено, создано файлов: {createdFiles.Count}",
+        source: Name,
+        properties: LogProps
+            .Create("InputName", LogProps.FileName(filePath))
+            .With("Count", createdFiles.Count)
+            .With("Verified", true));
+
+        if (deleteOriginal)
+        {
+            await DeleteSourceAsync(filePath, results);
+        }
+    }
+
+    /// <summary>
+    /// Строит итоговый результат по фактически существующим выходным файлам.
+    /// </summary>
+    private ExecutionResult BuildFinalChannelResult(
+        string filePath,
+        string basePath,
+        bool deleteOriginal,
+        List<string> mergeFailures,
+        List<string> results,
+        ExecutionContext context)
+    {
         var existingOutputs = new List<string>();
         foreach (string suffix in ChannelSuffixes)
         {
