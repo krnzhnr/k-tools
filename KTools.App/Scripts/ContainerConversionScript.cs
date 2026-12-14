@@ -102,29 +102,17 @@ public sealed class ContainerConversionScript : AbstractScript
         // Извлекаем настройки пользователя
         string targetKey = GetSettingValue(settings, "target_format", "MP4");
         bool deleteOriginal = GetSettingValue(settings, "delete_original", false);
-
-        if (!FormatMap.TryGetValue(targetKey, out string? targetExt))
-        {
-            targetExt = ".mp4";
-        }
+        string targetExt = ResolveTargetExtension(targetKey);
 
         string originalName = Path.GetFileName(filePath);
         string inputExt = Path.GetExtension(filePath).ToLowerInvariant();
 
         _logService.Write("script.container_conversion.started", LogLevel.Debug, LogStatus.Running, $"Начата конвертация контейнера '{originalName}' в формат {LogRedactor.CompactSafeToken(targetKey)}", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Container", LogRedactor.CompactSafeToken(targetKey)));
+
         // 1. Проверяем, совпадает ли исходный формат с целевым
         if (inputExt.Equals(targetExt, StringComparison.OrdinalIgnoreCase))
         {
-            _logService.Write("script.container_conversion.already_target", LogLevel.Info, LogStatus.Skipped, $"Файл '{originalName}' уже в формате {LogRedactor.CompactSafeToken(targetKey)}, конвертация не требуется", source: Name, properties: LogProps.Create("Container", LogRedactor.CompactSafeToken(targetKey)));
-            progressCallback(fileIndex, totalCount, $"Пропуск (уже {targetKey}): {originalName}", 100.0);
-            results.Add($"Ref: {filePath}");
-            results.Add($"⏭ ПРОПУСК (уже {targetKey}): {originalName}");
-            return ExecutionResult.Skipped(
-                context,
-                results,
-                errorCode: "already-target-container",
-                outputFile: filePath,
-                outputExists: File.Exists(filePath));
+            return BuildAlreadyTargetResult(filePath, originalName, targetKey, results, progressCallback, fileIndex, totalCount, context);
         }
 
         // 2. Получаем метаданные структуры файла через ffprobe
@@ -136,44 +124,222 @@ public sealed class ContainerConversionScript : AbstractScript
         var (compatible, reason) = CheckCompatibility(filePath, targetExt, info);
         if (!compatible)
         {
-            string msg = $"⚠ ПРОПУСК (требуется перекодирование): {originalName}. {reason} Для перекодирования используйте инструмент «{AppConstants.ScriptMetadata.VideoProcessorName}».";
-            _logService.Write("script.container_conversion.incompatible", LogLevel.Warning, LogStatus.Skipped, $"Файл '{originalName}' несовместим с контейнером {LogRedactor.CompactSafeToken(targetKey)}: {reason}", source: Name, properties: LogProps.Create("Container", LogRedactor.CompactSafeToken(targetKey)).With("Reason", LogRedactor.CompactSafeToken(reason)));
-            progressCallback(fileIndex, totalCount, "Пропуск: требуется перекодирование", 100.0);
-            results.Add(msg);
-            return ExecutionResult.Skipped(
-                context,
-                results,
-                errorCode: "incompatible-container",
-                outputFile: filePath,
-                outputExists: File.Exists(filePath));
+            return BuildIncompatibleResult(filePath, originalName, targetKey, reason, results, progressCallback, fileIndex, totalCount, context);
         }
 
         // 4. Формируем безопасный путь для вывода
+        string outputFilePath = ResolveOutputFilePath(filePath, outputPath, targetExt, settings);
+        string outputFileName = Path.GetFileName(outputFilePath);
+
+        // 5. Проверяем существование файла и флаг перезаписи
+        bool overwrite = _settingsManager.GetSetting("General", "OverwriteExisting", false);
+        ExecutionResult? skipResult = BuildSkipResultIfExists(
+            outputFilePath,
+            outputFileName,
+            overwrite,
+            results,
+            progressCallback,
+            fileIndex,
+            totalCount,
+            context);
+        if (skipResult is not null)
+        {
+            return skipResult;
+        }
+
+        // 6. Считываем длительность медиафайла для расчета прогресса выполнения
+        double duration = ReadDurationSeconds(info);
+        _logService.Write("media.duration.detected", LogLevel.Debug, LogStatus.Succeeded, $"Длительность медиафайла определена: {duration:F2} с", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("DurationMs", duration * 1000d));
+
+        // 7. Запускаем FFmpeg с копированием видео и аудио потоков
+        progressCallback(fileIndex, totalCount, "Запуск FFmpeg...", 0.0);
+        _logService.Write("script.container_conversion.ffmpeg_started", LogLevel.Debug, LogStatus.Running, $"Запущен ремуксинг через FFmpeg: '{originalName}' -> '{LogProps.FileName(outputFilePath)}'", source: Name, properties: LogProps.Create("Tool", "ffmpeg").With("InputName", LogProps.FileName(filePath)).With("OutputName", LogProps.FileName(outputFilePath)));
+
+        var (inputArgs, extraArgs) = BuildRemuxArgs(targetExt);
+
+        ProcessResult? success = await RunRemuxAsync(
+            filePath,
+            outputFilePath,
+            inputArgs,
+            extraArgs,
+            overwrite,
+            duration,
+            progressCallback,
+            fileIndex,
+            totalCount,
+            context,
+            cancellationToken);
+
+        // 8. Обрабатываем итог выполнения
+        await HandleOutcomeAsync(
+            filePath,
+            outputFilePath,
+            originalName,
+            success,
+            deleteOriginal,
+            results,
+            progressCallback,
+            fileIndex,
+            totalCount);
+
+        // 9. Итоговый статус выполнения строится по фактическому наличию файлов
+        return BuildFinalResult(context, results, filePath, outputFilePath, success, deleteOriginal);
+    }
+
+    /// <summary>
+    /// Сопоставляет выбранный формат с расширением результата, по умолчанию — MP4.
+    /// </summary>
+    /// <param name="targetKey">Ключ выбранного целевого формата.</param>
+    /// <returns>Расширение результата.</returns>
+    private static string ResolveTargetExtension(string targetKey)
+    {
+        if (!FormatMap.TryGetValue(targetKey, out string? targetExt))
+        {
+            targetExt = ".mp4";
+        }
+
+        return targetExt;
+    }
+
+    /// <summary>
+    /// Строит итог пропуска, когда исходный файл уже в целевом формате.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="originalName">Имя исходного файла для сообщений.</param>
+    /// <param name="targetKey">Ключ выбранного целевого формата.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <returns>Итог пропуска по совпадению контейнера.</returns>
+    private ExecutionResult BuildAlreadyTargetResult(
+        string filePath,
+        string originalName,
+        string targetKey,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
+        _logService.Write("script.container_conversion.already_target", LogLevel.Info, LogStatus.Skipped, $"Файл '{originalName}' уже в формате {LogRedactor.CompactSafeToken(targetKey)}, конвертация не требуется", source: Name, properties: LogProps.Create("Container", LogRedactor.CompactSafeToken(targetKey)));
+        progressCallback(fileIndex, totalCount, $"Пропуск (уже {targetKey}): {originalName}", 100.0);
+        results.Add($"Ref: {filePath}");
+        results.Add($"⏭ ПРОПУСК (уже {targetKey}): {originalName}");
+        return ExecutionResult.Skipped(
+            context,
+            results,
+            errorCode: "already-target-container",
+            outputFile: filePath,
+            outputExists: File.Exists(filePath));
+    }
+
+    /// <summary>
+    /// Строит итог пропуска, когда кодеки несовместимы с целевым контейнером без перекодирования.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="originalName">Имя исходного файла для сообщений.</param>
+    /// <param name="targetKey">Ключ выбранного целевого формата.</param>
+    /// <param name="reason">Причина несовместимости.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <returns>Итог пропуска по несовместимости контейнера.</returns>
+    private ExecutionResult BuildIncompatibleResult(
+        string filePath,
+        string originalName,
+        string targetKey,
+        string reason,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
+        string msg = $"⚠ ПРОПУСК (требуется перекодирование): {originalName}. {reason} Для перекодирования используйте инструмент «{AppConstants.ScriptMetadata.VideoProcessorName}».";
+        _logService.Write("script.container_conversion.incompatible", LogLevel.Warning, LogStatus.Skipped, $"Файл '{originalName}' несовместим с контейнером {LogRedactor.CompactSafeToken(targetKey)}: {reason}", source: Name, properties: LogProps.Create("Container", LogRedactor.CompactSafeToken(targetKey)).With("Reason", LogRedactor.CompactSafeToken(reason)));
+        progressCallback(fileIndex, totalCount, "Пропуск: требуется перекодирование", 100.0);
+        results.Add(msg);
+        return ExecutionResult.Skipped(
+            context,
+            results,
+            errorCode: "incompatible-container",
+            outputFile: filePath,
+            outputExists: File.Exists(filePath));
+    }
+
+    /// <summary>
+    /// Вычисляет безопасный путь результата в каталоге, заданном пользователем или рядом с исходником.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="outputPath">Каталог, заданный пользователем (может быть пустым).</param>
+    /// <param name="targetExt">Расширение результата.</param>
+    /// <param name="settings">Настройки скрипта для безопасного имени.</param>
+    /// <returns>Безопасный путь результата.</returns>
+    private string ResolveOutputFilePath(
+        string filePath,
+        string? outputPath,
+        string targetExt,
+        Dictionary<string, object> settings)
+    {
         string targetDir = string.IsNullOrEmpty(outputPath)
             ? Path.GetDirectoryName(filePath) ?? AppContext.BaseDirectory
             : outputPath;
 
         string baseOutputName = Path.GetFileNameWithoutExtension(filePath) + targetExt;
         string targetOutputFilePath = Path.Combine(targetDir, baseOutputName);
-        string outputFilePath = GetSafeOutputPath(filePath, targetOutputFilePath, settings);
-        string outputFileName = Path.GetFileName(outputFilePath);
+        return GetSafeOutputPath(filePath, targetOutputFilePath, settings);
+    }
 
-        // 5. Проверяем существование файла и флаг перезаписи
-        bool overwrite = _settingsManager.GetSetting("General", "OverwriteExisting", false);
-        if (File.Exists(outputFilePath) && !overwrite)
+    /// <summary>
+    /// Проверяет, что готовый результат уже существует и перезапись запрещена,
+    /// и возвращает итог пропуска либо null, если конвертацию нужно продолжить.
+    /// </summary>
+    /// <param name="outputFilePath">Путь результата.</param>
+    /// <param name="outputFileName">Имя файла результата для сообщений.</param>
+    /// <param name="overwrite">Разрешена ли перезапись существующего результата.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <returns>Итог пропуска либо null.</returns>
+    private ExecutionResult? BuildSkipResultIfExists(
+        string outputFilePath,
+        string outputFileName,
+        bool overwrite,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
+        if (!File.Exists(outputFilePath) || overwrite)
         {
-            _logService.Write("script.container_conversion.output_exists", LogLevel.Info, LogStatus.Skipped, $"Выходной файл '{LogProps.FileName(outputFilePath)}' уже существует, конвертация пропущена", source: Name, properties: LogProps.Create("OutputName", LogProps.FileName(outputFilePath)).With("ArtifactExists", true));
-            progressCallback(fileIndex, totalCount, $"Пропуск (существует): {outputFileName}", 100.0);
-            results.Add($"⏭ ПРОПУСК (файл существует): {outputFileName}");
-            return ExecutionResult.Skipped(
-                context,
-                results,
-                errorCode: "output-exists",
-                outputFile: outputFilePath,
-                outputExists: true);
+            return null;
         }
 
-        // 6. Считываем длительность медиафайла для расчета прогресса выполнения
+        _logService.Write("script.container_conversion.output_exists", LogLevel.Info, LogStatus.Skipped, $"Выходной файл '{LogProps.FileName(outputFilePath)}' уже существует, конвертация пропущена", source: Name, properties: LogProps.Create("OutputName", LogProps.FileName(outputFilePath)).With("ArtifactExists", true));
+        progressCallback(fileIndex, totalCount, $"Пропуск (существует): {outputFileName}", 100.0);
+        results.Add($"⏭ ПРОПУСК (файл существует): {outputFileName}");
+        return ExecutionResult.Skipped(
+            context,
+            results,
+            errorCode: "output-exists",
+            outputFile: outputFilePath,
+            outputExists: true);
+    }
+
+    /// <summary>
+    /// Извлекает длительность медиафайла из метаданных ffprobe.
+    /// </summary>
+    /// <param name="info">Метаданные ffprobe (может отсутствовать).</param>
+    /// <returns>Длительность в секундах либо 0, если её не удалось прочитать.</returns>
+    private static double ReadDurationSeconds(JsonDocument? info)
+    {
         double duration = 0.0;
         if (info != null && info.RootElement.TryGetProperty("format", out var formatProp))
         {
@@ -194,11 +360,17 @@ public sealed class ContainerConversionScript : AbstractScript
                 }
             }
         }
-        _logService.Write("media.duration.detected", LogLevel.Debug, LogStatus.Succeeded, $"Длительность медиафайла определена: {duration:F2} с", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("DurationMs", duration * 1000d));
-        // 7. Запускаем FFmpeg с копированием видео и аудио потоков
-        progressCallback(fileIndex, totalCount, "Запуск FFmpeg...", 0.0);
-        _logService.Write("script.container_conversion.ffmpeg_started", LogLevel.Debug, LogStatus.Running, $"Запущен ремуксинг через FFmpeg: '{originalName}' -> '{LogProps.FileName(outputFilePath)}'", source: Name, properties: LogProps.Create("Tool", "ffmpeg").With("InputName", LogProps.FileName(filePath)).With("OutputName", LogProps.FileName(outputFilePath)));
 
+        return duration;
+    }
+
+    /// <summary>
+    /// Собирает входные и выходные аргументы FFmpeg для ремуксинга в целевой контейнер.
+    /// </summary>
+    /// <param name="targetExt">Расширение целевого контейнера.</param>
+    /// <returns>Входные аргументы и дополнительные аргументы FFmpeg.</returns>
+    private static (List<string> InputArgs, List<string> ExtraArgs) BuildRemuxArgs(string targetExt)
+    {
         // Входные аргументы: нормализуем генерацию меток времени (PTS), если в исходном контейнере они отсутствуют или рассинхронизированы
         var inputArgs = new List<string> { "-fflags", "+genpts" };
 
@@ -227,6 +399,39 @@ public sealed class ContainerConversionScript : AbstractScript
             extraArgs.Add("-bsf:v");
             extraArgs.Add("dump_extra");
         }
+
+        return (inputArgs, extraArgs);
+    }
+
+    /// <summary>
+    /// Запускает ремуксинг через FFmpeg с мониторингом отмены и возвращает результат процесса.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="outputFilePath">Путь результата.</param>
+    /// <param name="inputArgs">Входные аргументы FFmpeg.</param>
+    /// <param name="extraArgs">Дополнительные аргументы FFmpeg.</param>
+    /// <param name="overwrite">Разрешена ли перезапись существующего результата.</param>
+    /// <param name="duration">Длительность исходного файла для расчёта прогресса.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <param name="cancellationToken">Токен отмены.</param>
+    /// <returns>Результат процесса FFmpeg либо null, если запуск завершился исключением.</returns>
+    private async Task<ProcessResult?> RunRemuxAsync(
+        string filePath,
+        string outputFilePath,
+        List<string> inputArgs,
+        List<string> extraArgs,
+        bool overwrite,
+        double duration,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context,
+        CancellationToken cancellationToken)
+    {
+        string originalName = Path.GetFileName(filePath);
 
         using var cts = CreateLinkedCancellationSource(cancellationToken);
 
@@ -270,10 +475,9 @@ public sealed class ContainerConversionScript : AbstractScript
             await Task.Delay(200);
         }
 
-        ProcessResult? success = null;
         try
         {
-            success = await ffmpegTask;
+            return await ffmpegTask;
         }
         catch (Exception ex)
         {
@@ -290,9 +494,35 @@ public sealed class ContainerConversionScript : AbstractScript
                     ["ErrorCode"] = "ffmpeg-failed",
                     ["InputName"] = originalName
                 });
+            return null;
         }
+    }
 
-        // 8. Обрабатываем итог выполнения
+    /// <summary>
+    /// Логирует итог конвертации и удаляет исходник, если пользователь это разрешил.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="outputFilePath">Путь результата.</param>
+    /// <param name="originalName">Имя исходного файла для сообщений.</param>
+    /// <param name="success">Результат процесса FFmpeg.</param>
+    /// <param name="deleteOriginal">Удалять ли исходник после успешной конвертации.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    private async Task HandleOutcomeAsync(
+        string filePath,
+        string outputFilePath,
+        string originalName,
+        ProcessResult? success,
+        bool deleteOriginal,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount)
+    {
+        string outputFileName = Path.GetFileName(outputFilePath);
+
         if (success?.IsSuccess == true)
         {
             _logService.Write("script.container_conversion.completed", LogLevel.Info, LogStatus.Succeeded, $"Конвертация контейнера завершена, выходной файл: '{LogProps.FileName(outputFilePath)}'", source: Name, properties: LogProps.Create("OutputName", LogProps.FileName(outputFilePath)).With("Verified", true));
@@ -319,7 +549,26 @@ public sealed class ContainerConversionScript : AbstractScript
                 results.Add($"❌ ОШИБКА: {originalName}");
             }
         }
+    }
 
+    /// <summary>
+    /// Строит итоговый статус выполнения по фактическому наличию результата и исходника.
+    /// </summary>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="outputFilePath">Путь результата.</param>
+    /// <param name="success">Результат процесса FFmpeg.</param>
+    /// <param name="deleteOriginal">Удалять ли исходник после успешной конвертации.</param>
+    /// <returns>Итог выполнения для одного файла.</returns>
+    private ExecutionResult BuildFinalResult(
+        ExecutionContext context,
+        List<string> results,
+        string filePath,
+        string outputFilePath,
+        ProcessResult? success,
+        bool deleteOriginal)
+    {
         if (IsCancelled)
         {
             return ExecutionResult.Cancelled(
