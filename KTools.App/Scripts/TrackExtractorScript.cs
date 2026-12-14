@@ -114,87 +114,38 @@ public sealed class TrackExtractorScript : AbstractScript
 
         _logService.Write("script.track_extractor.started", LogLevel.Debug, LogStatus.Running, $"Начато извлечение дорожек файла '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
 
-        // 1. Извлекаем выбранные пользователем дорожки и вложения (шрифты)
-        var tracksPerFile = GetSettingValue<Dictionary<string, List<int>>?>(settings, "selected_tracks_per_file", null);
-        var attachmentsPerFile = GetSettingValue<Dictionary<string, List<int>>?>(settings, "selected_attachments_per_file", null);
-
-        List<int>? selectedTrackIds = null;
-        tracksPerFile?.TryGetValue(filePath, out selectedTrackIds);
-
-        List<int>? selectedAttachmentIds = null;
-        attachmentsPerFile?.TryGetValue(filePath, out selectedAttachmentIds);
-
+        // 1. Выбор пользователя: дорожки и вложения (шрифты) для этого файла
+        (List<int>? selectedTrackIds, List<int>? selectedAttachmentIds) = ReadSelection(settings, filePath);
         bool hasTracks = selectedTrackIds != null && selectedTrackIds.Count > 0;
         bool hasAttachments = selectedAttachmentIds != null && selectedAttachmentIds.Count > 0;
 
         if (!hasTracks && !hasAttachments)
         {
-            string skipMsg = $"⏭ Пропущен (нет выбранных дорожек или шрифтов): {Path.GetFileName(filePath)}";
-            _logService.Write("script.track_extractor.skipped", LogLevel.Info, LogStatus.Skipped, skipMsg, source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
-            progressCallback(fileIndex, totalCount, "Пропущен (нет выбора)", 100.0);
-            results.Add(skipMsg);
-            return ExecutionResult.Skipped(
-                context,
-                results,
-                errorCode: "no-selection");
+            return BuildNoSelectionResult(filePath, results, progressCallback, fileIndex, totalCount, context);
         }
 
-        // 2. Получаем структуру метаданных
-        var structure = await _mediaProbeService.ProbeAsync(filePath, cancellationToken);
-        if (structure == null)
+        // 2. Структура метаданных исходного файла
+        (MediaStructure? structure, ExecutionResult? probeFailure) = await ProbeStructureAsync(
+            filePath,
+            fileIndex,
+            totalCount,
+            progressCallback,
+            results,
+            context,
+            cancellationToken);
+
+        if (structure is null)
         {
-            string err = $"❌ Ошибка анализа метаданных файла: {Path.GetFileName(filePath)}";
-            _logService.Write("script.track_extractor.failed", LogLevel.Error, LogStatus.Failed, err, source: Name, properties: LogProps.Create("ErrorCode", "TRACK_EXTRACTION_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
-            progressCallback(fileIndex, totalCount, "Ошибка анализа", 0.0);
-            results.Add(err);
-            return ExecutionResult.Failed(
-                context,
-                results,
-                errorCode: "probe-empty",
-                retryable: true);
+            // Сбой зондирования всегда приходит вместе с null вместо структуры.
+            return probeFailure!;
         }
 
-        // 3. Вычисляем выходную директорию
-        string baseDir = string.IsNullOrEmpty(outputPath)
-            ? Path.GetDirectoryName(filePath) ?? AppContext.BaseDirectory
-            : outputPath;
-
-        string inputDir = Path.GetDirectoryName(filePath) ?? "";
-        if (_settingsManager.UseAutoSubfolder && (string.IsNullOrEmpty(outputPath) || baseDir.Equals(inputDir, StringComparison.OrdinalIgnoreCase)))
+        // 3. Выходная директория: расчёт пути и создание папки
+        string baseDir = ResolveOutputDirectory(settings, filePath, outputPath);
+        ExecutionResult? dirFailure = EnsureOutputDirectory(baseDir, results, context);
+        if (dirFailure is not null)
         {
-            string subfolderName = _settingsManager.DefaultOutputSubfolder;
-            if (string.IsNullOrWhiteSpace(subfolderName))
-            {
-                subfolderName = "KTools_Result";
-            }
-            baseDir = Path.Combine(inputDir, subfolderName);
-        }
-
-        bool createSubfolders = GetSettingValue(settings, "create_subfolders", false);
-        if (createSubfolders)
-        {
-            string subfolder = Path.GetFileNameWithoutExtension(filePath);
-            baseDir = Path.Combine(baseDir, subfolder);
-        }
-
-        try
-        {
-            if (!Directory.Exists(baseDir))
-            {
-                Directory.CreateDirectory(baseDir);
-                _logService.Write("script.track_extractor.output_dir_created", LogLevel.Debug, LogStatus.Succeeded, "Создана папка для результатов извлечения", source: Name, properties: LogProps.Create("FileName", LogProps.FileName(baseDir)));
-            }
-        }
-        catch (Exception ex)
-        {
-            _logService.Write("script.track_extractor.output_dir_failed", LogLevel.Error, LogStatus.Failed, "Папка для результатов извлечения не создана", ex, Name, properties: LogProps.Create("ErrorCode", "OUTPUT_DIR_FAILED").With("FileName", LogProps.FileName(baseDir)));
-            results.Add("Ошибка создания папки");
-            return ExecutionResult.FromException(
-                context,
-                ex,
-                results,
-                errorCode: "output-directory-failed",
-                cleanupState: CleanupState.NotStarted);
+            return dirFailure;
         }
 
         string nameFormat = GetSettingValue(
@@ -220,7 +171,297 @@ public sealed class TrackExtractorScript : AbstractScript
         var ffmpegArgs = new List<string>();
         var duplicateWarnings = new List<string>();
 
-        // 4. Определение языковых дубликатов для формирования уникальных суффиксов
+        // 4. Аргументы One-Pass извлечения дорожек
+        if (hasTracks && selectedTrackIds != null)
+        {
+            AddTrackArguments(
+                filePath,
+                baseDir,
+                settings,
+                fileIndex,
+                nameFormat,
+                structure,
+                selectedTrackIds,
+                overwrite,
+                ffmpegArgs,
+                filesToExtract,
+                trackMetaByPath,
+                skippedValid,
+                skippedMessages,
+                duplicateWarnings);
+        }
+
+        // 5. План извлечения шрифтов: заглушки удаляются, валидные пропускаются
+        PlanFonts(
+            filePath,
+            baseDir,
+            structure,
+            selectedAttachmentIds,
+            hasAttachments,
+            overwrite,
+            fontsToExtract,
+            fontMetaByPath,
+            fontByPlannedPath,
+            skippedValid,
+            skippedMessages,
+            duplicateWarnings);
+
+        // 6. Если извлекать нечего — повторная обработка не требуется
+        int expectedCount = filesToExtract.Count + fontsToExtract.Count;
+        ExecutionResult? alreadyProcessed = BuildAlreadyProcessedResult(
+            expectedCount,
+            skippedValid,
+            skippedMessages,
+            results,
+            progressCallback,
+            fileIndex,
+            totalCount,
+            context);
+
+        if (alreadyProcessed is not null)
+        {
+            return alreadyProcessed;
+        }
+
+        // 7. Снепшот состояния артефактов дорожек до запуска FFmpeg для проверки свежести
+        Dictionary<string, (long Length, DateTime MtimeUtc)> trackSnapshots = CaptureTrackSnapshots(filesToExtract);
+
+        // 8. Запуск FFmpeg для One-Pass извлечения дорожек
+        if (ffmpegArgs.Count > 0)
+        {
+            _logService.Write("script.track_extractor.ffmpeg_started", LogLevel.Debug, LogStatus.Running, $"Запущен FFmpeg для извлечения дорожек одним проходом из '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("Tool", "ffmpeg").With("InputName", LogProps.FileName(filePath)));
+
+            double duration = structure.Duration;
+
+            using var cts = CreateLinkedCancellationSource(cancellationToken);
+
+            Action<ProgressInfo> onProgress = BuildTracksProgressHandler(cts, fileIndex, totalCount, progressCallback);
+
+            ProcessResult tracksRun = await _ffmpegRunner.RunAsync(
+                inputPath: filePath,
+                outputPath: null, // Передаем null, так как все выходы со своими флагами уже находятся в ffmpegArgs
+                extraArgs: ffmpegArgs,
+                overwrite: overwrite,
+                totalDuration: duration,
+                onProgress: onProgress,
+                cancellationToken: cts.Token
+            );
+
+            if (IsCancelled || tracksRun.IsCancelled)
+            {
+                return BuildTracksCancelledResult(filePath, filesToExtract, results, context);
+            }
+
+            if (!tracksRun.IsSuccess)
+            {
+                return BuildExtractionFailedResult(filePath, filesToExtract, tracksRun, duplicateWarnings, results, context);
+            }
+
+            CollectValidTracks(filesToExtract, trackSnapshots, overwrite, trackMetaByPath, validTracks, extractResults);
+        }
+
+        // 9. Последовательное извлечение отобранных шрифтов с проверкой артефакта
+        if (fontsToExtract.Count > 0 && hasAttachments && selectedAttachmentIds != null)
+        {
+            await ExtractFontsAsync(
+                filePath,
+                structure,
+                fontsToExtract,
+                fontByPlannedPath,
+                overwrite,
+                fileIndex,
+                totalCount,
+                progressCallback,
+                validFonts,
+                extractResults);
+        }
+
+        if (IsCancelled)
+        {
+            return BuildCancelledAfterFontsResult(filePath, validTracks, validFonts, results, context);
+        }
+
+        try
+        {
+            // 10. Итоговые сообщения строятся только по проверенным артефактам
+            AppendExtractedMessages(validTracks, validFonts, trackMetaByPath, fontMetaByPath, extractResults);
+
+            results.AddRange(skippedMessages);
+            results.AddRange(duplicateWarnings);
+            results.AddRange(extractResults);
+
+            var allValid = validTracks.Concat(validFonts).Where(IsValidArtifact).ToList();
+
+            return BuildFinalExtractionResult(
+                filePath,
+                expectedCount,
+                filesToExtract,
+                fontsToExtract,
+                allValid,
+                results,
+                progressCallback,
+                fileIndex,
+                totalCount,
+                context);
+        }
+        catch (Exception ex)
+        {
+            return BuildExtractionExceptionResult(ex, filePath, validTracks, validFonts, results, context);
+        }
+    }
+
+    /// <summary>
+    /// Читает выбор пользователя для конкретного файла: ID дорожек и ID вложений-шрифтов.
+    /// </summary>
+    private (List<int>? TrackIds, List<int>? AttachmentIds) ReadSelection(
+        Dictionary<string, object> settings,
+        string filePath)
+    {
+        var tracksPerFile = GetSettingValue<Dictionary<string, List<int>>?>(settings, "selected_tracks_per_file", null);
+        var attachmentsPerFile = GetSettingValue<Dictionary<string, List<int>>?>(settings, "selected_attachments_per_file", null);
+
+        List<int>? selectedTrackIds = null;
+        tracksPerFile?.TryGetValue(filePath, out selectedTrackIds);
+
+        List<int>? selectedAttachmentIds = null;
+        attachmentsPerFile?.TryGetValue(filePath, out selectedAttachmentIds);
+
+        return (selectedTrackIds, selectedAttachmentIds);
+    }
+
+    /// <summary>
+    /// Формирует пропуск файла, когда не выбрано ни дорожек, ни шрифтов.
+    /// </summary>
+    private ExecutionResult BuildNoSelectionResult(
+        string filePath,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
+        string skipMsg = $"⏭ Пропущен (нет выбранных дорожек или шрифтов): {Path.GetFileName(filePath)}";
+        _logService.Write("script.track_extractor.skipped", LogLevel.Info, LogStatus.Skipped, skipMsg, source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
+        progressCallback(fileIndex, totalCount, "Пропущен (нет выбора)", 100.0);
+        results.Add(skipMsg);
+        return ExecutionResult.Skipped(
+            context,
+            results,
+            errorCode: "no-selection");
+    }
+
+    /// <summary>
+    /// Зондирует структуру исходного файла и возвращает сбой, если анализ не удался.
+    /// </summary>
+    private async Task<(MediaStructure? Structure, ExecutionResult? Failure)> ProbeStructureAsync(
+        string filePath,
+        int fileIndex,
+        int totalCount,
+        ScriptProgressCallback progressCallback,
+        List<string> results,
+        ExecutionContext context,
+        CancellationToken cancellationToken)
+    {
+        var structure = await _mediaProbeService.ProbeAsync(filePath, cancellationToken);
+        if (structure == null)
+        {
+            string err = $"❌ Ошибка анализа метаданных файла: {Path.GetFileName(filePath)}";
+            _logService.Write("script.track_extractor.failed", LogLevel.Error, LogStatus.Failed, err, source: Name, properties: LogProps.Create("ErrorCode", "TRACK_EXTRACTION_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
+            progressCallback(fileIndex, totalCount, "Ошибка анализа", 0.0);
+            results.Add(err);
+            return (null, ExecutionResult.Failed(
+                context,
+                results,
+                errorCode: "probe-empty",
+                retryable: true));
+        }
+
+        return (structure, null);
+    }
+
+    /// <summary>
+    /// Вычисляет выходную директорию с учётом автоподпапки и настройки подпапок.
+    /// </summary>
+    private string ResolveOutputDirectory(
+        Dictionary<string, object> settings,
+        string filePath,
+        string? outputPath)
+    {
+        string baseDir = string.IsNullOrEmpty(outputPath)
+            ? Path.GetDirectoryName(filePath) ?? AppContext.BaseDirectory
+            : outputPath;
+
+        string inputDir = Path.GetDirectoryName(filePath) ?? "";
+        if (_settingsManager.UseAutoSubfolder && (string.IsNullOrEmpty(outputPath) || baseDir.Equals(inputDir, StringComparison.OrdinalIgnoreCase)))
+        {
+            string subfolderName = _settingsManager.DefaultOutputSubfolder;
+            if (string.IsNullOrWhiteSpace(subfolderName))
+            {
+                subfolderName = "KTools_Result";
+            }
+            baseDir = Path.Combine(inputDir, subfolderName);
+        }
+
+        bool createSubfolders = GetSettingValue(settings, "create_subfolders", false);
+        if (createSubfolders)
+        {
+            string subfolder = Path.GetFileNameWithoutExtension(filePath);
+            baseDir = Path.Combine(baseDir, subfolder);
+        }
+
+        return baseDir;
+    }
+
+    /// <summary>
+    /// Создаёт выходную директорию и возвращает сбой, если папку создать не удалось.
+    /// </summary>
+    private ExecutionResult? EnsureOutputDirectory(
+        string baseDir,
+        List<string> results,
+        ExecutionContext context)
+    {
+        try
+        {
+            if (!Directory.Exists(baseDir))
+            {
+                Directory.CreateDirectory(baseDir);
+                _logService.Write("script.track_extractor.output_dir_created", LogLevel.Debug, LogStatus.Succeeded, "Создана папка для результатов извлечения", source: Name, properties: LogProps.Create("FileName", LogProps.FileName(baseDir)));
+            }
+        }
+        catch (Exception ex)
+        {
+            _logService.Write("script.track_extractor.output_dir_failed", LogLevel.Error, LogStatus.Failed, "Папка для результатов извлечения не создана", ex, Name, properties: LogProps.Create("ErrorCode", "OUTPUT_DIR_FAILED").With("FileName", LogProps.FileName(baseDir)));
+            results.Add("Ошибка создания папки");
+            return ExecutionResult.FromException(
+                context,
+                ex,
+                results,
+                errorCode: "output-directory-failed",
+                cleanupState: CleanupState.NotStarted);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Строит аргументы One-Pass извлечения дорожек и отбрасывает уже готовые файлы.
+    /// </summary>
+    private void AddTrackArguments(
+        string filePath,
+        string baseDir,
+        Dictionary<string, object> settings,
+        int fileIndex,
+        string nameFormat,
+        MediaStructure structure,
+        List<int> selectedTrackIds,
+        bool overwrite,
+        List<string> ffmpegArgs,
+        List<string> filesToExtract,
+        Dictionary<string, (int TrackId, string FileName)> trackMetaByPath,
+        List<string> skippedValid,
+        List<string> skippedMessages,
+        List<string> duplicateWarnings)
+    {
         var activeTracks = structure.Tracks
             .Where(t =>
                 selectedTrackIds != null &&
@@ -239,133 +480,196 @@ public sealed class TrackExtractorScript : AbstractScript
             .Select(kv => kv.Key)
             .ToHashSet();
 
-        // 5. Формирование аргументов One-Pass извлечения дорожек
-        if (hasTracks && selectedTrackIds != null)
+        foreach (var trackId in selectedTrackIds)
         {
-            foreach (var trackId in selectedTrackIds)
+            var track = structure.Tracks.FirstOrDefault(t => t.TrackId == trackId);
+            if (track == null) continue;
+
+            string ext = GetExtensionForTrack(track);
+
+            (string? outPath, string? outFilename) = PlanTrackOutput(
+                filePath,
+                baseDir,
+                settings,
+                fileIndex,
+                nameFormat,
+                track,
+                ext,
+                duplicateLangs,
+                overwrite,
+                skippedValid,
+                skippedMessages,
+                duplicateWarnings);
+
+            if (outPath == null || outFilename == null)
             {
-                var track = structure.Tracks.FirstOrDefault(t => t.TrackId == trackId);
-                if (track == null) continue;
+                continue;
+            }
 
-                string ext = GetExtensionForTrack(track);
+            ResolveCodecArguments(filePath, track, ext, out string codecFlag, out string codecValue);
 
-                string nameSuffix = "";
-                if (!string.IsNullOrEmpty(track.Language) && duplicateLangs.Contains(track.Language) && !string.IsNullOrEmpty(track.Name))
-                {
-                    nameSuffix = SanitizeName(track.Name);
-                }
+            ffmpegArgs.Add("-map");
+            ffmpegArgs.Add($"0:{track.TrackId}");
+            ffmpegArgs.Add(codecFlag);
+            ffmpegArgs.Add(codecValue);
+            ffmpegArgs.Add($"\"{outPath}\"");
 
-                string outFilename = FormatFilename(Path.GetFileNameWithoutExtension(filePath), track, ext, nameFormat, nameSuffix);
-                string trackStem = Path.GetFileNameWithoutExtension(outFilename);
-                string trackExt = Path.GetExtension(outFilename);
-                string renamedStem = ApplyPowerRename(trackStem, fileIndex + 1, settings);
-                outFilename = $"{renamedStem}{trackExt}";
-                string outPath = Path.Combine(baseDir, outFilename);
+            filesToExtract.Add(outPath);
+            trackMetaByPath[outPath] = (track.TrackId, outFilename);
+        }
+    }
 
-                // Защита от коллизий внутри батча: одинаковые имена из шаблона
-                // (например {original} для двух дорожек с одним расширением или
-                // одноимённые выходы разных файлов очереди) разводятся детерминированным
-                // суффиксом _trackXX по ID потока, а не случайным (1).
-                // Набор занятых путей общий для всех файлов батча (см. PrepareBatch).
-                lock (_reservationLock)
-                {
-                    if (_batchReservedOutPaths.Contains(outPath))
-                    {
-                        string originalFilename = outFilename;
-                        outFilename = BuildUniqueTrackFilename(baseDir, outFilename, track.TrackId, _batchReservedOutPaths);
-                        outPath = Path.Combine(baseDir, outFilename);
-                        string warnMsg = $"⚠ Одинаковое имя '{originalFilename}': дорожка #{track.TrackId} сохранена как '{outFilename}'. Добавьте {{id}} в шаблон имени, чтобы избежать переименования";
-                        duplicateWarnings.Add(warnMsg);
-                        _logService.Write("script.track_extractor.duplicate_renamed", LogLevel.Warning, LogStatus.Changed, $"Имя '{LogProps.FileName(originalFilename)}' уже занято в этой очереди, дорожка #{track.TrackId} сохранена как '{LogProps.FileName(outFilename)}'", source: Name, properties: LogProps.Create("Index", track.TrackId).With("FileName", LogProps.FileName(originalFilename)).With("OutputName", LogProps.FileName(outFilename)).With("InputName", LogProps.FileName(filePath)));
-                    }
+    /// <summary>
+    /// Вычисляет имя и путь дорожки с защитой от коллизий в батче.
+    /// Возвращает (null, null), если файл уже существует и перезапись выключена.
+    /// </summary>
+    private (string? OutPath, string? OutFilename) PlanTrackOutput(
+        string filePath,
+        string baseDir,
+        Dictionary<string, object> settings,
+        int fileIndex,
+        string nameFormat,
+        MediaTrack track,
+        string ext,
+        HashSet<string> duplicateLangs,
+        bool overwrite,
+        List<string> skippedValid,
+        List<string> skippedMessages,
+        List<string> duplicateWarnings)
+    {
+        string nameSuffix = "";
+        if (!string.IsNullOrEmpty(track.Language) && duplicateLangs.Contains(track.Language) && !string.IsNullOrEmpty(track.Name))
+        {
+            nameSuffix = SanitizeName(track.Name);
+        }
 
-                    _batchReservedOutPaths.Add(outPath);
-                }
+        string outFilename = FormatFilename(Path.GetFileNameWithoutExtension(filePath), track, ext, nameFormat, nameSuffix);
+        string trackStem = Path.GetFileNameWithoutExtension(outFilename);
+        string trackExt = Path.GetExtension(outFilename);
+        string renamedStem = ApplyPowerRename(trackStem, fileIndex + 1, settings);
+        outFilename = $"{renamedStem}{trackExt}";
+        string outPath = Path.Combine(baseDir, outFilename);
 
-                // Проверка заглушек: пустой файл (0 байт) удаляется и идёт на повторное извлечение.
-                // Пропуск только для валидных артефактов (существует и длина больше нуля).
-                if (File.Exists(outPath))
-                {
-                    long existingLength = 0;
-                    try
-                    {
-                        existingLength = new FileInfo(outPath).Length;
-                    }
-                    catch (Exception)
-                    {
-                        existingLength = 0;
-                    }
+        // Защита от коллизий внутри батча: одинаковые имена из шаблона
+        // (например {original} для двух дорожек с одним расширением или
+        // одноимённые выходы разных файлов очереди) разводятся детерминированным
+        // суффиксом _trackXX по ID потока, а не случайным (1).
+        // Набор занятых путей общий для всех файлов батча (см. PrepareBatch).
+        lock (_reservationLock)
+        {
+            if (_batchReservedOutPaths.Contains(outPath))
+            {
+                string originalFilename = outFilename;
+                outFilename = BuildUniqueTrackFilename(baseDir, outFilename, track.TrackId, _batchReservedOutPaths);
+                outPath = Path.Combine(baseDir, outFilename);
+                string warnMsg = $"⚠ Одинаковое имя '{originalFilename}': дорожка #{track.TrackId} сохранена как '{outFilename}'. Добавьте {{id}} в шаблон имени, чтобы избежать переименования";
+                duplicateWarnings.Add(warnMsg);
+                _logService.Write("script.track_extractor.duplicate_renamed", LogLevel.Warning, LogStatus.Changed, $"Имя '{LogProps.FileName(originalFilename)}' уже занято в этой очереди, дорожка #{track.TrackId} сохранена как '{LogProps.FileName(outFilename)}'", source: Name, properties: LogProps.Create("Index", track.TrackId).With("FileName", LogProps.FileName(originalFilename)).With("OutputName", LogProps.FileName(outFilename)).With("InputName", LogProps.FileName(filePath)));
+            }
 
-                    if (existingLength == 0)
-                    {
-                        RemoveZeroByteStub(outPath);
-                    }
-                    else if (!overwrite)
-                    {
-                        _logService.Write("script.track_extractor.track_skipped", LogLevel.Debug, LogStatus.Skipped, $"Дорожка #{track.TrackId} пропущена: файл '{LogProps.FileName(outFilename)}' уже существует", source: Name, properties: LogProps.Create("Index", track.TrackId).With("OutputName", LogProps.FileName(outFilename)));
-                        skippedValid.Add(outPath);
-                        skippedMessages.Add($"⏭ Пропущена дорожка {track.TrackId}: {outFilename}");
-                        continue;
-                    }
-                }
+            _batchReservedOutPaths.Add(outPath);
+        }
 
-                string codecFlag;
-                string codecValue;
+        // Проверка заглушек: пустой файл (0 байт) удаляется и идёт на повторное извлечение.
+        // Пропуск только для валидных артефактов (существует и длина больше нуля).
+        if (File.Exists(outPath))
+        {
+            long existingLength = 0;
+            try
+            {
+                existingLength = new FileInfo(outPath).Length;
+            }
+            catch (Exception)
+            {
+                existingLength = 0;
+            }
 
-                if (track.TrackType.Equals("video", StringComparison.OrdinalIgnoreCase))
-                {
-                    codecFlag = "-c:v";
-                    codecValue = "copy";
-                }
-                else if (track.TrackType.Equals("audio", StringComparison.OrdinalIgnoreCase))
-                {
-                    codecFlag = "-c:a";
-                    // Blu-ray PCM в m2ts/mts/ts хранится без заголовка WAV, поэтому прямое копирование
-                    // даёт пустой или неиграемый файл. Распаковываем в pcm_s24le строго в скоупе m2ts/mts/ts,
-                    // чтобы не затрагивать прочие контейнеры.
-                    string codecName = track.Codec ?? string.Empty;
-                    bool isM2tsScope = filePath.EndsWith(".m2ts", StringComparison.OrdinalIgnoreCase)
-                        || filePath.EndsWith(".mts", StringComparison.OrdinalIgnoreCase)
-                        || filePath.EndsWith(".ts", StringComparison.OrdinalIgnoreCase);
-                    if (isM2tsScope &&
-                        codecName.Contains("pcm", StringComparison.OrdinalIgnoreCase) &&
-                        ext.Equals(".wav", StringComparison.OrdinalIgnoreCase))
-                    {
-                        codecValue = "pcm_s24le";
-                        _logService.Write("script.track_extractor.pcm_unpack", LogLevel.Debug, LogStatus.Running, $"Применяется распаковка Blu-ray PCM в WAV 24 бит для дорожки #{track.TrackId}", source: Name, properties: LogProps.Create("Index", track.TrackId).With("Codec", LogRedactor.CompactSafeToken(codecName)).With("Container", "wav"));
-                    }
-                    else
-                    {
-                        codecValue = "copy";
-                    }
-                }
-                else // Субтитры
-                {
-                    codecFlag = "-c:s";
-                    string subtitleCodec = track.Codec ?? string.Empty;
-                    if (AppConstants.SubtitleConvertCodecs.TryGetValue(subtitleCodec, out string? convertCodec))
-                    {
-                        codecValue = convertCodec;
-                        _logService.Write("script.track_extractor.subtitle_convert", LogLevel.Debug, LogStatus.Running, $"Применяется конвертация субтитров {LogRedactor.CompactSafeToken(subtitleCodec)} -> {LogRedactor.CompactSafeToken(convertCodec)} для дорожки #{track.TrackId}", source: Name, properties: LogProps.Create("Index", track.TrackId).With("Codec", LogRedactor.CompactSafeToken(convertCodec)));
-                    }
-                    else
-                    {
-                        codecValue = "copy";
-                    }
-                }
-
-                ffmpegArgs.Add("-map");
-                ffmpegArgs.Add($"0:{track.TrackId}");
-                ffmpegArgs.Add(codecFlag);
-                ffmpegArgs.Add(codecValue);
-                ffmpegArgs.Add($"\"{outPath}\"");
-
-                filesToExtract.Add(outPath);
-                trackMetaByPath[outPath] = (track.TrackId, outFilename);
+            if (existingLength == 0)
+            {
+                RemoveZeroByteStub(outPath);
+            }
+            else if (!overwrite)
+            {
+                _logService.Write("script.track_extractor.track_skipped", LogLevel.Debug, LogStatus.Skipped, $"Дорожка #{track.TrackId} пропущена: файл '{LogProps.FileName(outFilename)}' уже существует", source: Name, properties: LogProps.Create("Index", track.TrackId).With("OutputName", LogProps.FileName(outFilename)));
+                skippedValid.Add(outPath);
+                skippedMessages.Add($"⏭ Пропущена дорожка {track.TrackId}: {outFilename}");
+                return (null, null);
             }
         }
 
-        // 6. Предварительный отбор шрифтов: заглушки удаляются, валидные пропускаются.
+        return (outPath, outFilename);
+    }
+
+    /// <summary>
+    /// Подбирает флаг и значение кодека для дорожки: копирование, распаковка PCM или конвертация субтитров.
+    /// </summary>
+    private void ResolveCodecArguments(
+        string filePath,
+        MediaTrack track,
+        string ext,
+        out string codecFlag,
+        out string codecValue)
+    {
+        if (track.TrackType.Equals("video", StringComparison.OrdinalIgnoreCase))
+        {
+            codecFlag = "-c:v";
+            codecValue = "copy";
+        }
+        else if (track.TrackType.Equals("audio", StringComparison.OrdinalIgnoreCase))
+        {
+            codecFlag = "-c:a";
+            // Blu-ray PCM в m2ts/mts/ts хранится без заголовка WAV, поэтому прямое копирование
+            // даёт пустой или неиграемый файл. Распаковываем в pcm_s24le строго в скоупе m2ts/mts/ts,
+            // чтобы не затрагивать прочие контейнеры.
+            string codecName = track.Codec ?? string.Empty;
+            bool isM2tsScope = filePath.EndsWith(".m2ts", StringComparison.OrdinalIgnoreCase)
+                || filePath.EndsWith(".mts", StringComparison.OrdinalIgnoreCase)
+                || filePath.EndsWith(".ts", StringComparison.OrdinalIgnoreCase);
+            if (isM2tsScope &&
+                codecName.Contains("pcm", StringComparison.OrdinalIgnoreCase) &&
+                ext.Equals(".wav", StringComparison.OrdinalIgnoreCase))
+            {
+                codecValue = "pcm_s24le";
+                _logService.Write("script.track_extractor.pcm_unpack", LogLevel.Debug, LogStatus.Running, $"Применяется распаковка Blu-ray PCM в WAV 24 бит для дорожки #{track.TrackId}", source: Name, properties: LogProps.Create("Index", track.TrackId).With("Codec", LogRedactor.CompactSafeToken(codecName)).With("Container", "wav"));
+            }
+            else
+            {
+                codecValue = "copy";
+            }
+        }
+        else // Субтитры
+        {
+            codecFlag = "-c:s";
+            string subtitleCodec = track.Codec ?? string.Empty;
+            if (AppConstants.SubtitleConvertCodecs.TryGetValue(subtitleCodec, out string? convertCodec))
+            {
+                codecValue = convertCodec;
+                _logService.Write("script.track_extractor.subtitle_convert", LogLevel.Debug, LogStatus.Running, $"Применяется конвертация субтитров {LogRedactor.CompactSafeToken(subtitleCodec)} -> {LogRedactor.CompactSafeToken(convertCodec)} для дорожки #{track.TrackId}", source: Name, properties: LogProps.Create("Index", track.TrackId).With("Codec", LogRedactor.CompactSafeToken(convertCodec)));
+            }
+            else
+            {
+                codecValue = "copy";
+            }
+        }
+    }
+
+    /// <summary>
+    /// Планирует извлечение шрифтов: коллизии разводятся, заглушки удаляются, валидные пропускаются.
+    /// </summary>
+    private void PlanFonts(
+        string filePath,
+        string baseDir,
+        MediaStructure structure,
+        List<int>? selectedAttachmentIds,
+        bool hasAttachments,
+        bool overwrite,
+        List<string> fontsToExtract,
+        Dictionary<string, string> fontMetaByPath,
+        Dictionary<string, MediaAttachment> fontByPlannedPath,
+        List<string> skippedValid,
+        List<string> skippedMessages,
+        List<string> duplicateWarnings)
+    {
         List<MediaAttachment> activeFontsForPlan = new();
         if (hasAttachments && selectedAttachmentIds != null)
         {
@@ -419,24 +723,44 @@ public sealed class TrackExtractorScript : AbstractScript
                 fontByPlannedPath[plannedFontPath] = font;
             }
         }
+    }
 
-        int expectedCount = filesToExtract.Count + fontsToExtract.Count;
-        if (expectedCount == 0)
+    /// <summary>
+    /// Возвращает пропуск «уже обработано», если извлекать нечего, иначе null.
+    /// </summary>
+    private ExecutionResult? BuildAlreadyProcessedResult(
+        int expectedCount,
+        List<string> skippedValid,
+        List<string> skippedMessages,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
+        if (expectedCount != 0)
         {
-            _logService.Write("script.track_extractor.already_processed", LogLevel.Info, LogStatus.Skipped, "Все дорожки и шрифты уже извлечены, повторная обработка не требуется", source: Name, properties: LogProps.Create("Count", skippedValid.Count).With("Verified", true));
-            progressCallback(fileIndex, totalCount, "Уже обработано, пропуск", 100.0);
-            results.AddRange(skippedMessages);
-            results.Add("Все файлы уже извлечены, повторная обработка не требуется");
-            return ExecutionResult.Skipped(
-                context,
-                results,
-                errorCode: "already-processed",
-                outputFile: skippedValid.FirstOrDefault(),
-                outputExists: true,
-                cleanupState: CleanupState.NotRequired);
+            return null;
         }
 
-        // Снепшот состояния артефактов дорожек до запуска FFmpeg для проверки свежести.
+        _logService.Write("script.track_extractor.already_processed", LogLevel.Info, LogStatus.Skipped, "Все дорожки и шрифты уже извлечены, повторная обработка не требуется", source: Name, properties: LogProps.Create("Count", skippedValid.Count).With("Verified", true));
+        progressCallback(fileIndex, totalCount, "Уже обработано, пропуск", 100.0);
+        results.AddRange(skippedMessages);
+        results.Add("Все файлы уже извлечены, повторная обработка не требуется");
+        return ExecutionResult.Skipped(
+            context,
+            results,
+            errorCode: "already-processed",
+            outputFile: skippedValid.FirstOrDefault(),
+            outputExists: true,
+            cleanupState: CleanupState.NotRequired);
+    }
+
+    /// <summary>
+    /// Снимает снепшоты артефактов дорожек до запуска FFmpeg.
+    /// </summary>
+    private static Dictionary<string, (long Length, DateTime MtimeUtc)> CaptureTrackSnapshots(List<string> filesToExtract)
+    {
         var trackSnapshots = new Dictionary<string, (long Length, DateTime MtimeUtc)>(StringComparer.OrdinalIgnoreCase);
         foreach (var plannedPath in filesToExtract)
         {
@@ -447,284 +771,352 @@ public sealed class TrackExtractorScript : AbstractScript
             }
         }
 
-        // 7. Запуск FFmpeg для One-Pass извлечения дорожек
-        if (ffmpegArgs.Count > 0)
+        return trackSnapshots;
+    }
+
+    /// <summary>
+    /// Пробрасывает прогресс FFmpeg в интерфейс и останавливает прогон при отмене.
+    /// </summary>
+    private Action<ProgressInfo> BuildTracksProgressHandler(
+        CancellationTokenSource cts,
+        int fileIndex,
+        int totalCount,
+        ScriptProgressCallback progressCallback)
+    {
+        return p =>
         {
-            _logService.Write("script.track_extractor.ffmpeg_started", LogLevel.Debug, LogStatus.Running, $"Запущен FFmpeg для извлечения дорожек одним проходом из '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("Tool", "ffmpeg").With("InputName", LogProps.FileName(filePath)));
-
-            double duration = structure.Duration;
-
-            using var cts = CreateLinkedCancellationSource(cancellationToken);
-
-            Action<ProgressInfo> onProgress = p =>
+            if (IsCancelled)
             {
-                if (IsCancelled)
-                {
-                    cts.Cancel();
-                    return;
-                }
-                string speedStr = p.Speed.HasValue ? $"{p.Speed.Value:F1}x" : "н/д";
-                progressCallback(fileIndex, totalCount, $"Извлечение дорожек | {p.Percent:F1}% | Скорость: {speedStr}", p.Percent, p.Fps, p.Bitrate);
-            };
-
-            ProcessResult tracksRun = await _ffmpegRunner.RunAsync(
-                inputPath: filePath,
-                outputPath: null, // Передаем null, так как все выходы со своими флагами уже находятся в ffmpegArgs
-                extraArgs: ffmpegArgs,
-                overwrite: overwrite,
-                totalDuration: duration,
-                onProgress: onProgress,
-                cancellationToken: cts.Token
-            );
-
-            if (IsCancelled || tracksRun.IsCancelled)
-            {
-                CleanupIfCancelled(filesToExtract.ToArray());
-                string cancelMsg = $"⚠ Извлечение отменено пользователем: {Path.GetFileName(filePath)}";
-                _logService.Write("script.track_extractor.cancelled", LogLevel.Info, LogStatus.Cancelled, cancelMsg, source: Name, properties: LogProps.Create("Reason", "UserRequested").With("CleanupState", "NotStarted"));
-                results.Add(cancelMsg);
-                var cancelledValid = filesToExtract.Where(IsValidArtifact).ToList();
-                return ExecutionResult.Cancelled(
-                    context,
-                    results,
-                    errorCode: "cancelled",
-                    outputFile: cancelledValid.FirstOrDefault(),
-                    outputExists: cancelledValid.Count > 0,
-                    cleanupState: CleanupState.Completed);
+                cts.Cancel();
+                return;
             }
+            string speedStr = p.Speed.HasValue ? $"{p.Speed.Value:F1}x" : "н/д";
+            progressCallback(fileIndex, totalCount, $"Извлечение дорожек | {p.Percent:F1}% | Скорость: {speedStr}", p.Percent, p.Fps, p.Bitrate);
+        };
+    }
 
-            if (!tracksRun.IsSuccess)
+    /// <summary>
+    /// Подчищает недописанные дорожки и формирует результат отмены на этапе извлечения.
+    /// </summary>
+    private ExecutionResult BuildTracksCancelledResult(
+        string filePath,
+        List<string> filesToExtract,
+        List<string> results,
+        ExecutionContext context)
+    {
+        CleanupIfCancelled(filesToExtract.ToArray());
+        string cancelMsg = $"⚠ Извлечение отменено пользователем: {Path.GetFileName(filePath)}";
+        _logService.Write("script.track_extractor.cancelled", LogLevel.Info, LogStatus.Cancelled, cancelMsg, source: Name, properties: LogProps.Create("Reason", "UserRequested").With("CleanupState", "NotStarted"));
+        results.Add(cancelMsg);
+        var cancelledValid = filesToExtract.Where(IsValidArtifact).ToList();
+        return ExecutionResult.Cancelled(
+            context,
+            results,
+            errorCode: "cancelled",
+            outputFile: cancelledValid.FirstOrDefault(),
+            outputExists: cancelledValid.Count > 0,
+            cleanupState: CleanupState.Completed);
+    }
+
+    /// <summary>
+    /// Подчищает пустые артефакты и формирует отказ FFmpeg на извлечении дорожек.
+    /// </summary>
+    private ExecutionResult BuildExtractionFailedResult(
+        string filePath,
+        List<string> filesToExtract,
+        ProcessResult tracksRun,
+        List<string> duplicateWarnings,
+        List<string> results,
+        ExecutionContext context)
+    {
+        RemoveZeroByteArtifacts(filesToExtract);
+        string plannedList = string.Join(", ", filesToExtract.Select(p => $"'{Path.GetFileName(p)}'").Take(4));
+        string failMsg = $"❌ FFmpeg не смог извлечь дорожки из '{Path.GetFileName(filePath)}' (код {tracksRun.ErrorCode ?? "ffmpeg-error"}): ожидались {plannedList}";
+        _logService.Write("script.track_extractor.failed", LogLevel.Error, LogStatus.Failed, $"FFmpeg не смог извлечь дорожки из '{LogProps.FileName(filePath)}': ожидались {plannedList}", source: Name, properties: LogProps.Create("ErrorCode", "TRACK_EXTRACTION_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
+        results.AddRange(duplicateWarnings);
+        results.Add(failMsg);
+        var failedValid = filesToExtract.Where(IsValidArtifact).ToList();
+        return ExecutionResult.Failed(
+            context,
+            results,
+            errorCode: "track-extraction-failed",
+            outputFile: failedValid.FirstOrDefault(),
+            outputExists: failedValid.Count > 0,
+            retryable: true,
+            cleanupState: CleanupState.Completed);
+    }
+
+    /// <summary>
+    /// Проверяет извлечённые дорожки: наличие, ненулевой размер и свежесть при перезаписи.
+    /// </summary>
+    private void CollectValidTracks(
+        List<string> filesToExtract,
+        Dictionary<string, (long Length, DateTime MtimeUtc)> trackSnapshots,
+        bool overwrite,
+        Dictionary<string, (int TrackId, string FileName)> trackMetaByPath,
+        List<string> validTracks,
+        List<string> extractResults)
+    {
+        // Верификация артефактов дорожек: существует и длина больше нуля, без порога в килобайтах.
+        // При перезаписи дополнительно требуется свежесть: новее по времени или другой размер.
+        foreach (var plannedPath in filesToExtract)
+        {
+            trackSnapshots.TryGetValue(plannedPath, out var before);
+            bool hasBefore = trackSnapshots.ContainsKey(plannedPath);
+            if (IsFreshArtifact(plannedPath, hasBefore ? before : null, overwrite))
             {
-                RemoveZeroByteArtifacts(filesToExtract);
-                string plannedList = string.Join(", ", filesToExtract.Select(p => $"'{Path.GetFileName(p)}'").Take(4));
-                string failMsg = $"❌ FFmpeg не смог извлечь дорожки из '{Path.GetFileName(filePath)}' (код {tracksRun.ErrorCode ?? "ffmpeg-error"}): ожидались {plannedList}";
-                _logService.Write("script.track_extractor.failed", LogLevel.Error, LogStatus.Failed, $"FFmpeg не смог извлечь дорожки из '{LogProps.FileName(filePath)}': ожидались {plannedList}", source: Name, properties: LogProps.Create("ErrorCode", "TRACK_EXTRACTION_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
-                results.AddRange(duplicateWarnings);
-                results.Add(failMsg);
-                var failedValid = filesToExtract.Where(IsValidArtifact).ToList();
-                return ExecutionResult.Failed(
-                    context,
-                    results,
-                    errorCode: "track-extraction-failed",
-                    outputFile: failedValid.FirstOrDefault(),
-                    outputExists: failedValid.Count > 0,
-                    retryable: true,
-                    cleanupState: CleanupState.Completed);
+                validTracks.Add(plannedPath);
             }
-
-            // Верификация артефактов дорожек: существует и длина больше нуля, без порога в килобайтах.
-            // При перезаписи дополнительно требуется свежесть: новее по времени или другой размер.
-            foreach (var plannedPath in filesToExtract)
+            else
             {
-                trackSnapshots.TryGetValue(plannedPath, out var before);
-                bool hasBefore = trackSnapshots.ContainsKey(plannedPath);
-                if (IsFreshArtifact(plannedPath, hasBefore ? before : null, overwrite))
+                if (File.Exists(plannedPath))
                 {
-                    validTracks.Add(plannedPath);
-                }
-                else
-                {
-                    if (File.Exists(plannedPath))
+                    try
                     {
-                        try
+                        if (new FileInfo(plannedPath).Length == 0)
                         {
-                            if (new FileInfo(plannedPath).Length == 0)
-                            {
-                                RemoveZeroByteStub(plannedPath);
-                            }
-                        }
-                        catch (Exception)
-                        {
+                            RemoveZeroByteStub(plannedPath);
                         }
                     }
-
-                    string invalidName = trackMetaByPath.TryGetValue(plannedPath, out var meta)
-                        ? meta.FileName
-                        : Path.GetFileName(plannedPath);
-                    int invalidId = trackMetaByPath.TryGetValue(plannedPath, out var metaId)
-                        ? metaId.TrackId
-                        : 0;
-                    _logService.Write("script.track_extractor.artifact_invalid", LogLevel.Error, LogStatus.Failed, $"Дорожка #{invalidId} не извлечена: файл '{LogProps.FileName(invalidName)}' отсутствует или пуст. Проверьте шаблон имени, место на диске и исходную дорожку", source: Name, properties: LogProps.Create("ErrorCode", "OUTPUT_MISSING").With("Index", invalidId).With("OutputName", LogProps.FileName(invalidName)).With("Retryable", true));
-                    extractResults.Add($"❌ Дорожка #{invalidId} не извлечена: файл '{invalidName}' отсутствует или пуст");
+                    catch (Exception)
+                    {
+                    }
                 }
+
+                string invalidName = trackMetaByPath.TryGetValue(plannedPath, out var meta)
+                    ? meta.FileName
+                    : Path.GetFileName(plannedPath);
+                int invalidId = trackMetaByPath.TryGetValue(plannedPath, out var metaId)
+                    ? metaId.TrackId
+                    : 0;
+                _logService.Write("script.track_extractor.artifact_invalid", LogLevel.Error, LogStatus.Failed, $"Дорожка #{invalidId} не извлечена: файл '{LogProps.FileName(invalidName)}' отсутствует или пуст. Проверьте шаблон имени, место на диске и исходную дорожку", source: Name, properties: LogProps.Create("ErrorCode", "OUTPUT_MISSING").With("Index", invalidId).With("OutputName", LogProps.FileName(invalidName)).With("Retryable", true));
+                extractResults.Add($"❌ Дорожка #{invalidId} не извлечена: файл '{invalidName}' отсутствует или пуст");
             }
         }
+    }
 
-        // 8. Последовательное извлечение отобранных шрифтов с проверкой артефакта.
-        if (fontsToExtract.Count > 0 && hasAttachments && selectedAttachmentIds != null)
+    /// <summary>
+    /// Извлекает отобранные шрифты по одному, проверяя артефакт после каждого извлечения.
+    /// </summary>
+    private async Task ExtractFontsAsync(
+        string filePath,
+        MediaStructure structure,
+        List<string> fontsToExtract,
+        Dictionary<string, MediaAttachment> fontByPlannedPath,
+        bool overwrite,
+        int fileIndex,
+        int totalCount,
+        ScriptProgressCallback progressCallback,
+        List<string> validFonts,
+        List<string> extractResults)
+    {
+        int fontIndex = 0;
+        int totalFonts = fontsToExtract.Count;
+
+        foreach (var outFontPath in fontsToExtract)
         {
-            int fontIndex = 0;
-            int totalFonts = fontsToExtract.Count;
-
-            foreach (var outFontPath in fontsToExtract)
+            if (IsCancelled)
             {
-                if (IsCancelled)
-                {
-                    break;
-                }
+                break;
+            }
 
-                if (!fontByPlannedPath.TryGetValue(outFontPath, out var font))
-                {
-                    continue;
-                }
+            if (!fontByPlannedPath.TryGetValue(outFontPath, out var font))
+            {
+                continue;
+            }
 
-                fontIndex++;
-                var fontBefore = CaptureArtifactSnapshot(outFontPath);
+            fontIndex++;
+            var fontBefore = CaptureArtifactSnapshot(outFontPath);
 
-                progressCallback(fileIndex, totalCount, $"Извлечение шрифтов | {fontIndex} из {totalFonts} ({font.FileName})", 100.0 * fontIndex / totalFonts);
+            progressCallback(fileIndex, totalCount, $"Извлечение шрифтов | {fontIndex} из {totalFonts} ({font.FileName})", 100.0 * fontIndex / totalFonts);
 
-                string inputExt = Path.GetExtension(filePath)
-                    .ToLowerInvariant();
-                bool isMkv =
-                    inputExt.Equals(
-                        ".mkv",
-                        StringComparison.OrdinalIgnoreCase) ||
-                    inputExt.Equals(
-                        ".mka",
-                        StringComparison.OrdinalIgnoreCase);
-                int ffmpegAttachmentIndex = isMkv
-                    ? structure.Tracks.Count +
-                      structure.Attachments.IndexOf(font)
-                    : font.AttachmentId;
+            string inputExt = Path.GetExtension(filePath)
+                .ToLowerInvariant();
+            bool isMkv =
+                inputExt.Equals(
+                    ".mkv",
+                    StringComparison.OrdinalIgnoreCase) ||
+                inputExt.Equals(
+                    ".mka",
+                    StringComparison.OrdinalIgnoreCase);
+            int ffmpegAttachmentIndex = isMkv
+                ? structure.Tracks.Count +
+                  structure.Attachments.IndexOf(font)
+                : font.AttachmentId;
 
-                _logService.Write("font.extract.started", LogLevel.Debug, LogStatus.Running, $"Запуск извлечения шрифта #{font.AttachmentId} (индекс FFmpeg: {ffmpegAttachmentIndex}, файл: {font.FileName})", source: SourceName, properties: LogProps.Create("InputName", LogProps.FileName(font.FileName)).With("Count", font.AttachmentId).With("Total", ffmpegAttachmentIndex));
+            _logService.Write("font.extract.started", LogLevel.Debug, LogStatus.Running, $"Запуск извлечения шрифта #{font.AttachmentId} (индекс FFmpeg: {ffmpegAttachmentIndex}, файл: {font.FileName})", source: SourceName, properties: LogProps.Create("InputName", LogProps.FileName(font.FileName)).With("Count", font.AttachmentId).With("Total", ffmpegAttachmentIndex));
 
-                ProcessResult fResult = await _ffmpegRunner.ExtractAttachmentAsync(
-                    filePath,
-                    ffmpegAttachmentIndex,
-                    outFontPath,
-                    cancellationToken: CancellationToken);
+            ProcessResult fResult = await _ffmpegRunner.ExtractAttachmentAsync(
+                filePath,
+                ffmpegAttachmentIndex,
+                outFontPath,
+                cancellationToken: CancellationToken);
 
-                if (fResult.IsCancelled || IsCancelled)
-                {
-                    CleanupIfCancelled(outFontPath);
-                    break;
-                }
+            if (fResult.IsCancelled || IsCancelled)
+            {
+                CleanupIfCancelled(outFontPath);
+                break;
+            }
 
-                if (!fResult.IsSuccess)
-                {
-                    _logService.Write("script.track_extractor.font_failed", LogLevel.Error, LogStatus.Failed, $"Шрифт #{font.AttachmentId} не извлечён", source: Name, properties: LogProps.Create("ErrorCode", "ATTACHMENT_EXTRACTION_FAILED").With("Index", font.AttachmentId).With("OutputName", LogProps.FileName(font.FileName)).With("Retryable", true));
-                    extractResults.Add($"❌ Ошибка извлечения шрифта: {font.FileName}");
-                    RemoveZeroByteStub(outFontPath);
-                    continue;
-                }
+            if (!fResult.IsSuccess)
+            {
+                _logService.Write("script.track_extractor.font_failed", LogLevel.Error, LogStatus.Failed, $"Шрифт #{font.AttachmentId} не извлечён", source: Name, properties: LogProps.Create("ErrorCode", "ATTACHMENT_EXTRACTION_FAILED").With("Index", font.AttachmentId).With("OutputName", LogProps.FileName(font.FileName)).With("Retryable", true));
+                extractResults.Add($"❌ Ошибка извлечения шрифта: {font.FileName}");
+                RemoveZeroByteStub(outFontPath);
+                continue;
+            }
 
-                if (IsFreshArtifact(outFontPath, fontBefore, overwrite))
-                {
-                    validFonts.Add(outFontPath);
-                }
-                else
-                {
-                    _logService.Write("script.track_extractor.font_failed", LogLevel.Error, LogStatus.Failed, $"Шрифт #{font.AttachmentId} не извлечён: файл отсутствует, пуст или устарел", source: Name, properties: LogProps.Create("ErrorCode", "ATTACHMENT_EXTRACTION_FAILED").With("Index", font.AttachmentId).With("OutputName", LogProps.FileName(font.FileName)).With("Retryable", true));
-                    extractResults.Add($"❌ Шрифт не извлечён (пустой или устаревший файл): {font.FileName}");
-                    RemoveZeroByteStub(outFontPath);
-                }
+            if (IsFreshArtifact(outFontPath, fontBefore, overwrite))
+            {
+                validFonts.Add(outFontPath);
+            }
+            else
+            {
+                _logService.Write("script.track_extractor.font_failed", LogLevel.Error, LogStatus.Failed, $"Шрифт #{font.AttachmentId} не извлечён: файл отсутствует, пуст или устарел", source: Name, properties: LogProps.Create("ErrorCode", "ATTACHMENT_EXTRACTION_FAILED").With("Index", font.AttachmentId).With("OutputName", LogProps.FileName(font.FileName)).With("Retryable", true));
+                extractResults.Add($"❌ Шрифт не извлечён (пустой или устаревший файл): {font.FileName}");
+                RemoveZeroByteStub(outFontPath);
             }
         }
+    }
 
-        if (IsCancelled)
+    /// <summary>
+    /// Формирует результат отмены после этапа извлечения шрифтов.
+    /// </summary>
+    private ExecutionResult BuildCancelledAfterFontsResult(
+        string filePath,
+        List<string> validTracks,
+        List<string> validFonts,
+        List<string> results,
+        ExecutionContext context)
+    {
+        string cancelMsg = $"⚠ Извлечение отменено пользователем: {Path.GetFileName(filePath)}";
+        _logService.Write("script.track_extractor.cancelled", LogLevel.Info, LogStatus.Cancelled, cancelMsg, source: Name, properties: LogProps.Create("Reason", "UserRequested").With("CleanupState", "NotStarted"));
+        results.Add(cancelMsg);
+        var cancelledValid = validTracks.Concat(validFonts).Where(IsValidArtifact).ToList();
+        return ExecutionResult.Cancelled(
+            context,
+            results,
+            errorCode: "cancelled",
+            outputFile: cancelledValid.FirstOrDefault(),
+            outputExists: cancelledValid.Count > 0,
+            cleanupState: CleanupState.Partial);
+    }
+
+    /// <summary>
+    /// Записывает сообщения об успешно извлечённых дорожках и шрифтах.
+    /// </summary>
+    private static void AppendExtractedMessages(
+        List<string> validTracks,
+        List<string> validFonts,
+        Dictionary<string, (int TrackId, string FileName)> trackMetaByPath,
+        Dictionary<string, string> fontMetaByPath,
+        List<string> extractResults)
+    {
+        foreach (var validPath in validTracks)
         {
-            string cancelMsg = $"⚠ Извлечение отменено пользователем: {Path.GetFileName(filePath)}";
-            _logService.Write("script.track_extractor.cancelled", LogLevel.Info, LogStatus.Cancelled, cancelMsg, source: Name, properties: LogProps.Create("Reason", "UserRequested").With("CleanupState", "NotStarted"));
-            results.Add(cancelMsg);
-            var cancelledValid = validTracks.Concat(validFonts).Where(IsValidArtifact).ToList();
-            return ExecutionResult.Cancelled(
+            string validName = trackMetaByPath.TryGetValue(validPath, out var meta)
+                ? meta.FileName
+                : Path.GetFileName(validPath);
+            int validId = trackMetaByPath.TryGetValue(validPath, out var metaId)
+                ? metaId.TrackId
+                : 0;
+            extractResults.Add($"✅ Извлечена дорожка {validId}: {validName}");
+        }
+
+        foreach (var validFontPath in validFonts)
+        {
+            string validFontName = fontMetaByPath.TryGetValue(validFontPath, out var stored)
+                ? stored
+                : Path.GetFileName(validFontPath);
+            extractResults.Add($"✅ Извлечен шрифт: {validFontName}");
+        }
+    }
+
+    /// <summary>
+    /// Формирует итоговый результат извлечения: успех, частичный успех или отказ.
+    /// </summary>
+    private ExecutionResult BuildFinalExtractionResult(
+        string filePath,
+        int expectedCount,
+        List<string> filesToExtract,
+        List<string> fontsToExtract,
+        List<string> allValid,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
+        int validCount = allValid.Count;
+
+        if (validCount == expectedCount && expectedCount > 0)
+        {
+            _logService.Write("script.track_extractor.completed", LogLevel.Info, LogStatus.Succeeded, $"Извлечение дорожек для '{LogProps.FileName(filePath)}' завершено", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Count", validCount).With("Total", expectedCount).With("Verified", true));
+            progressCallback(fileIndex, totalCount, "Успешно завершено!", 100.0);
+            return ExecutionResult.Succeeded(
                 context,
                 results,
-                errorCode: "cancelled",
-                outputFile: cancelledValid.FirstOrDefault(),
-                outputExists: cancelledValid.Count > 0,
+                outputFile: allValid.FirstOrDefault(),
+                outputExists: true,
+                cleanupState: CleanupState.Completed);
+        }
+
+        if (validCount > 0)
+        {
+            _logService.Write("script.track_extractor.partially_completed", LogLevel.Warning, LogStatus.PartiallySucceeded, $"Извлечение для '{LogProps.FileName(filePath)}' завершено частично: {validCount} из {expectedCount}", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Count", validCount).With("Total", expectedCount).With("Verified", false));
+            progressCallback(fileIndex, totalCount, "Завершено частично", 100.0);
+            return ExecutionResult.PartiallySucceeded(
+                context,
+                results,
+                errorCode: "partial-extraction",
+                outputFile: allValid.FirstOrDefault(),
+                outputExists: true,
                 cleanupState: CleanupState.Partial);
         }
 
-        try
+        RemoveZeroByteArtifacts(filesToExtract.Concat(fontsToExtract));
+        string plannedList = string.Join(", ", filesToExtract.Concat(fontsToExtract).Select(p => $"'{Path.GetFileName(p)}'").Take(4));
+        if (filesToExtract.Count + fontsToExtract.Count > 4)
         {
-            // Итоговые сообщения строятся только по проверенным артефактам.
-            foreach (var validPath in validTracks)
-            {
-                string validName = trackMetaByPath.TryGetValue(validPath, out var meta)
-                    ? meta.FileName
-                    : Path.GetFileName(validPath);
-                int validId = trackMetaByPath.TryGetValue(validPath, out var metaId)
-                    ? metaId.TrackId
-                    : 0;
-                extractResults.Add($"✅ Извлечена дорожка {validId}: {validName}");
-            }
-
-            foreach (var validFontPath in validFonts)
-            {
-                string validFontName = fontMetaByPath.TryGetValue(validFontPath, out var stored)
-                    ? stored
-                    : Path.GetFileName(validFontPath);
-                extractResults.Add($"✅ Извлечен шрифт: {validFontName}");
-            }
-
-            results.AddRange(skippedMessages);
-            results.AddRange(duplicateWarnings);
-            results.AddRange(extractResults);
-
-            var allValid = validTracks.Concat(validFonts).Where(IsValidArtifact).ToList();
-            int validCount = allValid.Count;
-
-            if (validCount == expectedCount && expectedCount > 0)
-            {
-                _logService.Write("script.track_extractor.completed", LogLevel.Info, LogStatus.Succeeded, $"Извлечение дорожек для '{LogProps.FileName(filePath)}' завершено", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Count", validCount).With("Total", expectedCount).With("Verified", true));
-                progressCallback(fileIndex, totalCount, "Успешно завершено!", 100.0);
-                return ExecutionResult.Succeeded(
-                    context,
-                    results,
-                    outputFile: allValid.FirstOrDefault(),
-                    outputExists: true,
-                    cleanupState: CleanupState.Completed);
-            }
-
-            if (validCount > 0)
-            {
-                _logService.Write("script.track_extractor.partially_completed", LogLevel.Warning, LogStatus.PartiallySucceeded, $"Извлечение для '{LogProps.FileName(filePath)}' завершено частично: {validCount} из {expectedCount}", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Count", validCount).With("Total", expectedCount).With("Verified", false));
-                progressCallback(fileIndex, totalCount, "Завершено частично", 100.0);
-                return ExecutionResult.PartiallySucceeded(
-                    context,
-                    results,
-                    errorCode: "partial-extraction",
-                    outputFile: allValid.FirstOrDefault(),
-                    outputExists: true,
-                    cleanupState: CleanupState.Partial);
-            }
-
-            RemoveZeroByteArtifacts(filesToExtract.Concat(fontsToExtract));
-            string plannedList = string.Join(", ", filesToExtract.Concat(fontsToExtract).Select(p => $"'{Path.GetFileName(p)}'").Take(4));
-            if (filesToExtract.Count + fontsToExtract.Count > 4)
-            {
-                plannedList += $" и ещё {filesToExtract.Count + fontsToExtract.Count - 4}";
-            }
-
-            string failMsg = $"❌ Не извлечена ни одна дорожка из {expectedCount} (файл '{Path.GetFileName(filePath)}'): {plannedList}. Проверьте шаблон имени, место на диске и исходные дорожки";
-            _logService.Write("script.track_extractor.failed", LogLevel.Error, LogStatus.Failed, $"Не извлечена ни одна дорожка из {expectedCount} для '{LogProps.FileName(filePath)}': ожидались {plannedList}", source: Name, properties: LogProps.Create("ErrorCode", "TRACK_EXTRACTION_FAILED").With("InputName", LogProps.FileName(filePath)).With("Count", validCount).With("Total", expectedCount).With("Verified", false).With("Retryable", true));
-            progressCallback(fileIndex, totalCount, "Ошибка выполнения", 0.0);
-            results.Add(failMsg);
-            return ExecutionResult.Failed(
-                context,
-                results,
-                errorCode: "output-missing",
-                outputExists: false,
-                retryable: true,
-                cleanupState: CleanupState.Completed);
+            plannedList += $" и ещё {filesToExtract.Count + fontsToExtract.Count - 4}";
         }
-        catch (Exception ex)
-        {
-            string errorMsg = $"❌ Ошибка выполнения скрипта для {Path.GetFileName(filePath)}";
-            results.Add(errorMsg);
-            _logService.Write("script.track_extractor.failed", LogLevel.Error, LogStatus.Failed, $"Извлечение дорожек для '{LogProps.FileName(filePath)}' не выполнено", ex, Name, properties: LogProps.Create("ErrorCode", "TRACK_EXTRACTION_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
-            var exceptionValid = validTracks.Concat(validFonts).Where(IsValidArtifact).ToList();
-            return ExecutionResult.FromException(
-                context,
-                ex,
-                results,
-                errorCode: "track-extraction-exception",
-                outputFile: exceptionValid.FirstOrDefault(),
-                outputExists: exceptionValid.Count > 0,
-                cleanupState: CleanupState.Completed);
-        }
+
+        string failMsg = $"❌ Не извлечена ни одна дорожка из {expectedCount} (файл '{Path.GetFileName(filePath)}'): {plannedList}. Проверьте шаблон имени, место на диске и исходные дорожки";
+        _logService.Write("script.track_extractor.failed", LogLevel.Error, LogStatus.Failed, $"Не извлечена ни одна дорожка из {expectedCount} для '{LogProps.FileName(filePath)}': ожидались {plannedList}", source: Name, properties: LogProps.Create("ErrorCode", "TRACK_EXTRACTION_FAILED").With("InputName", LogProps.FileName(filePath)).With("Count", validCount).With("Total", expectedCount).With("Verified", false).With("Retryable", true));
+        progressCallback(fileIndex, totalCount, "Ошибка выполнения", 0.0);
+        results.Add(failMsg);
+        return ExecutionResult.Failed(
+            context,
+            results,
+            errorCode: "output-missing",
+            outputExists: false,
+            retryable: true,
+            cleanupState: CleanupState.Completed);
+    }
+
+    /// <summary>
+    /// Формирует результат по непойманному исключению при извлечении.
+    /// </summary>
+    private ExecutionResult BuildExtractionExceptionResult(
+        Exception ex,
+        string filePath,
+        List<string> validTracks,
+        List<string> validFonts,
+        List<string> results,
+        ExecutionContext context)
+    {
+        string errorMsg = $"❌ Ошибка выполнения скрипта для {Path.GetFileName(filePath)}";
+        results.Add(errorMsg);
+        _logService.Write("script.track_extractor.failed", LogLevel.Error, LogStatus.Failed, $"Извлечение дорожек для '{LogProps.FileName(filePath)}' не выполнено", ex, Name, properties: LogProps.Create("ErrorCode", "TRACK_EXTRACTION_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
+        var exceptionValid = validTracks.Concat(validFonts).Where(IsValidArtifact).ToList();
+        return ExecutionResult.FromException(
+            context,
+            ex,
+            results,
+            errorCode: "track-extraction-exception",
+            outputFile: exceptionValid.FirstOrDefault(),
+            outputExists: exceptionValid.Count > 0,
+            cleanupState: CleanupState.Completed);
     }
 
     /// <summary>
