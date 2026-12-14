@@ -296,339 +296,100 @@ public sealed class SpeechRecognitionScript : AbstractScript
                 cleanupState: CleanupState.NotStarted);
         }
         var resultMessages = new List<string>();
-        double lastDownloadPercent = 5.0;
-        double lastTranscribePercent = 20.0;
         using var modelDownloadCts = CreateLinkedCancellationSource(cancellationToken);
 
-        if (!File.Exists(filePath))
+        // 1. Проверка входного файла
+        ExecutionResult? inputFailure = RejectMissingInput(filePath, resultMessages, context);
+        if (inputFailure is not null)
         {
-            string notFoundMsg = $"Входной файл не найден: '{LogProps.FileName(filePath)}'";
-            _logService.Write(
-                "script.speech.input_missing",
-                LogLevel.Error,
-                LogStatus.Failed,
-                notFoundMsg,
-                source: Name,
-                context: context.ToLogContext(),
-                properties: LogProps
-                    .Create("ErrorCode", "INPUT_MISSING")
-                    .With("InputName", LogProps.FileName(filePath)));
-            resultMessages.Add(notFoundMsg);
-            return ExecutionResult.Failed(
-                context,
-                resultMessages,
-                errorCode: "input-missing");
+            return inputFailure;
         }
 
-        // 1. Получаем выбранную модель
-        string modelKey = GetSettingValue(settings, "whisper_model", "large-v3-turbo");
-        if (!_modelManager.IsModelDownloaded(modelKey))
+        // 2. Выбранная модель Whisper: наличие на диске и загрузка при отсутствии
+        (string modelKey, ExecutionResult? modelFailure) = await EnsureModelDownloadedAsync(
+            settings,
+            modelDownloadCts,
+            resultMessages,
+            context,
+            progressCallback,
+            fileIndex,
+            totalCount);
+
+        if (modelFailure is not null)
         {
-            _logService.Write(
-                "script.speech.model_missing",
-                LogLevel.Info,
-                LogStatus.Running,
-                $"Модель Whisper '{modelKey}' отсутствует на диске, начинается загрузка",
-                source: Name,
-                context: context.ToLogContext(),
-                properties: LogProps
-                    .Create("Key", LogRedactor.CompactSafeToken(modelKey))
-                    .With("Stage", "model-download"));
-            progressCallback(fileIndex, totalCount, $"Загрузка модели Whisper ({modelKey})...", 5);
-
-            var modelInfo = _modelManager.GetModelInfo(modelKey);
-            string prompt = modelInfo != null
-                ? $"Модель '{modelInfo.DisplayName}' отсутствует на диске.\n\nСкачать её сейчас (размер: ~{modelInfo.SizeMb:F0} МБ)?"
-                : $"Модель '{modelKey}' не загружена. Скачать её?";
-
-            bool confirmed = await _dialogService.ShowConfirmationAsync("Загрузка модели Whisper", prompt, "Скачать", "Отмена");
-            if (!confirmed)
-            {
-                string cancelMsg = $"Операция отменена: модель '{modelKey}' не загружена.";
-                resultMessages.Add(cancelMsg);
-                return ExecutionResult.Cancelled(
-                    context,
-                    resultMessages,
-                    errorCode: "model-download-cancelled",
-                    cleanupState: CleanupState.NotStarted);
-            }
-
-            var downloadProgress = new Progress<int>(p =>
-            {
-                lastDownloadPercent = Math.Clamp(p * 0.25, 0.0, 25.0);
-                progressCallback(fileIndex, totalCount, $"Скачивание модели '{modelKey}': {p}%", lastDownloadPercent);
-            });
-
-            var speedProgress = new Progress<string>(s =>
-            {
-                progressCallback(fileIndex, totalCount, $"Скачивание модели '{modelKey}' ({s})...", lastDownloadPercent);
-            });
-
-            bool downloaded = await _modelManager.DownloadModelAsync(modelKey, downloadProgress, speedProgress, modelDownloadCts.Token);
-            if (!downloaded || !_modelManager.IsModelDownloaded(modelKey))
-            {
-                string failMsg = $"Не удалось загрузить модель Whisper '{modelKey}'. Проверьте сетевое подключение.";
-                _logService.Write(
-                    "script.speech.model_download_failed",
-                    LogLevel.Error,
-                    LogStatus.Failed,
-                    failMsg,
-                    source: Name,
-                    context: context.ToLogContext(),
-                    properties: LogProps
-                        .Create("ErrorCode", "MODEL_DOWNLOAD_FAILED")
-                        .With("Key", LogRedactor.CompactSafeToken(modelKey))
-                        .With("Retryable", true));
-                resultMessages.Add(failMsg);
-                return ExecutionResult.Failed(
-                    context,
-                    resultMessages,
-                    errorCode: "model-download-failed",
-                    retryable: true);
-            }
+            return modelFailure;
         }
 
         string modelFilePath = _modelManager.GetModelFilePath(modelKey);
 
-        // 2. Определяем вычислительный бэкенд
-        string backendSetting = GetSettingValue(settings, "whisper_backend", "Авто (Рекомендуется)");
-        WhisperBackend backend = backendSetting switch
+        // 3. Вычислительный бэкенд и его рантайм
+        (WhisperBackend effectiveBackend, ExecutionResult? backendFailure) = await ResolveBackendAsync(
+            settings,
+            resultMessages,
+            context,
+            progressCallback,
+            fileIndex,
+            totalCount);
+
+        if (backendFailure is not null)
         {
-            "CPU (Процессор, AVX2)" => WhisperBackend.Cpu,
-            "CUDA (NVIDIA GPU)" => WhisperBackend.Cuda,
-            _ => WhisperBackend.Auto
-        };
-
-        WhisperBackend effectiveBackend = backend == WhisperBackend.Auto
-            ? WhisperBackendDetector.DetectBestBackend(_dependencyManager)
-            : backend;
-
-        string depKey = WhisperBackendDetector.GetDependencyKey(effectiveBackend);
-        if (!_dependencyManager.IsInstalled(depKey))
-        {
-            _logService.Write(
-                "script.speech.runtime_missing",
-                LogLevel.Info,
-                LogStatus.Running,
-                $"Рантайм Whisper '{depKey}' отсутствует на диске, начинается фоновая установка",
-                source: Name,
-                context: context.ToLogContext(),
-                properties: LogProps
-                    .Create("Key", LogRedactor.CompactSafeToken(depKey))
-                    .With("Stage", "runtime-install"));
-            progressCallback(fileIndex, totalCount, $"Установка рантайма Whisper ({depKey})...", 10);
-            await _dependencyManager.InstallDependencyAsync(depKey);
-
-            if (!_dependencyManager.IsInstalled(depKey))
-            {
-                string depFail = $"Не удалось установить зависимость '{depKey}'. Транскрибация невозможна.";
-                _logService.Write(
-                    "script.speech.runtime_install_failed",
-                    LogLevel.Error,
-                    LogStatus.Failed,
-                    depFail,
-                    source: Name,
-                    context: context.ToLogContext(),
-                    properties: LogProps
-                        .Create("ErrorCode", "MISSING_DEPENDENCY")
-                        .With("Key", LogRedactor.CompactSafeToken(depKey))
-                        .With("Retryable", true));
-                resultMessages.Add(depFail);
-                return ExecutionResult.Failed(
-                    context,
-                    resultMessages,
-                    errorCode: "missing-dependency",
-                    retryable: true);
-            }
+            return backendFailure;
         }
 
-        // 3. Подготавливаем временный WAV-файл (16kHz Mono 16-bit PCM) через FFmpeg
+        // 4. Временный WAV-файл на время обработки
         string tempWavPath = Path.Combine(Path.GetTempPath(), $"ktools_whisper_{Guid.NewGuid():N}.wav");
         Exception? terminalException = null;
         bool terminalCancelled = false;
         try
         {
-            progressCallback(fileIndex, totalCount, "Извлечение аудиопотока в 16-кГц WAV...", 15);
-            _logService.Write(
-                "script.speech.audio_extraction_started",
-                LogLevel.Debug,
-                LogStatus.Running,
-                $"Аудиодорожка извлекается во временный WAV-файл 16 кГц для '{LogProps.FileName(filePath)}'",
-                source: Name,
-                context: context.ToLogContext(),
-                properties: LogProps
-                    .Create("InputName", LogProps.FileName(filePath))
-                    .With("Tool", "ffmpeg")
-                    .With("SampleRate", "16000 Hz")
-                    .With("AudioChannels", 1));
-
-            var extraFfmpegArgs = new List<string> { "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1" };
-            ProcessResult ffmpegResult = await _ffmpegRunner.RunAsync(
-                inputPath: filePath,
-                outputPath: tempWavPath,
-                extraArgs: extraFfmpegArgs,
-                overwrite: true,
-                cancellationToken: CancellationToken,
-                context: ProcessExecutionContext.FromOperation(context.OperationId, "ffmpeg", context.ItemId));
-
-            if (!ffmpegResult.IsSuccess || !File.Exists(tempWavPath))
-            {
-                string ffmpegFail = "Ошибка извлечения аудиопотока через FFmpeg: процесс завершился с ошибкой.";
-                _logService.Write(
-                    "script.speech.audio_extraction_failed",
-                    LogLevel.Error,
-                    LogStatus.Failed,
-                    ffmpegFail,
-                    source: Name,
-                    context: context.ToLogContext(),
-                    properties: LogProps
-                        .Create("ErrorCode", "AUDIO_EXTRACTION_FAILED")
-                        .With("InputName", LogProps.FileName(filePath))
-                        .With("Tool", "ffmpeg")
-                        .With("Retryable", true));
-                resultMessages.Add(ffmpegFail);
-                return ExecutionResult.Failed(
-                    context,
-                    resultMessages,
-                    errorCode: "audio-extraction-failed",
-                    retryable: true);
-            }
-
-            // 4. Формируем выходной базовый путь
-            string safeOut = GetSafeOutputPath(filePath, string.IsNullOrWhiteSpace(outputPath) ? filePath : Path.Combine(outputPath, Path.GetFileName(filePath)), settings);
-            string outputDir = Path.GetDirectoryName(safeOut) ?? Path.GetDirectoryName(filePath) ?? "";
-            string stem = Path.GetFileNameWithoutExtension(safeOut);
-            string outputBasePath = Path.Combine(outputDir, stem);
-
-            // 5. Разбираем настройки языков и субтитров
-            string langStr = GetSettingValue(settings, "whisper_language", "Авто");
-            string langCode = "auto";
-            if (!langStr.Equals("Авто", StringComparison.OrdinalIgnoreCase))
-            {
-                var match = System.Text.RegularExpressions.Regex.Match(langStr, @"\(([a-z]{2})\)");
-                langCode = match.Success ? match.Groups[1].Value : "auto";
-            }
-
-            bool translate = GetSettingValue(settings, "whisper_translate", false);
-            bool outSrt = GetSettingValue(settings, "output_srt", true);
-            bool outVtt = GetSettingValue(settings, "output_vtt", false);
-            bool outTxt = GetSettingValue(settings, "output_txt", true);
-            bool outLrc = GetSettingValue(settings, "output_lrc", false);
-            bool outJson = GetSettingValue(settings, "output_json", false);
-
-            int maxLen = GetSettingValue(settings, "max_segment_length", 35);
-            bool splitOnWord = GetSettingValue(settings, "split_on_word", true);
-            int maxContext = GetSettingValue(settings, "whisper_max_context", 0);
-            double noSpeechThold = Convert.ToDouble(GetSettingValue(settings, "whisper_no_speech_thold", 0.65f), System.Globalization.CultureInfo.InvariantCulture);
-            bool suppressNst = GetSettingValue(settings, "whisper_suppress_nst", true);
-            int threads = GetSettingValue(settings, "whisper_threads", Math.Min(Environment.ProcessorCount, 8));
-            bool flashAttn = GetSettingValue(settings, "whisper_flash_attn", false);
-
-            var transcribeOptions = new WhisperTranscribeOptions
-            {
-                InputWavPath = tempWavPath,
-                ModelPath = modelFilePath,
-                OutputBasePath = outputBasePath,
-                Language = langCode,
-                Translate = translate,
-                Backend = effectiveBackend,
-                OutputSrt = outSrt,
-                OutputVtt = outVtt,
-                OutputTxt = outTxt,
-                OutputLrc = outLrc,
-                OutputJson = outJson,
-                MaxSegmentLength = maxLen,
-                SplitOnWord = splitOnWord,
-                MaxContext = maxContext,
-                NoSpeechThreshold = noSpeechThold,
-                SuppressNonSpeechTokens = suppressNst,
-                EnableVad = false,
-                Threads = threads,
-                FlashAttention = flashAttn
-            };
-
-            // 6. Запуск процесса транскрибации
-            progressCallback(fileIndex, totalCount, $"Распознавание речи через Whisper ({effectiveBackend})...", 20);
-
-            var whisperResult = await _whisperRunner.TranscribeAsync(
-                transcribeOptions,
-                onProgress: percent =>
-                {
-                    // Масштабируем прогресс инференса от 20% до 98%
-                    double overallPercent = 20.0 + (Math.Clamp(percent, 0, 100) * 0.78);
-                    lastTranscribePercent = overallPercent;
-                    progressCallback(fileIndex, totalCount, $"Распознавание речи: {percent}%", overallPercent);
-                },
-                onSegment: _ =>
-                {
-                    progressCallback(
-                        fileIndex,
-                        totalCount,
-                        $"Распознавание речи продолжается ({lastTranscribePercent:F0}%)",
-                        lastTranscribePercent);
-                },
-                cancellationToken: CancellationToken);
-
-            if (!whisperResult.IsSuccess)
-            {
-                string whisperFail = $"Ошибка транскрибации Whisper: {whisperResult.Message}";
-                _logService.Write(
-                    "script.speech.transcription_failed",
-                    LogLevel.Error,
-                    LogStatus.Failed,
-                    whisperFail,
-                    source: Name,
-                    context: context.ToLogContext(),
-                    properties: LogProps
-                        .Create("ErrorCode", "TRANSCRIPTION_FAILED")
-                        .With("InputName", LogProps.FileName(filePath))
-                        .With("Tool", "whisper")
-                        .With("Retryable", true));
-                resultMessages.Add(whisperFail);
-                return ExecutionResult.Failed(
-                    context,
-                    resultMessages,
-                    errorCode: "transcription-failed",
-                    retryable: true);
-            }
-
-            progressCallback(fileIndex, totalCount, "Распознавание речи успешно завершено!", 100);
-            string successMsg = $"Файлы субтитров и текста созданы рядом с исходным файлом '{LogProps.FileName(filePath)}'";
-            _logService.Write(
-                "script.speech.transcription_succeeded",
-                LogLevel.Info,
-                LogStatus.Succeeded,
-                successMsg,
-                source: Name,
-                context: context.ToLogContext(),
-                properties: LogProps
-                    .Create("InputName", LogProps.FileName(filePath))
-                    .With("Tool", "whisper"));
-            resultMessages.Add(successMsg);
-            string? producedOutput =
-                (outSrt && File.Exists(outputBasePath + ".srt") ? outputBasePath + ".srt" : null) ??
-                (outVtt && File.Exists(outputBasePath + ".vtt") ? outputBasePath + ".vtt" : null) ??
-                (outTxt && File.Exists(outputBasePath + ".txt") ? outputBasePath + ".txt" : null) ??
-                (outLrc && File.Exists(outputBasePath + ".lrc") ? outputBasePath + ".lrc" : null) ??
-                (outJson && File.Exists(outputBasePath + ".json") ? outputBasePath + ".json" : null);
-            if (producedOutput is null)
-            {
-                resultMessages.Add("Выходные файлы распознавания не найдены");
-                return ExecutionResult.Failed(
-                    context,
-                    resultMessages,
-                    errorCode: "output-missing",
-                    outputFile: outputBasePath,
-                    outputExists: false,
-                    retryable: true,
-                    cleanupState: CleanupState.Completed);
-            }
-            return ExecutionResult.Succeeded(
-                context,
+            // 5. Извлечение аудиопотока в 16-кГц WAV через FFmpeg
+            ExecutionResult? extractionFailure = await ExtractAudioToWavAsync(
+                filePath,
+                tempWavPath,
                 resultMessages,
-                outputFile: producedOutput,
-                outputExists: true,
-                cleanupState: CleanupState.Completed);
+                context,
+                progressCallback,
+                fileIndex,
+                totalCount);
+
+            if (extractionFailure is not null)
+            {
+                return extractionFailure;
+            }
+
+            // 6. Выходной базовый путь и параметры распознавания
+            WhisperTranscribeOptions transcribeOptions = BuildTranscribeOptions(
+                filePath,
+                outputPath,
+                settings,
+                tempWavPath,
+                modelFilePath,
+                effectiveBackend);
+
+            // 7. Запуск процесса транскрибации с прогрессом
+            ExecutionResult? transcriptionFailure = await RunTranscriptionAsync(
+                transcribeOptions,
+                filePath,
+                resultMessages,
+                context,
+                progressCallback,
+                fileIndex,
+                totalCount);
+
+            if (transcriptionFailure is not null)
+            {
+                return transcriptionFailure;
+            }
+
+            // 8. Итог по фактически созданным файлам субтитров
+            return BuildTranscriptionSuccessResult(
+                transcribeOptions,
+                filePath,
+                resultMessages,
+                context,
+                progressCallback,
+                fileIndex,
+                totalCount);
         }
         catch (OperationCanceledException)
         {
@@ -696,6 +457,428 @@ public sealed class SpeechRecognitionScript : AbstractScript
             context,
             resultMessages,
             errorCode: "transcription-ended",
+            cleanupState: CleanupState.Completed);
+    }
+
+    /// <summary>
+    /// Проверяет наличие входного файла и возвращает сбой, если его нет.
+    /// </summary>
+    private ExecutionResult? RejectMissingInput(
+        string filePath,
+        List<string> resultMessages,
+        ExecutionContext context)
+    {
+        if (File.Exists(filePath))
+        {
+            return null;
+        }
+
+        string notFoundMsg = $"Входной файл не найден: '{LogProps.FileName(filePath)}'";
+        _logService.Write(
+            "script.speech.input_missing",
+            LogLevel.Error,
+            LogStatus.Failed,
+            notFoundMsg,
+            source: Name,
+            context: context.ToLogContext(),
+            properties: LogProps
+                .Create("ErrorCode", "INPUT_MISSING")
+                .With("InputName", LogProps.FileName(filePath)));
+        resultMessages.Add(notFoundMsg);
+        return ExecutionResult.Failed(
+            context,
+            resultMessages,
+            errorCode: "input-missing");
+    }
+
+    /// <summary>
+    /// Проверяет, что выбранная модель Whisper есть на диске, и при отсутствии предлагает загрузить её.
+    /// </summary>
+    private async Task<(string ModelKey, ExecutionResult? Failure)> EnsureModelDownloadedAsync(
+        Dictionary<string, object> settings,
+        CancellationTokenSource modelDownloadCts,
+        List<string> resultMessages,
+        ExecutionContext context,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount)
+    {
+        // Получаем выбранную модель
+        string modelKey = GetSettingValue(settings, "whisper_model", "large-v3-turbo");
+        if (_modelManager.IsModelDownloaded(modelKey))
+        {
+            return (modelKey, null);
+        }
+
+        _logService.Write(
+            "script.speech.model_missing",
+            LogLevel.Info,
+            LogStatus.Running,
+            $"Модель Whisper '{modelKey}' отсутствует на диске, начинается загрузка",
+            source: Name,
+            context: context.ToLogContext(),
+            properties: LogProps
+                .Create("Key", LogRedactor.CompactSafeToken(modelKey))
+                .With("Stage", "model-download"));
+        progressCallback(fileIndex, totalCount, $"Загрузка модели Whisper ({modelKey})...", 5);
+
+        var modelInfo = _modelManager.GetModelInfo(modelKey);
+        string prompt = modelInfo != null
+            ? $"Модель '{modelInfo.DisplayName}' отсутствует на диске.\n\nСкачать её сейчас (размер: ~{modelInfo.SizeMb:F0} МБ)?"
+            : $"Модель '{modelKey}' не загружена. Скачать её?";
+
+        bool confirmed = await _dialogService.ShowConfirmationAsync("Загрузка модели Whisper", prompt, "Скачать", "Отмена");
+        if (!confirmed)
+        {
+            string cancelMsg = $"Операция отменена: модель '{modelKey}' не загружена.";
+            resultMessages.Add(cancelMsg);
+            return (modelKey, ExecutionResult.Cancelled(
+                context,
+                resultMessages,
+                errorCode: "model-download-cancelled",
+                cleanupState: CleanupState.NotStarted));
+        }
+
+        double lastDownloadPercent = 5.0;
+        var downloadProgress = new Progress<int>(p =>
+        {
+            lastDownloadPercent = Math.Clamp(p * 0.25, 0.0, 25.0);
+            progressCallback(fileIndex, totalCount, $"Скачивание модели '{modelKey}': {p}%", lastDownloadPercent);
+        });
+
+        var speedProgress = new Progress<string>(s =>
+        {
+            progressCallback(fileIndex, totalCount, $"Скачивание модели '{modelKey}' ({s})...", lastDownloadPercent);
+        });
+
+        bool downloaded = await _modelManager.DownloadModelAsync(modelKey, downloadProgress, speedProgress, modelDownloadCts.Token);
+        if (downloaded && _modelManager.IsModelDownloaded(modelKey))
+        {
+            return (modelKey, null);
+        }
+
+        string failMsg = $"Не удалось загрузить модель Whisper '{modelKey}'. Проверьте сетевое подключение.";
+        _logService.Write(
+            "script.speech.model_download_failed",
+            LogLevel.Error,
+            LogStatus.Failed,
+            failMsg,
+            source: Name,
+            context: context.ToLogContext(),
+            properties: LogProps
+                .Create("ErrorCode", "MODEL_DOWNLOAD_FAILED")
+                .With("Key", LogRedactor.CompactSafeToken(modelKey))
+                .With("Retryable", true));
+        resultMessages.Add(failMsg);
+        return (modelKey, ExecutionResult.Failed(
+            context,
+            resultMessages,
+            errorCode: "model-download-failed",
+            retryable: true));
+    }
+
+    /// <summary>
+    /// Определяет вычислительный бэкенд и при необходимости ставит его рантайм.
+    /// </summary>
+    private async Task<(WhisperBackend Backend, ExecutionResult? Failure)> ResolveBackendAsync(
+        Dictionary<string, object> settings,
+        List<string> resultMessages,
+        ExecutionContext context,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount)
+    {
+        string backendSetting = GetSettingValue(settings, "whisper_backend", "Авто (Рекомендуется)");
+        WhisperBackend backend = backendSetting switch
+        {
+            "CPU (Процессор, AVX2)" => WhisperBackend.Cpu,
+            "CUDA (NVIDIA GPU)" => WhisperBackend.Cuda,
+            _ => WhisperBackend.Auto
+        };
+
+        WhisperBackend effectiveBackend = backend == WhisperBackend.Auto
+            ? WhisperBackendDetector.DetectBestBackend(_dependencyManager)
+            : backend;
+
+        string depKey = WhisperBackendDetector.GetDependencyKey(effectiveBackend);
+        if (_dependencyManager.IsInstalled(depKey))
+        {
+            return (effectiveBackend, null);
+        }
+
+        _logService.Write(
+            "script.speech.runtime_missing",
+            LogLevel.Info,
+            LogStatus.Running,
+            $"Рантайм Whisper '{depKey}' отсутствует на диске, начинается фоновая установка",
+            source: Name,
+            context: context.ToLogContext(),
+            properties: LogProps
+                .Create("Key", LogRedactor.CompactSafeToken(depKey))
+                .With("Stage", "runtime-install"));
+        progressCallback(fileIndex, totalCount, $"Установка рантайма Whisper ({depKey})...", 10);
+        await _dependencyManager.InstallDependencyAsync(depKey);
+
+        if (_dependencyManager.IsInstalled(depKey))
+        {
+            return (effectiveBackend, null);
+        }
+
+        string depFail = $"Не удалось установить зависимость '{depKey}'. Транскрибация невозможна.";
+        _logService.Write(
+            "script.speech.runtime_install_failed",
+            LogLevel.Error,
+            LogStatus.Failed,
+            depFail,
+            source: Name,
+            context: context.ToLogContext(),
+            properties: LogProps
+                .Create("ErrorCode", "MISSING_DEPENDENCY")
+                .With("Key", LogRedactor.CompactSafeToken(depKey))
+                .With("Retryable", true));
+        resultMessages.Add(depFail);
+        return (effectiveBackend, ExecutionResult.Failed(
+            context,
+            resultMessages,
+            errorCode: "missing-dependency",
+            retryable: true));
+    }
+
+    /// <summary>
+    /// Извлекает аудиодорожку во временный WAV 16 кГц и возвращает сбой, если FFmpeg не справился.
+    /// </summary>
+    private async Task<ExecutionResult?> ExtractAudioToWavAsync(
+        string filePath,
+        string tempWavPath,
+        List<string> resultMessages,
+        ExecutionContext context,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount)
+    {
+        progressCallback(fileIndex, totalCount, "Извлечение аудиопотока в 16-кГц WAV...", 15);
+        _logService.Write(
+            "script.speech.audio_extraction_started",
+            LogLevel.Debug,
+            LogStatus.Running,
+            $"Аудиодорожка извлекается во временный WAV-файл 16 кГц для '{LogProps.FileName(filePath)}'",
+            source: Name,
+            context: context.ToLogContext(),
+            properties: LogProps
+                .Create("InputName", LogProps.FileName(filePath))
+                .With("Tool", "ffmpeg")
+                .With("SampleRate", "16000 Hz")
+                .With("AudioChannels", 1));
+
+        var extraFfmpegArgs = new List<string> { "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1" };
+        ProcessResult ffmpegResult = await _ffmpegRunner.RunAsync(
+            inputPath: filePath,
+            outputPath: tempWavPath,
+            extraArgs: extraFfmpegArgs,
+            overwrite: true,
+            cancellationToken: CancellationToken,
+            context: ProcessExecutionContext.FromOperation(context.OperationId, "ffmpeg", context.ItemId));
+
+        if (ffmpegResult.IsSuccess && File.Exists(tempWavPath))
+        {
+            return null;
+        }
+
+        string ffmpegFail = "Ошибка извлечения аудиопотока через FFmpeg: процесс завершился с ошибкой.";
+        _logService.Write(
+            "script.speech.audio_extraction_failed",
+            LogLevel.Error,
+            LogStatus.Failed,
+            ffmpegFail,
+            source: Name,
+            context: context.ToLogContext(),
+            properties: LogProps
+                .Create("ErrorCode", "AUDIO_EXTRACTION_FAILED")
+                .With("InputName", LogProps.FileName(filePath))
+                .With("Tool", "ffmpeg")
+                .With("Retryable", true));
+        resultMessages.Add(ffmpegFail);
+        return ExecutionResult.Failed(
+            context,
+            resultMessages,
+            errorCode: "audio-extraction-failed",
+            retryable: true);
+    }
+
+    /// <summary>
+    /// Собирает параметры распознавания: выходной базовый путь, язык и набор форматов субтитров.
+    /// </summary>
+    private WhisperTranscribeOptions BuildTranscribeOptions(
+        string filePath,
+        string? outputPath,
+        Dictionary<string, object> settings,
+        string tempWavPath,
+        string modelFilePath,
+        WhisperBackend effectiveBackend)
+    {
+        // Формируем выходной базовый путь
+        string safeOut = GetSafeOutputPath(filePath, string.IsNullOrWhiteSpace(outputPath) ? filePath : Path.Combine(outputPath, Path.GetFileName(filePath)), settings);
+        string outputDir = Path.GetDirectoryName(safeOut) ?? Path.GetDirectoryName(filePath) ?? "";
+        string stem = Path.GetFileNameWithoutExtension(safeOut);
+        string outputBasePath = Path.Combine(outputDir, stem);
+
+        // Разбираем настройки языков и субтитров
+        string langStr = GetSettingValue(settings, "whisper_language", "Авто");
+        string langCode = "auto";
+        if (!langStr.Equals("Авто", StringComparison.OrdinalIgnoreCase))
+        {
+            var match = System.Text.RegularExpressions.Regex.Match(langStr, @"\(([a-z]{2})\)");
+            langCode = match.Success ? match.Groups[1].Value : "auto";
+        }
+
+        bool translate = GetSettingValue(settings, "whisper_translate", false);
+        bool outSrt = GetSettingValue(settings, "output_srt", true);
+        bool outVtt = GetSettingValue(settings, "output_vtt", false);
+        bool outTxt = GetSettingValue(settings, "output_txt", true);
+        bool outLrc = GetSettingValue(settings, "output_lrc", false);
+        bool outJson = GetSettingValue(settings, "output_json", false);
+
+        int maxLen = GetSettingValue(settings, "max_segment_length", 35);
+        bool splitOnWord = GetSettingValue(settings, "split_on_word", true);
+        int maxContext = GetSettingValue(settings, "whisper_max_context", 0);
+        double noSpeechThold = Convert.ToDouble(GetSettingValue(settings, "whisper_no_speech_thold", 0.65f), System.Globalization.CultureInfo.InvariantCulture);
+        bool suppressNst = GetSettingValue(settings, "whisper_suppress_nst", true);
+        int threads = GetSettingValue(settings, "whisper_threads", Math.Min(Environment.ProcessorCount, 8));
+        bool flashAttn = GetSettingValue(settings, "whisper_flash_attn", false);
+
+        return new WhisperTranscribeOptions
+        {
+            InputWavPath = tempWavPath,
+            ModelPath = modelFilePath,
+            OutputBasePath = outputBasePath,
+            Language = langCode,
+            Translate = translate,
+            Backend = effectiveBackend,
+            OutputSrt = outSrt,
+            OutputVtt = outVtt,
+            OutputTxt = outTxt,
+            OutputLrc = outLrc,
+            OutputJson = outJson,
+            MaxSegmentLength = maxLen,
+            SplitOnWord = splitOnWord,
+            MaxContext = maxContext,
+            NoSpeechThreshold = noSpeechThold,
+            SuppressNonSpeechTokens = suppressNst,
+            EnableVad = false,
+            Threads = threads,
+            FlashAttention = flashAttn
+        };
+    }
+
+    /// <summary>
+    /// Запускает распознавание Whisper с отображением прогресса и возвращает сбой при ошибке процесса.
+    /// </summary>
+    private async Task<ExecutionResult?> RunTranscriptionAsync(
+        WhisperTranscribeOptions transcribeOptions,
+        string filePath,
+        List<string> resultMessages,
+        ExecutionContext context,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount)
+    {
+        progressCallback(fileIndex, totalCount, $"Распознавание речи через Whisper ({transcribeOptions.Backend})...", 20);
+
+        double lastTranscribePercent = 20.0;
+        var whisperResult = await _whisperRunner.TranscribeAsync(
+            transcribeOptions,
+            onProgress: percent =>
+            {
+                // Масштабируем прогресс инференса от 20% до 98%
+                double overallPercent = 20.0 + (Math.Clamp(percent, 0, 100) * 0.78);
+                lastTranscribePercent = overallPercent;
+                progressCallback(fileIndex, totalCount, $"Распознавание речи: {percent}%", overallPercent);
+            },
+            onSegment: _ =>
+            {
+                progressCallback(
+                    fileIndex,
+                    totalCount,
+                    $"Распознавание речи продолжается ({lastTranscribePercent:F0}%)",
+                    lastTranscribePercent);
+            },
+            cancellationToken: CancellationToken);
+
+        if (whisperResult.IsSuccess)
+        {
+            return null;
+        }
+
+        string whisperFail = $"Ошибка транскрибации Whisper: {whisperResult.Message}";
+        _logService.Write(
+            "script.speech.transcription_failed",
+            LogLevel.Error,
+            LogStatus.Failed,
+            whisperFail,
+            source: Name,
+            context: context.ToLogContext(),
+            properties: LogProps
+                .Create("ErrorCode", "TRANSCRIPTION_FAILED")
+                .With("InputName", LogProps.FileName(filePath))
+                .With("Tool", "whisper")
+                .With("Retryable", true));
+        resultMessages.Add(whisperFail);
+        return ExecutionResult.Failed(
+            context,
+            resultMessages,
+            errorCode: "transcription-failed",
+            retryable: true);
+    }
+
+    /// <summary>
+    /// Отмечает успешное завершение и проверяет, что субтитры действительно созданы.
+    /// </summary>
+    private ExecutionResult BuildTranscriptionSuccessResult(
+        WhisperTranscribeOptions transcribeOptions,
+        string filePath,
+        List<string> resultMessages,
+        ExecutionContext context,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount)
+    {
+        string outputBasePath = transcribeOptions.OutputBasePath;
+        progressCallback(fileIndex, totalCount, "Распознавание речи успешно завершено!", 100);
+        string successMsg = $"Файлы субтитров и текста созданы рядом с исходным файлом '{LogProps.FileName(filePath)}'";
+        _logService.Write(
+            "script.speech.transcription_succeeded",
+            LogLevel.Info,
+            LogStatus.Succeeded,
+            successMsg,
+            source: Name,
+            context: context.ToLogContext(),
+            properties: LogProps
+                .Create("InputName", LogProps.FileName(filePath))
+                .With("Tool", "whisper"));
+        resultMessages.Add(successMsg);
+        string? producedOutput =
+            (transcribeOptions.OutputSrt && File.Exists(outputBasePath + ".srt") ? outputBasePath + ".srt" : null) ??
+            (transcribeOptions.OutputVtt && File.Exists(outputBasePath + ".vtt") ? outputBasePath + ".vtt" : null) ??
+            (transcribeOptions.OutputTxt && File.Exists(outputBasePath + ".txt") ? outputBasePath + ".txt" : null) ??
+            (transcribeOptions.OutputLrc && File.Exists(outputBasePath + ".lrc") ? outputBasePath + ".lrc" : null) ??
+            (transcribeOptions.OutputJson && File.Exists(outputBasePath + ".json") ? outputBasePath + ".json" : null);
+        if (producedOutput is null)
+        {
+            resultMessages.Add("Выходные файлы распознавания не найдены");
+            return ExecutionResult.Failed(
+                context,
+                resultMessages,
+                errorCode: "output-missing",
+                outputFile: outputBasePath,
+                outputExists: false,
+                retryable: true,
+                cleanupState: CleanupState.Completed);
+        }
+        return ExecutionResult.Succeeded(
+            context,
+            resultMessages,
+            outputFile: producedOutput,
+            outputExists: true,
             cleanupState: CleanupState.Completed);
     }
 }
