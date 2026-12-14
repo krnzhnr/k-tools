@@ -54,204 +54,22 @@ public sealed class QaacRunner
             .WithExpectedArtifact(outputPath);
         string pipelineId = ProcessExecutionContext.CreateProcessId();
 
-        string qaacPath = _pathManager.GetBinaryPath("qaac64");
-        string ffmpegPath = _pathManager.GetBinaryPath("ffmpeg");
-
-        if (!File.Exists(qaacPath))
+        // Проверка наличия обоих исполняемых файлов конвейера до любых действий с диском
+        ProcessResult? binaryProblem = EnsureBinaries(executionContext, out string qaacPath, out string ffmpegPath);
+        if (binaryProblem is not null)
         {
-            return ProcessResult.NotStarted(
-                executionContext,
-                ProcessResult.ErrorBinaryMissing,
-                "Отсутствует кодировщик qaac64");
+            return binaryProblem;
         }
 
-        if (!File.Exists(ffmpegPath))
-        {
-            return ProcessResult.NotStarted(
-                executionContext,
-                ProcessResult.ErrorBinaryMissing,
-                "Отсутствует декодер ffmpeg");
-        }
+        // Изолированное временное окружение для обхода ограничений AppContainer
+        PrepareRuntime(qaacPath, executionContext, out string tempDir, out string tempQaacPath);
 
-        // 1. Создаем изолированную временную папку для обхода ограничений AppContainer (WinUI 3 MSIX).
-        string tempDir;
-        string tempQaacPath;
+        // Аргументы обоих процессов конвейера: FFmpeg декодирует в WAV на stdout, QAAC читает stdin
+        string ffmpegArgs = BuildFfmpegArguments(inputPath);
+        string qaacArgs = BuildQaacArguments(adts, noDelay, limiter, mode, qualityOrBitrate, outputPath, extraArgs);
 
-        lock (TempEnvLock)
-        {
-            try
-            {
-                if (string.IsNullOrEmpty(_cachedTempDir))
-                {
-                    _cachedTempDir = Path.Combine(Path.GetTempPath(), "KTools_Qaac_" + Guid.NewGuid().ToString("N"));
-                    Directory.CreateDirectory(_cachedTempDir);
-                }
-
-                tempDir = _cachedTempDir;
-
-                // Копируем исполняемый файл во временную директорию
-                if (!File.Exists(Path.Combine(tempDir, "qaac64.exe")))
-                {
-                    File.Copy(qaacPath, Path.Combine(tempDir, "qaac64.exe"), true);
-                }
-
-                // Копируем все DLL библиотеки Apple из подпапки QTfiles64 / QTFiles64
-                string baseDir = Path.GetDirectoryName(qaacPath) ?? AppContext.BaseDirectory;
-                string[] sourceSubfolders = { "QTfiles64", "QTFiles64", "QTFiles", "QTfiles" };
-                string? sourceDir = null;
-
-                foreach (var subfolder in sourceSubfolders)
-                {
-                    string path = Path.Combine(baseDir, subfolder);
-                    if (Directory.Exists(path) && File.Exists(Path.Combine(path, "CoreAudioToolbox.dll")))
-                    {
-                        sourceDir = path;
-                        break;
-                    }
-                }
-
-                if (sourceDir == null)
-                {
-                    _logService.Write(
-                        "qaac.runtime_incomplete",
-                        LogLevel.Warning,
-                        LogStatus.PartiallySucceeded,
-                        "Не найдена папка QTfiles64 с библиотеками Apple Application Support. Возможен сбой запуска",
-                        null,
-                        "QaacRunner",
-                        executionContext.ToLogContext(),
-                        new Dictionary<string, object?>(StringComparer.Ordinal)
-                        {
-                            ["Stage"] = "runtime_prepare"
-                        });
-                }
-                else
-                {
-                    var dllFiles = Directory.GetFiles(sourceDir, "*.dll");
-                    foreach (var dllFile in dllFiles)
-                    {
-                        string dllDestPath = Path.Combine(tempDir, Path.GetFileName(dllFile));
-                        if (!File.Exists(dllDestPath))
-                        {
-                            File.Copy(dllFile, dllDestPath, true);
-                        }
-                    }
-                }
-
-                tempQaacPath = Path.Combine(tempDir, "qaac64.exe");
-            }
-            catch (Exception ex)
-            {
-                _logService.Write(
-                    "qaac.runtime_prepare_failed",
-                    LogLevel.Error,
-                    LogStatus.Failed,
-                    "Не удалось подготовить изолированное временное окружение для QAAC",
-                    ex,
-                    "QaacRunner",
-                    executionContext.ToLogContext(),
-                    new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        ["Stage"] = "runtime_prepare",
-                        ["ErrorCode"] = "runtime-prepare-failed"
-                    });
-                // Фоллбэк: пробуем запуск из оригинальной папки
-                tempQaacPath = qaacPath;
-                tempDir = Path.GetDirectoryName(qaacPath) ?? AppContext.BaseDirectory;
-            }
-        }
-
-        // 2. Формируем аргументы для FFmpeg (декодирование в WAV и вывод в stdout)
-        string ffmpegArgs = $"-v error -i \"{inputPath}\" -f wav -";
-
-        // 3. Формируем аргументы для QAAC (чтение из stdin и запись в файл)
-        var qaacArgsList = new List<string>();
-        if (adts)
-        {
-            qaacArgsList.Add("--adts");
-        }
-
-        if (noDelay)
-        {
-            qaacArgsList.Add("--no-delay");
-        }
-
-        if (limiter)
-        {
-            qaacArgsList.Add("--limiter");
-        }
-
-        // Очищаем значение битрейта если выбран с суффиксом " (Авто/Максимальный)"
-        string cleanVal = qualityOrBitrate;
-        if (cleanVal.Contains(" "))
-        {
-            cleanVal = cleanVal.Split(' ')[0];
-        }
-
-        if (mode.StartsWith("Constrained VBR", StringComparison.OrdinalIgnoreCase))
-        {
-            qaacArgsList.Add("-v");
-            qaacArgsList.Add(cleanVal);
-        }
-        else if (mode.StartsWith("ABR", StringComparison.OrdinalIgnoreCase))
-        {
-            qaacArgsList.Add("-a");
-            qaacArgsList.Add(cleanVal);
-        }
-        else if (mode.StartsWith("CBR", StringComparison.OrdinalIgnoreCase))
-        {
-            qaacArgsList.Add("-c");
-            qaacArgsList.Add(cleanVal);
-        }
-        else if (mode.StartsWith("HE AAC", StringComparison.OrdinalIgnoreCase))
-        {
-            qaacArgsList.Add("--he");
-            qaacArgsList.Add("-v");
-            qaacArgsList.Add(cleanVal);
-        }
-        else
-        {
-            // По умолчанию True VBR (-V)
-            qaacArgsList.Add("-V");
-            qaacArgsList.Add(cleanVal);
-        }
-
-        qaacArgsList.Add("-");
-        qaacArgsList.Add("-o");
-        qaacArgsList.Add($"\"{outputPath}\"");
-
-        if (extraArgs != null)
-        {
-            qaacArgsList.AddRange(extraArgs);
-        }
-
-        string qaacArgs = string.Join(" ", qaacArgsList);
-
-        // 4. Настройка процессов
-        var ffmpegStartInfo = new ProcessStartInfo
-        {
-            FileName = ffmpegPath,
-            Arguments = ffmpegArgs,
-            CreateNoWindow = true,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardErrorEncoding = ProcessOutputPolicy.ResolveEncoding(),
-            WorkingDirectory = Path.GetDirectoryName(ffmpegPath) ?? AppContext.BaseDirectory
-        };
-
-        var qaacStartInfo = new ProcessStartInfo
-        {
-            FileName = tempQaacPath,
-            Arguments = qaacArgs,
-            CreateNoWindow = true,
-            UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardErrorEncoding = ProcessOutputPolicy.ResolveEncoding(),
-            WorkingDirectory = tempDir
-        };
+        ProcessStartInfo ffmpegStartInfo = CreateFfmpegStartInfo(ffmpegPath, ffmpegArgs);
+        ProcessStartInfo qaacStartInfo = CreateQaacStartInfo(tempQaacPath, qaacArgs, tempDir);
 
         // Заполняем переменную PATH во временном процессе
         SetupQaacEnvironment(qaacStartInfo, tempDir);
@@ -265,10 +83,7 @@ public sealed class QaacRunner
 
         try
         {
-            ffmpegProc.Start();
-            qaacProc.Start();
-            ActiveProcessTracker.Register(ffmpegProc);
-            ActiveProcessTracker.Register(qaacProc);
+            StartPipeline(ffmpegProc, qaacProc);
         }
         catch (Exception ex)
         {
@@ -299,108 +114,33 @@ public sealed class QaacRunner
                 exception: ex);
         }
 
-        WritePipelineEvent(
-            ProcessEventIds.Started,
-            LogLevel.Info,
-            LogStatus.Running,
-            $"Запущен декодер конвейера AAC для '{inputName}'",
-            executionContext,
-            ffmpegProcessId,
-            ffmpegProc,
-            "ffmpeg",
-            PipelineLaunchProperties(ffmpegArgs, ffmpegPath));
-
-        WritePipelineEvent(
-            ProcessEventIds.Started,
-            LogLevel.Info,
-            LogStatus.Running,
-            $"Запущен кодировщик AAC для '{inputName}' (режим: {mode}, no-delay: {noDelay}, limiter: {limiter})",
-            executionContext,
-            qaacProcessId,
-            qaacProc,
-            "qaac64",
-            PipelineLaunchProperties(qaacArgs, tempQaacPath));
+        WriteDecoderLaunchEvent(inputName, executionContext, ffmpegProcessId, ffmpegProc, ffmpegArgs, ffmpegPath);
+        WriteEncoderLaunchEvent(inputName, mode, noDelay, limiter, executionContext, qaacProcessId, qaacProc, qaacArgs, tempQaacPath);
 
         ProcessOutputBuffer ffmpegErrors = new() { Stream = "ffmpeg-stderr" };
         ProcessOutputBuffer qaacErrors = new() { Stream = "qaac-stderr" };
         ProcessOutputBuffer qaacWarnings = new() { Stream = "qaac-warnings" };
 
+        // Потоки ошибок и перекачка данных между процессами стартуют до ожидания завершения
         Task ffmpegErrorTask = ReadBoundedAsync(ffmpegProc.StandardError, ffmpegErrors, null);
         Task qaacErrorTask = ReadBoundedAsync(
             qaacProc.StandardError,
             qaacErrors,
-            line =>
-            {
-                if (onProgress is not null)
-                {
-                    var progress = QaacOutputParser.ParseLine(line, totalDuration);
-                    if (progress != null)
-                    {
-                        onProgress(progress);
-                    }
-                }
-            });
+            line => ReportEncoderProgress(line, onProgress, totalDuration));
+        Task pipeTask = StartPipelinePumpAsync(
+            ffmpegProc.StandardOutput.BaseStream,
+            qaacProc.StandardInput.BaseStream,
+            executionContext,
+            pipelineId,
+            cancellationToken);
 
-        // 5. Конвейеризация данных из stdout FFmpeg в stdin QAAC
-        var pipeTask = Task.Run(async () =>
-        {
-            try
-            {
-                byte[] buffer = new byte[65536];
-                using var input = ffmpegProc.StandardOutput.BaseStream;
-                using var output = qaacProc.StandardInput.BaseStream;
-
-                int bytesRead;
-                while ((bytesRead = await input.ReadAsync(buffer, 0, buffer.Length, cancellationToken)) > 0)
-                {
-                    await output.WriteAsync(buffer, 0, bytesRead, cancellationToken);
-                }
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (Exception ex)
-            {
-                _logService.Write(
-                    "qaac.pipeline_transfer_failed",
-                    LogLevel.Error,
-                    LogStatus.Failed,
-                    "Ошибка конвейерной передачи данных в конвейере AAC",
-                    ex,
-                    "QaacRunner",
-                    executionContext.ToLogContext(),
-                    new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        ["ErrorCode"] = "QAAC_PIPELINE_TRANSFER_FAILED",
-                        ["ProcessId"] = pipelineId,
-                        ["Stage"] = "pipe"
-                    });
-            }
-            finally
-            {
-                try
-                {
-                    qaacProc.StandardInput.BaseStream.Close();
-                }
-                catch (Exception)
-                {
-                }
-            }
-        });
-
-        // Ожидание завершения процессов или отмены
-        bool cancelled = false;
-        try
-        {
-            var waitFfmpeg = ffmpegProc.WaitForExitAsync(cancellationToken);
-            var waitQaac = qaacProc.WaitForExitAsync(cancellationToken);
-
-            await Task.WhenAll(waitFfmpeg, waitQaac, pipeTask, ffmpegErrorTask, qaacErrorTask);
-        }
-        catch (OperationCanceledException)
-        {
-            cancelled = true;
-        }
+        bool cancelled = await WaitPipelineAsync(
+            ffmpegProc,
+            qaacProc,
+            cancellationToken,
+            pipeTask,
+            ffmpegErrorTask,
+            qaacErrorTask);
 
         stopwatch.Stop();
 
@@ -414,46 +154,8 @@ public sealed class QaacRunner
         int? qaacExit = SafeExitCode(qaacProc);
         double durationMs = Math.Round(stopwatch.Elapsed.TotalMilliseconds, 3);
 
-        WritePipelineEvent(
-            PipelineOutcomeEventId(ffmpegProc, ffmpegExit),
-            cancelled ? LogLevel.Info : ResolvePipelineLevel(ffmpegExit, qaacExit),
-            cancelled ? LogStatus.Cancelled : ResolvePipelineStatus(ffmpegExit, qaacExit),
-            cancelled
-                ? "Конвейер кодирования AAC прерван по запросу отмены"
-                : $"Декодер конвейера AAC завершён: {DescribeExit(ffmpegExit)}",
-            executionContext,
-            ffmpegProcessId,
-            ffmpegProc,
-            "ffmpeg",
-            new Dictionary<string, object?>(StringComparer.Ordinal)
-            {
-                ["Stage"] = "pipeline_ffmpeg",
-                ["DurationMs"] = durationMs
-            },
-            ffmpegExit,
-            durationMs);
-
-        WritePipelineEvent(
-            PipelineOutcomeEventId(qaacProc, qaacExit),
-            cancelled ? LogLevel.Info : ResolvePipelineLevel(ffmpegExit, qaacExit),
-            cancelled ? LogStatus.Cancelled : ResolvePipelineStatus(ffmpegExit, qaacExit),
-            cancelled
-                ? "Конвейер кодирования AAC прерван по запросу отмены"
-                : $"Кодировщик AAC завершён: {DescribeExit(qaacExit)}",
-            executionContext,
-            qaacProcessId,
-            qaacProc,
-            "qaac64",
-            new Dictionary<string, object?>(StringComparer.Ordinal)
-            {
-                ["Stage"] = "pipeline_qaac",
-                ["DurationMs"] = durationMs,
-                ["WarningCount"] = ProcessOutputPolicy.CountWarnings(qaacErrors.Snapshot()),
-                ["OutputTail"] = qaacErrors.BuildTail(),
-                ["OutputTruncated"] = qaacErrors.Truncated
-            },
-            qaacExit,
-            durationMs);
+        WriteDecoderOutcomeEvent(executionContext, ffmpegProcessId, ffmpegProc, ffmpegExit, qaacExit, cancelled, durationMs);
+        WriteEncoderOutcomeEvent(executionContext, qaacProcessId, qaacProc, qaacExit, ffmpegExit, cancelled, durationMs, qaacErrors);
 
         if (cancelled)
         {
@@ -547,6 +249,547 @@ public sealed class QaacRunner
             qaacErrors.Truncated,
             0,
             0);
+    }
+
+    /// <summary>
+    /// Проверяет наличие исполняемых файлов конвейера и возвращает отказ, если хотя бы одного нет.
+    /// </summary>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    /// <param name="qaacPath">Путь к кодировщику QAAC64.</param>
+    /// <param name="ffmpegPath">Путь к декодеру FFmpeg.</param>
+    /// <returns>Результат «не запущено» при отсутствии файла, иначе null.</returns>
+    private ProcessResult? EnsureBinaries(
+        ProcessExecutionContext executionContext,
+        out string qaacPath,
+        out string ffmpegPath)
+    {
+        qaacPath = _pathManager.GetBinaryPath("qaac64");
+        ffmpegPath = _pathManager.GetBinaryPath("ffmpeg");
+
+        if (!File.Exists(qaacPath))
+        {
+            return ProcessResult.NotStarted(
+                executionContext,
+                ProcessResult.ErrorBinaryMissing,
+                "Отсутствует кодировщик qaac64");
+        }
+
+        if (!File.Exists(ffmpegPath))
+        {
+            return ProcessResult.NotStarted(
+                executionContext,
+                ProcessResult.ErrorBinaryMissing,
+                "Отсутствует декодер ffmpeg");
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Создаёт изолированную временную папку с копией QAAC и библиотеками Apple Application Support
+    /// для обхода ограничений AppContainer (WinUI 3 MSIX).
+    /// </summary>
+    /// <param name="qaacPath">Путь к установленному кодировщику QAAC64.</param>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    /// <param name="tempDir">Рабочая папка временного окружения.</param>
+    /// <param name="tempQaacPath">Путь к копии кодировщика во временном окружении.</param>
+    private void PrepareRuntime(
+        string qaacPath,
+        ProcessExecutionContext executionContext,
+        out string tempDir,
+        out string tempQaacPath)
+    {
+        lock (TempEnvLock)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(_cachedTempDir))
+                {
+                    _cachedTempDir = Path.Combine(Path.GetTempPath(), "KTools_Qaac_" + Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(_cachedTempDir);
+                }
+
+                tempDir = _cachedTempDir;
+
+                // Копируем исполняемый файл во временную директорию
+                if (!File.Exists(Path.Combine(tempDir, "qaac64.exe")))
+                {
+                    File.Copy(qaacPath, Path.Combine(tempDir, "qaac64.exe"), true);
+                }
+
+                // Копируем все DLL библиотеки Apple из подпапки QTfiles64 / QTFiles64
+                string baseDir = Path.GetDirectoryName(qaacPath) ?? AppContext.BaseDirectory;
+                string[] sourceSubfolders = { "QTfiles64", "QTFiles64", "QTFiles", "QTfiles" };
+                string? sourceDir = null;
+
+                foreach (var subfolder in sourceSubfolders)
+                {
+                    string path = Path.Combine(baseDir, subfolder);
+                    if (Directory.Exists(path) && File.Exists(Path.Combine(path, "CoreAudioToolbox.dll")))
+                    {
+                        sourceDir = path;
+                        break;
+                    }
+                }
+
+                if (sourceDir == null)
+                {
+                    _logService.Write(
+                        "qaac.runtime_incomplete",
+                        LogLevel.Warning,
+                        LogStatus.PartiallySucceeded,
+                        "Не найдена папка QTfiles64 с библиотеками Apple Application Support. Возможен сбой запуска",
+                        null,
+                        "QaacRunner",
+                        executionContext.ToLogContext(),
+                        new Dictionary<string, object?>(StringComparer.Ordinal)
+                        {
+                            ["Stage"] = "runtime_prepare"
+                        });
+                }
+                else
+                {
+                    var dllFiles = Directory.GetFiles(sourceDir, "*.dll");
+                    foreach (var dllFile in dllFiles)
+                    {
+                        string dllDestPath = Path.Combine(tempDir, Path.GetFileName(dllFile));
+                        if (!File.Exists(dllDestPath))
+                        {
+                            File.Copy(dllFile, dllDestPath, true);
+                        }
+                    }
+                }
+
+                tempQaacPath = Path.Combine(tempDir, "qaac64.exe");
+            }
+            catch (Exception ex)
+            {
+                _logService.Write(
+                    "qaac.runtime_prepare_failed",
+                    LogLevel.Error,
+                    LogStatus.Failed,
+                    "Не удалось подготовить изолированное временное окружение для QAAC",
+                    ex,
+                    "QaacRunner",
+                    executionContext.ToLogContext(),
+                    new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["Stage"] = "runtime_prepare",
+                        ["ErrorCode"] = "runtime-prepare-failed"
+                    });
+                // Фоллбэк: пробуем запуск из оригинальной папки
+                tempQaacPath = qaacPath;
+                tempDir = Path.GetDirectoryName(qaacPath) ?? AppContext.BaseDirectory;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Формирует аргументы FFmpeg: декодирование в WAV с выводом в stdout.
+    /// </summary>
+    /// <param name="inputPath">Путь к исходному файлу.</param>
+    /// <returns>Строка аргументов FFmpeg.</returns>
+    private static string BuildFfmpegArguments(string inputPath) => $"-v error -i \"{inputPath}\" -f wav -";
+
+    /// <summary>
+    /// Формирует аргументы QAAC: флаги, режим и значение качества, чтение из stdin и запись в файл.
+    /// </summary>
+    /// <param name="adts">Признак включения ADTS.</param>
+    /// <param name="noDelay">Признак включения --no-delay.</param>
+    /// <param name="limiter">Признак включения --limiter.</param>
+    /// <param name="mode">Выбранный режим кодирования.</param>
+    /// <param name="qualityOrBitrate">Значение качества или битрейта из интерфейса.</param>
+    /// <param name="outputPath">Путь к выходному файлу.</param>
+    /// <param name="extraArgs">Дополнительные аргументы пользователя.</param>
+    /// <returns>Строка аргументов QAAC.</returns>
+    private static string BuildQaacArguments(
+        bool adts,
+        bool noDelay,
+        bool limiter,
+        string mode,
+        string qualityOrBitrate,
+        string outputPath,
+        List<string>? extraArgs)
+    {
+        var qaacArgsList = new List<string>();
+        if (adts)
+        {
+            qaacArgsList.Add("--adts");
+        }
+
+        if (noDelay)
+        {
+            qaacArgsList.Add("--no-delay");
+        }
+
+        if (limiter)
+        {
+            qaacArgsList.Add("--limiter");
+        }
+
+        // Очищаем значение битрейта если выбран с суффиксом " (Авто/Максимальный)"
+        string cleanVal = qualityOrBitrate;
+        if (cleanVal.Contains(" "))
+        {
+            cleanVal = cleanVal.Split(' ')[0];
+        }
+
+        if (mode.StartsWith("Constrained VBR", StringComparison.OrdinalIgnoreCase))
+        {
+            qaacArgsList.Add("-v");
+            qaacArgsList.Add(cleanVal);
+        }
+        else if (mode.StartsWith("ABR", StringComparison.OrdinalIgnoreCase))
+        {
+            qaacArgsList.Add("-a");
+            qaacArgsList.Add(cleanVal);
+        }
+        else if (mode.StartsWith("CBR", StringComparison.OrdinalIgnoreCase))
+        {
+            qaacArgsList.Add("-c");
+            qaacArgsList.Add(cleanVal);
+        }
+        else if (mode.StartsWith("HE AAC", StringComparison.OrdinalIgnoreCase))
+        {
+            qaacArgsList.Add("--he");
+            qaacArgsList.Add("-v");
+            qaacArgsList.Add(cleanVal);
+        }
+        else
+        {
+            // По умолчанию True VBR (-V)
+            qaacArgsList.Add("-V");
+            qaacArgsList.Add(cleanVal);
+        }
+
+        qaacArgsList.Add("-");
+        qaacArgsList.Add("-o");
+        qaacArgsList.Add($"\"{outputPath}\"");
+
+        if (extraArgs != null)
+        {
+            qaacArgsList.AddRange(extraArgs);
+        }
+
+        return string.Join(" ", qaacArgsList);
+    }
+
+    /// <summary>
+    /// Готовит параметры запуска процесса декодера.
+    /// </summary>
+    /// <param name="ffmpegPath">Путь к декодеру FFmpeg.</param>
+    /// <param name="ffmpegArgs">Аргументы декодера.</param>
+    /// <returns>Параметры запуска процесса декодера.</returns>
+    private static ProcessStartInfo CreateFfmpegStartInfo(string ffmpegPath, string ffmpegArgs)
+    {
+        return new ProcessStartInfo
+        {
+            FileName = ffmpegPath,
+            Arguments = ffmpegArgs,
+            CreateNoWindow = true,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardErrorEncoding = ProcessOutputPolicy.ResolveEncoding(),
+            WorkingDirectory = Path.GetDirectoryName(ffmpegPath) ?? AppContext.BaseDirectory
+        };
+    }
+
+    /// <summary>
+    /// Готовит параметры запуска процесса кодировщика.
+    /// </summary>
+    /// <param name="tempQaacPath">Путь к кодировщику во временном окружении.</param>
+    /// <param name="qaacArgs">Аргументы кодировщика.</param>
+    /// <param name="tempDir">Рабочая папка временного окружения.</param>
+    /// <returns>Параметры запуска процесса кодировщика.</returns>
+    private static ProcessStartInfo CreateQaacStartInfo(string tempQaacPath, string qaacArgs, string tempDir)
+    {
+        return new ProcessStartInfo
+        {
+            FileName = tempQaacPath,
+            Arguments = qaacArgs,
+            CreateNoWindow = true,
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardErrorEncoding = ProcessOutputPolicy.ResolveEncoding(),
+            WorkingDirectory = tempDir
+        };
+    }
+
+    /// <summary>
+    /// Запускает оба процесса конвейера и ставит их на учёт в трекере активных процессов.
+    /// </summary>
+    /// <param name="ffmpegProc">Процесс декодера.</param>
+    /// <param name="qaacProc">Процесс кодировщика.</param>
+    private static void StartPipeline(Process ffmpegProc, Process qaacProc)
+    {
+        ffmpegProc.Start();
+        qaacProc.Start();
+        ActiveProcessTracker.Register(ffmpegProc);
+        ActiveProcessTracker.Register(qaacProc);
+    }
+
+    /// <summary>
+    /// Записывает в журнал событие запуска декодера конвейера.
+    /// </summary>
+    /// <param name="inputName">Имя исходного файла.</param>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    /// <param name="ffmpegProcessId">Идентификатор процесса декодера.</param>
+    /// <param name="ffmpegProc">Процесс декодера.</param>
+    /// <param name="ffmpegArgs">Аргументы декодера.</param>
+    /// <param name="ffmpegPath">Путь к декодеру FFmpeg.</param>
+    private void WriteDecoderLaunchEvent(
+        string inputName,
+        ProcessExecutionContext executionContext,
+        string ffmpegProcessId,
+        Process ffmpegProc,
+        string ffmpegArgs,
+        string ffmpegPath)
+    {
+        WritePipelineEvent(
+            ProcessEventIds.Started,
+            LogLevel.Info,
+            LogStatus.Running,
+            $"Запущен декодер конвейера AAC для '{inputName}'",
+            executionContext,
+            ffmpegProcessId,
+            ffmpegProc,
+            "ffmpeg",
+            PipelineLaunchProperties(ffmpegArgs, ffmpegPath));
+    }
+
+    /// <summary>
+    /// Записывает в журнал событие запуска кодировщика конвейера.
+    /// </summary>
+    /// <param name="inputName">Имя исходного файла.</param>
+    /// <param name="mode">Выбранный режим кодирования.</param>
+    /// <param name="noDelay">Признак включения --no-delay.</param>
+    /// <param name="limiter">Признак включения --limiter.</param>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    /// <param name="qaacProcessId">Идентификатор процесса кодировщика.</param>
+    /// <param name="qaacProc">Процесс кодировщика.</param>
+    /// <param name="qaacArgs">Аргументы кодировщика.</param>
+    /// <param name="tempQaacPath">Путь к кодировщику во временном окружении.</param>
+    private void WriteEncoderLaunchEvent(
+        string inputName,
+        string mode,
+        bool noDelay,
+        bool limiter,
+        ProcessExecutionContext executionContext,
+        string qaacProcessId,
+        Process qaacProc,
+        string qaacArgs,
+        string tempQaacPath)
+    {
+        WritePipelineEvent(
+            ProcessEventIds.Started,
+            LogLevel.Info,
+            LogStatus.Running,
+            $"Запущен кодировщик AAC для '{inputName}' (режим: {mode}, no-delay: {noDelay}, limiter: {limiter})",
+            executionContext,
+            qaacProcessId,
+            qaacProc,
+            "qaac64",
+            PipelineLaunchProperties(qaacArgs, tempQaacPath));
+    }
+
+    /// <summary>
+    /// Передаёт строку вывода кодировщика парсеру прогресса QAAC и отдаёт результат получателю.
+    /// </summary>
+    /// <param name="line">Строка стандартного потока ошибок кодировщика.</param>
+    /// <param name="onProgress">Получатель прогресса кодирования.</param>
+    /// <param name="totalDuration">Общая длительность материала в секундах.</param>
+    private static void ReportEncoderProgress(string line, Action<ProgressInfo>? onProgress, double totalDuration)
+    {
+        if (onProgress is not null)
+        {
+            var progress = QaacOutputParser.ParseLine(line, totalDuration);
+            if (progress != null)
+            {
+                onProgress(progress);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Запускает конвейеризацию данных из stdout FFmpeg в stdin QAAC.
+    /// Потоки передаются уже открытыми, чтобы задача не держала ссылку на процессы.
+    /// </summary>
+    /// <param name="ffmpegOutput">Поток стандартного вывода декодера.</param>
+    /// <param name="qaacInput">Поток стандартного ввода кодировщика.</param>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    /// <param name="pipelineId">Идентификатор конвейера.</param>
+    /// <param name="cancellationToken">Токен отмены.</param>
+    /// <returns>Задача перекачки данных между процессами.</returns>
+    private Task StartPipelinePumpAsync(
+        Stream ffmpegOutput,
+        Stream qaacInput,
+        ProcessExecutionContext executionContext,
+        string pipelineId,
+        CancellationToken cancellationToken)
+    {
+        return Task.Run(async () =>
+        {
+            try
+            {
+                byte[] buffer = new byte[65536];
+                using var input = ffmpegOutput;
+                using var output = qaacInput;
+
+                int bytesRead;
+                while ((bytesRead = await input.ReadAsync(buffer, 0, buffer.Length, cancellationToken)) > 0)
+                {
+                    await output.WriteAsync(buffer, 0, bytesRead, cancellationToken);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                _logService.Write(
+                    "qaac.pipeline_transfer_failed",
+                    LogLevel.Error,
+                    LogStatus.Failed,
+                    "Ошибка конвейерной передачи данных в конвейере AAC",
+                    ex,
+                    "QaacRunner",
+                    executionContext.ToLogContext(),
+                    new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["ErrorCode"] = "QAAC_PIPELINE_TRANSFER_FAILED",
+                        ["ProcessId"] = pipelineId,
+                        ["Stage"] = "pipe"
+                    });
+            }
+            finally
+            {
+                try
+                {
+                    qaacInput.Close();
+                }
+                catch (Exception)
+                {
+                }
+            }
+        });
+    }
+
+    /// <summary>
+    /// Ожидает завершения процессов и всех задач конвейера либо отмены по токену.
+    /// </summary>
+    /// <param name="ffmpegProc">Процесс декодера.</param>
+    /// <param name="qaacProc">Процесс кодировщика.</param>
+    /// <param name="cancellationToken">Токен отмены.</param>
+    /// <param name="pipeTask">Задача перекачки данных между процессами.</param>
+    /// <param name="ffmpegErrorTask">Задача чтения ошибок декодера.</param>
+    /// <param name="qaacErrorTask">Задача чтения ошибок кодировщика.</param>
+    /// <returns>Признак отмены конвейера.</returns>
+    private static async Task<bool> WaitPipelineAsync(
+        Process ffmpegProc,
+        Process qaacProc,
+        CancellationToken cancellationToken,
+        Task pipeTask,
+        Task ffmpegErrorTask,
+        Task qaacErrorTask)
+    {
+        try
+        {
+            var waitFfmpeg = ffmpegProc.WaitForExitAsync(cancellationToken);
+            var waitQaac = qaacProc.WaitForExitAsync(cancellationToken);
+
+            await Task.WhenAll(waitFfmpeg, waitQaac, pipeTask, ffmpegErrorTask, qaacErrorTask);
+            return false;
+        }
+        catch (OperationCanceledException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Записывает в журнал событие завершения декодера конвейера.
+    /// </summary>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    /// <param name="ffmpegProcessId">Идентификатор процесса декодера.</param>
+    /// <param name="ffmpegProc">Процесс декодера.</param>
+    /// <param name="ffmpegExit">Код возврата декодера.</param>
+    /// <param name="qaacExit">Код возврата кодировщика.</param>
+    /// <param name="cancelled">Признак отмены конвейера.</param>
+    /// <param name="durationMs">Длительность конвейера в миллисекундах.</param>
+    private void WriteDecoderOutcomeEvent(
+        ProcessExecutionContext executionContext,
+        string ffmpegProcessId,
+        Process ffmpegProc,
+        int? ffmpegExit,
+        int? qaacExit,
+        bool cancelled,
+        double durationMs)
+    {
+        WritePipelineEvent(
+            PipelineOutcomeEventId(ffmpegProc, ffmpegExit),
+            cancelled ? LogLevel.Info : ResolvePipelineLevel(ffmpegExit, qaacExit),
+            cancelled ? LogStatus.Cancelled : ResolvePipelineStatus(ffmpegExit, qaacExit),
+            cancelled
+                ? "Конвейер кодирования AAC прерван по запросу отмены"
+                : $"Декодер конвейера AAC завершён: {DescribeExit(ffmpegExit)}",
+            executionContext,
+            ffmpegProcessId,
+            ffmpegProc,
+            "ffmpeg",
+            new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["Stage"] = "pipeline_ffmpeg",
+                ["DurationMs"] = durationMs
+            },
+            ffmpegExit,
+            durationMs);
+    }
+
+    /// <summary>
+    /// Записывает в журнал событие завершения кодировщика конвейера с хвостом его вывода.
+    /// </summary>
+    /// <param name="executionContext">Контекст выполнения операции.</param>
+    /// <param name="qaacProcessId">Идентификатор процесса кодировщика.</param>
+    /// <param name="qaacProc">Процесс кодировщика.</param>
+    /// <param name="qaacExit">Код возврата кодировщика.</param>
+    /// <param name="ffmpegExit">Код возврата декодера.</param>
+    /// <param name="cancelled">Признак отмены конвейера.</param>
+    /// <param name="durationMs">Длительность конвейера в миллисекундах.</param>
+    /// <param name="qaacErrors">Буфер ошибок кодировщика.</param>
+    private void WriteEncoderOutcomeEvent(
+        ProcessExecutionContext executionContext,
+        string qaacProcessId,
+        Process qaacProc,
+        int? qaacExit,
+        int? ffmpegExit,
+        bool cancelled,
+        double durationMs,
+        ProcessOutputBuffer qaacErrors)
+    {
+        WritePipelineEvent(
+            PipelineOutcomeEventId(qaacProc, qaacExit),
+            cancelled ? LogLevel.Info : ResolvePipelineLevel(ffmpegExit, qaacExit),
+            cancelled ? LogStatus.Cancelled : ResolvePipelineStatus(ffmpegExit, qaacExit),
+            cancelled
+                ? "Конвейер кодирования AAC прерван по запросу отмены"
+                : $"Кодировщик AAC завершён: {DescribeExit(qaacExit)}",
+            executionContext,
+            qaacProcessId,
+            qaacProc,
+            "qaac64",
+            new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["Stage"] = "pipeline_qaac",
+                ["DurationMs"] = durationMs,
+                ["WarningCount"] = ProcessOutputPolicy.CountWarnings(qaacErrors.Snapshot()),
+                ["OutputTail"] = qaacErrors.BuildTail(),
+                ["OutputTruncated"] = qaacErrors.Truncated
+            },
+            qaacExit,
+            durationMs);
     }
 
     private static bool FileExistsNonEmpty(string path)
