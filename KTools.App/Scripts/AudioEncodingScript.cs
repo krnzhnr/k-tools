@@ -313,7 +313,6 @@ public sealed class AudioEncodingScript : AbstractScript
             return false;
         }
     }
-
     /// <summary>
     /// Выполняет конвертацию одного аудио- или видеофайла.
     /// </summary>
@@ -354,20 +353,19 @@ public sealed class AudioEncodingScript : AbstractScript
         if (inputExt.Equals(targetExt, StringComparison.OrdinalIgnoreCase) &&
             !LossyFormats.Contains(targetFormat))
         {
-            string skipMsg = $"⏭ ПРОПУСК (уже в формате {targetFormat}): {originalName}";
-            _logService.Write("script.audio_encoding.skipped", LogLevel.Info, LogStatus.Skipped, skipMsg, source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
-            progressCallback(
+            // Уже целевой формат — кодировать нечего
+            return BuildSkippedResult(
+                $"⏭ ПРОПУСК (уже в формате {targetFormat}): {originalName}",
+                $"Пропуск (уже {targetFormat}): {originalName}",
+                "already-target-format",
+                filePath,
+                File.Exists(filePath),
+                filePath,
+                results,
+                progressCallback,
                 fileIndex,
                 totalCount,
-                $"Пропуск (уже {targetFormat}): {originalName}",
-                100.0);
-            results.Add(skipMsg);
-            return ExecutionResult.Skipped(
-                context,
-                results,
-                errorCode: "already-target-format",
-                outputFile: filePath,
-                outputExists: File.Exists(filePath));
+                context);
         }
 
         // 4. Формируем безопасный выходной путь
@@ -386,23 +384,131 @@ public sealed class AudioEncodingScript : AbstractScript
 
         if (File.Exists(outputFilePath) && !overwrite)
         {
-            string skipMsg = $"⏭ ПРОПУСК (существует): {outputFileName}";
-            _logService.Write("script.audio_encoding.skipped", LogLevel.Info, LogStatus.Skipped, skipMsg, source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
-            progressCallback(
+            // Готовый результат защищён от перезаписи
+            return BuildSkippedResult(
+                $"⏭ ПРОПУСК (существует): {outputFileName}",
+                $"Пропуск (существует): {outputFileName}",
+                "output-exists",
+                outputFilePath,
+                true,
+                filePath,
+                results,
+                progressCallback,
                 fileIndex,
                 totalCount,
-                $"Пропуск (существует): {outputFileName}",
-                100.0);
-            results.Add(skipMsg);
-            return ExecutionResult.Skipped(
-                context,
-                results,
-                errorCode: "output-exists",
-                outputFile: outputFilePath,
-                outputExists: true);
+                context);
         }
 
         // 6. Считываем длительность медиафайла и количество каналов для расчета прогресса и валидации кодеков
+        (double duration, int audioChannels) = await ProbeMediaInfoAsync(filePath, originalName, cancellationToken);
+
+        _logService.Write("media.metadata.detected", LogLevel.Debug, LogStatus.Succeeded, $"Медиафайл '{originalName}': длительность {duration:F2} с, аудиоканалов: {audioChannels}", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("DurationMs", duration * 1000d).With("AudioChannels", audioChannels));
+
+        // 7. Подготавливаем процесс кодирования
+        ProcessResult? success;
+        if (targetFormat.Equals("QAAC", StringComparison.OrdinalIgnoreCase))
+        {
+            success = await RunQaacEncodeAsync(
+                filePath,
+                outputFilePath,
+                originalName,
+                settings,
+                useM4a,
+                duration,
+                progressCallback,
+                fileIndex,
+                totalCount,
+                cancellationToken);
+        }
+        else
+        {
+            success = await RunFfmpegEncodeAsync(
+                filePath,
+                outputFilePath,
+                originalName,
+                targetFormat,
+                codec,
+                settings,
+                duration,
+                audioChannels,
+                overwrite,
+                results,
+                progressCallback,
+                fileIndex,
+                totalCount,
+                cancellationToken);
+        }
+
+        // 8. Обрабатываем результаты
+        return await BuildEncodingResultAsync(
+            success,
+            filePath,
+            outputFilePath,
+            outputFileName,
+            originalName,
+            deleteOriginal,
+            results,
+            progressCallback,
+            fileIndex,
+            totalCount,
+            context);
+    }
+
+    /// <summary>
+    /// Формирует итог пропуска с единой записью журнала и строкой отчёта.
+    /// </summary>
+    /// <param name="logMessage">Текст записи журнала и строки отчёта.</param>
+    /// <param name="progressMessage">Текст сообщения прогресса.</param>
+    /// <param name="errorCode">Код причины пропуска.</param>
+    /// <param name="outputFile">Путь, на который ссылается итог.</param>
+    /// <param name="outputExists">Существует ли файл результата.</param>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <returns>Итог пропуска.</returns>
+    private ExecutionResult BuildSkippedResult(
+        string logMessage,
+        string progressMessage,
+        string errorCode,
+        string outputFile,
+        bool outputExists,
+        string filePath,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
+        _logService.Write("script.audio_encoding.skipped", LogLevel.Info, LogStatus.Skipped, logMessage, source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
+        progressCallback(
+            fileIndex,
+            totalCount,
+            progressMessage,
+            100.0);
+        results.Add(logMessage);
+        return ExecutionResult.Skipped(
+            context,
+            results,
+            errorCode: errorCode,
+            outputFile: outputFile,
+            outputExists: outputExists);
+    }
+
+    /// <summary>
+    /// Читает длительность и число аудиоканалов, при необходимости добирая их через ffprobe.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="originalName">Имя исходного файла для сообщений.</param>
+    /// <param name="cancellationToken">Токен отмены.</param>
+    /// <returns>Длительность в секундах и число аудиоканалов (минимум 2 при неудаче).</returns>
+    private async Task<(double Duration, int AudioChannels)> ProbeMediaInfoAsync(
+        string filePath,
+        string originalName,
+        CancellationToken cancellationToken)
+    {
         double duration = 0.0;
         int audioChannels = 0;
         try
@@ -474,169 +580,288 @@ public sealed class AudioEncodingScript : AbstractScript
             _logService.Write("script.audio_encoding.probe_failed", LogLevel.Warning, LogStatus.Skipped, $"Метаданные для '{originalName}' не прочитаны, кодирование продолжится с начальными параметрами", ex, Name, properties: LogProps.Create("ErrorCode", "PROBE_FAILED").With("InputName", LogProps.FileName(filePath)));
         }
 
-        _logService.Write("media.metadata.detected", LogLevel.Debug, LogStatus.Succeeded, $"Медиафайл '{originalName}': длительность {duration:F2} с, аудиоканалов: {audioChannels}", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("DurationMs", duration * 1000d).With("AudioChannels", audioChannels));
+        return (duration, audioChannels);
+    }
 
-        // 7. Подготавливаем процесс кодирования
+    /// <summary>
+    /// Кодирует файл через QAAC с прогоном процесса и перехватом сбоя.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="outputFilePath">Путь результата.</param>
+    /// <param name="originalName">Имя исходного файла для сообщений.</param>
+    /// <param name="settings">Настройки скрипта.</param>
+    /// <param name="useM4a">Использовать ли контейнер M4A.</param>
+    /// <param name="duration">Длительность входа для расчёта прогресса.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="cancellationToken">Токен отмены.</param>
+    /// <returns>Результат процесса QAAC либо null при исключении.</returns>
+    private async Task<ProcessResult?> RunQaacEncodeAsync(
+        string filePath,
+        string outputFilePath,
+        string originalName,
+        Dictionary<string, object> settings,
+        bool useM4a,
+        double duration,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        CancellationToken cancellationToken)
+    {
+        // Случай А: Кодирование через QAAC (True VBR конвейер FFmpeg | QAAC64)
+        string qaacMode = GetSettingValue(settings, "qaac_mode", "True VBR (-V)");
+        string qaacQuality = GetSettingValue(settings, "qaac_quality", "127");
+        string qaacBitrate = GetSettingValue(settings, "qaac_bitrate", "192k");
+        bool noDelay = GetSettingValue(settings, "qaac_no_delay", false);
+        bool limiter = GetSettingValue(settings, "qaac_limiter", false);
+        bool adts = !useM4a;
+
+        string selectedVal = qaacMode.StartsWith("True VBR", StringComparison.OrdinalIgnoreCase)
+            ? qaacQuality
+            : qaacBitrate;
+
+        progressCallback(fileIndex, totalCount, "Запуск QAAC...", 0.0);
+        _logService.Write("script.audio_encoding.qaac_started", LogLevel.Debug, LogStatus.Running, $"Запущено кодирование QAAC '{originalName}' -> '{LogProps.FileName(outputFilePath)}'", source: Name, properties: LogProps.Create("Tool", "qaac").With("InputName", LogProps.FileName(filePath)).With("OutputName", LogProps.FileName(outputFilePath)));
+
         using var cts = CreateLinkedCancellationSource(cancellationToken);
-        ProcessResult? success = null;
 
-        if (targetFormat.Equals("QAAC", StringComparison.OrdinalIgnoreCase))
+        var qaacTask = _qaacRunner.RunAsync(
+            inputPath: filePath,
+            outputPath: outputFilePath,
+            tvbr: qaacQuality,
+            adts: adts,
+            totalDuration: duration,
+            onProgress: progressInfo =>
+            {
+                string speedStr = progressInfo.Speed > 0 ? $"{progressInfo.Speed:F1}x" : "н/д";
+                string msg = $"Кодирование QAAC | {progressInfo.Percent:F1}% | Скорость: {speedStr}";
+                progressCallback(fileIndex, totalCount, msg, progressInfo.Percent);
+            },
+            cancellationToken: cts.Token,
+            mode: qaacMode,
+            qualityOrBitrate: selectedVal,
+            noDelay: noDelay,
+            limiter: limiter);
+
+        while (!qaacTask.IsCompleted)
         {
-            // Случай А: Кодирование через QAAC (True VBR конвейер FFmpeg | QAAC64)
-            string qaacMode = GetSettingValue(settings, "qaac_mode", "True VBR (-V)");
-            string qaacQuality = GetSettingValue(settings, "qaac_quality", "127");
-            string qaacBitrate = GetSettingValue(settings, "qaac_bitrate", "192k");
-            bool noDelay = GetSettingValue(settings, "qaac_no_delay", false);
-            bool limiter = GetSettingValue(settings, "qaac_limiter", false);
-            bool adts = !useM4a;
-
-            string selectedVal = qaacMode.StartsWith("True VBR", StringComparison.OrdinalIgnoreCase)
-                ? qaacQuality
-                : qaacBitrate;
-
-            progressCallback(fileIndex, totalCount, "Запуск QAAC...", 0.0);
-            _logService.Write("script.audio_encoding.qaac_started", LogLevel.Debug, LogStatus.Running, $"Запущено кодирование QAAC '{originalName}' -> '{LogProps.FileName(outputFilePath)}'", source: Name, properties: LogProps.Create("Tool", "qaac").With("InputName", LogProps.FileName(filePath)).With("OutputName", LogProps.FileName(outputFilePath)));
-
-            var qaacTask = _qaacRunner.RunAsync(
-                inputPath: filePath,
-                outputPath: outputFilePath,
-                tvbr: qaacQuality,
-                adts: adts,
-                totalDuration: duration,
-                onProgress: progressInfo =>
-                {
-                    string speedStr = progressInfo.Speed > 0 ? $"{progressInfo.Speed:F1}x" : "н/д";
-                    string msg = $"Кодирование QAAC | {progressInfo.Percent:F1}% | Скорость: {speedStr}";
-                    progressCallback(fileIndex, totalCount, msg, progressInfo.Percent);
-                },
-                cancellationToken: cts.Token,
-                mode: qaacMode,
-                qualityOrBitrate: selectedVal,
-                noDelay: noDelay,
-                limiter: limiter);
-
-            while (!qaacTask.IsCompleted)
+            if (IsCancelled)
             {
-                if (IsCancelled)
-                {
-                    _logService.Write("script.audio_encoding.qaac_cancelled", LogLevel.Info, LogStatus.Cancelled, $"Кодирование QAAC для '{originalName}' отменено", source: Name, properties: LogProps.Create("Tool", "qaac").With("Reason", "UserRequested").With("CleanupState", "NotStarted"));
-                    cts.Cancel();
-                    break;
-                }
-                await Task.Delay(200);
+                _logService.Write("script.audio_encoding.qaac_cancelled", LogLevel.Info, LogStatus.Cancelled, $"Кодирование QAAC для '{originalName}' отменено", source: Name, properties: LogProps.Create("Tool", "qaac").With("Reason", "UserRequested").With("CleanupState", "NotStarted"));
+                cts.Cancel();
+                break;
             }
-
-            try
-            {
-                success = await qaacTask;
-            }
-            catch (Exception ex)
-            {
-                _logService.Write("script.audio_encoding.qaac_failed", LogLevel.Error, LogStatus.Failed, $"Кодирование QAAC для '{originalName}' не выполнено", ex, Name, properties: LogProps.Create("ErrorCode", "QAAC_ENCODING_FAILED").With("Tool", "qaac").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
-            }
+            await Task.Delay(200);
         }
-        else
+
+        try
         {
-            // Случай Б: Кодирование через FFmpeg для всех остальных форматов
-            string currentCodec = codec;
-            if (targetFormat.Equals("WAV", StringComparison.OrdinalIgnoreCase))
+            return await qaacTask;
+        }
+        catch (Exception ex)
+        {
+            _logService.Write("script.audio_encoding.qaac_failed", LogLevel.Error, LogStatus.Failed, $"Кодирование QAAC для '{originalName}' не выполнено", ex, Name, properties: LogProps.Create("ErrorCode", "QAAC_ENCODING_FAILED").With("Tool", "qaac").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Собирает аргументы FFmpeg для целевого формата, включая поправку битрейта OGG по каналам.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="outputFilePath">Путь результата.</param>
+    /// <param name="targetFormat">Целевой формат.</param>
+    /// <param name="codec">Кодек по умолчанию для формата.</param>
+    /// <param name="settings">Настройки скрипта.</param>
+    /// <param name="audioChannels">Число аудиоканалов входа.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <returns>Список аргументов FFmpeg.</returns>
+    private List<string> BuildFfmpegEncodingArgs(
+        string filePath,
+        string outputFilePath,
+        string targetFormat,
+        string codec,
+        Dictionary<string, object> settings,
+        int audioChannels,
+        List<string> results)
+    {
+        // Случай Б: Кодирование через FFmpeg для всех остальных форматов
+        string currentCodec = codec;
+        if (targetFormat.Equals("WAV", StringComparison.OrdinalIgnoreCase))
+        {
+            string wavDepth = GetSettingValue(settings, "wav_bit_depth", "24-bit");
+            if (WavBitDepths.TryGetValue(wavDepth, out var wavCodec))
             {
-                string wavDepth = GetSettingValue(settings, "wav_bit_depth", "24-bit");
-                if (WavBitDepths.TryGetValue(wavDepth, out var wavCodec))
-                {
-                    currentCodec = wavCodec;
-                }
-            }
-
-            var extraArgs = new List<string> { "-c:a", currentCodec, "-map_metadata", "-1" };
-            if (LosslessCompressed.Contains(targetFormat))
-            {
-                string compression = GetSettingValue(settings, "compression", "5");
-                extraArgs.Add("-compression_level");
-                extraArgs.Add(compression);
-            }
-            else if (LossyFormats.Contains(targetFormat))
-            {
-                string bitrate = GetSettingValue(settings, "bitrate", "320k");
-
-                // Для формата OGG (энкодер libvorbis) проверяем лимиты битрейта по каналам:
-                // libvorbis падает с ошибкой -22 (Invalid argument), если для моно указан битрейт > 224k или для стерео > 500k.
-                if (targetFormat.Equals("OGG", StringComparison.OrdinalIgnoreCase))
-                {
-                    int numericBitrate = ParseBitrateKbps(bitrate);
-                    if (audioChannels == 1 && numericBitrate > 224)
-                    {
-                        string adjustedBitrate = "224k";
-                        string note = $"ℹ️ Для моно-аудио в формате OGG (Vorbis) битрейт скорректирован с {bitrate} до максимально допустимого {adjustedBitrate}";
-                        _logService.Write("script.audio_encoding.note", LogLevel.Debug, LogStatus.Changed, note, source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
-                        results.Add(note);
-                        bitrate = adjustedBitrate;
-                    }
-                    else if (audioChannels == 2 && numericBitrate > 500)
-                    {
-                        string adjustedBitrate = "448k";
-                        string note = $"ℹ️ Для стерео-аудио в формате OGG (Vorbis) битрейт скорректирован с {bitrate} до максимально допустимого {adjustedBitrate}";
-                        _logService.Write("script.audio_encoding.note", LogLevel.Debug, LogStatus.Changed, note, source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
-                        results.Add(note);
-                        bitrate = adjustedBitrate;
-                    }
-                }
-
-                extraArgs.Add("-b:a");
-                extraArgs.Add(bitrate);
-            }
-
-            if (targetFormat.Equals("DTS", StringComparison.OrdinalIgnoreCase))
-            {
-                extraArgs.Add("-strict");
-                extraArgs.Add("-2");
-            }
-
-            if (outputFilePath.EndsWith(".alac", StringComparison.OrdinalIgnoreCase))
-            {
-                extraArgs.Insert(0, "-f");
-                extraArgs.Insert(1, "caf");
-            }
-
-            progressCallback(fileIndex, totalCount, "Запуск FFmpeg...", 0.0);
-            _logService.Write("script.audio_encoding.ffmpeg_started", LogLevel.Debug, LogStatus.Running, $"Запущен FFmpeg для кодирования '{originalName}' -> '{LogProps.FileName(outputFilePath)}'", source: Name, properties: LogProps.Create("Tool", "ffmpeg").With("InputName", LogProps.FileName(filePath)).With("OutputName", LogProps.FileName(outputFilePath)));
-
-            var ffmpegTask = _ffmpegRunner.RunAsync(
-                inputPath: filePath,
-                outputPath: outputFilePath,
-                extraArgs: extraArgs,
-                overwrite: overwrite,
-                totalDuration: duration,
-                onProgress: progressInfo =>
-                {
-                    string speedStr = progressInfo.Speed > 0 ? $"{progressInfo.Speed:F1}x" : "н/д";
-                    string msg = $"Кодирование | {progressInfo.Percent:F1}% | Скорость: {speedStr}";
-                    progressCallback(fileIndex, totalCount, msg, progressInfo.Percent, progressInfo.Fps, progressInfo.Bitrate);
-                },
-                cancellationToken: cts.Token);
-
-            while (!ffmpegTask.IsCompleted)
-            {
-                if (IsCancelled)
-                {
-                    _logService.Write("script.audio_encoding.ffmpeg_cancelled", LogLevel.Info, LogStatus.Cancelled, $"Кодирование FFmpeg для '{originalName}' отменено", source: Name, properties: LogProps.Create("Tool", "ffmpeg").With("Reason", "UserRequested").With("CleanupState", "NotStarted"));
-                    cts.Cancel();
-                    break;
-                }
-                await Task.Delay(200);
-            }
-
-            try
-            {
-                success = await ffmpegTask;
-            }
-            catch (Exception ex)
-            {
-                _logService.Write("script.audio_encoding.ffmpeg_failed", LogLevel.Error, LogStatus.Failed, $"Кодирование FFmpeg для '{originalName}' не выполнено", ex, Name, properties: LogProps.Create("ErrorCode", "FFMPEG_ENCODING_FAILED").With("Tool", "ffmpeg").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
+                currentCodec = wavCodec;
             }
         }
 
-        // 8. Обрабатываем результаты
+        var extraArgs = new List<string> { "-c:a", currentCodec, "-map_metadata", "-1" };
+        if (LosslessCompressed.Contains(targetFormat))
+        {
+            string compression = GetSettingValue(settings, "compression", "5");
+            extraArgs.Add("-compression_level");
+            extraArgs.Add(compression);
+        }
+        else if (LossyFormats.Contains(targetFormat))
+        {
+            string bitrate = GetSettingValue(settings, "bitrate", "320k");
+
+            // Для формата OGG (энкодер libvorbis) проверяем лимиты битрейта по каналам:
+            // libvorbis падает с ошибкой -22 (Invalid argument), если для моно указан битрейт > 224k или для стерео > 500k.
+            if (targetFormat.Equals("OGG", StringComparison.OrdinalIgnoreCase))
+            {
+                int numericBitrate = ParseBitrateKbps(bitrate);
+                if (audioChannels == 1 && numericBitrate > 224)
+                {
+                    string adjustedBitrate = "224k";
+                    string note = $"ℹ️ Для моно-аудио в формате OGG (Vorbis) битрейт скорректирован с {bitrate} до максимально допустимого {adjustedBitrate}";
+                    _logService.Write("script.audio_encoding.note", LogLevel.Debug, LogStatus.Changed, note, source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
+                    results.Add(note);
+                    bitrate = adjustedBitrate;
+                }
+                else if (audioChannels == 2 && numericBitrate > 500)
+                {
+                    string adjustedBitrate = "448k";
+                    string note = $"ℹ️ Для стерео-аудио в формате OGG (Vorbis) битрейт скорректирован с {bitrate} до максимально допустимого {adjustedBitrate}";
+                    _logService.Write("script.audio_encoding.note", LogLevel.Debug, LogStatus.Changed, note, source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
+                    results.Add(note);
+                    bitrate = adjustedBitrate;
+                }
+            }
+
+            extraArgs.Add("-b:a");
+            extraArgs.Add(bitrate);
+        }
+
+        if (targetFormat.Equals("DTS", StringComparison.OrdinalIgnoreCase))
+        {
+            extraArgs.Add("-strict");
+            extraArgs.Add("-2");
+        }
+
+        if (outputFilePath.EndsWith(".alac", StringComparison.OrdinalIgnoreCase))
+        {
+            extraArgs.Insert(0, "-f");
+            extraArgs.Insert(1, "caf");
+        }
+
+        return extraArgs;
+    }
+
+    /// <summary>
+    /// Кодирует файл через FFmpeg с прогоном процесса и перехватом сбоя.
+    /// </summary>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="outputFilePath">Путь результата.</param>
+    /// <param name="originalName">Имя исходного файла для сообщений.</param>
+    /// <param name="targetFormat">Целевой формат.</param>
+    /// <param name="codec">Кодек по умолчанию для формата.</param>
+    /// <param name="settings">Настройки скрипта.</param>
+    /// <param name="duration">Длительность входа для расчёта прогресса.</param>
+    /// <param name="audioChannels">Число аудиоканалов входа.</param>
+    /// <param name="overwrite">Разрешена ли перезапись результата.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="cancellationToken">Токен отмены.</param>
+    /// <returns>Результат процесса FFmpeg либо null при исключении.</returns>
+    private async Task<ProcessResult?> RunFfmpegEncodeAsync(
+        string filePath,
+        string outputFilePath,
+        string originalName,
+        string targetFormat,
+        string codec,
+        Dictionary<string, object> settings,
+        double duration,
+        int audioChannels,
+        bool overwrite,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        CancellationToken cancellationToken)
+    {
+        List<string> extraArgs = BuildFfmpegEncodingArgs(
+            filePath,
+            outputFilePath,
+            targetFormat,
+            codec,
+            settings,
+            audioChannels,
+            results);
+
+        progressCallback(fileIndex, totalCount, "Запуск FFmpeg...", 0.0);
+        _logService.Write("script.audio_encoding.ffmpeg_started", LogLevel.Debug, LogStatus.Running, $"Запущен FFmpeg для кодирования '{originalName}' -> '{LogProps.FileName(outputFilePath)}'", source: Name, properties: LogProps.Create("Tool", "ffmpeg").With("InputName", LogProps.FileName(filePath)).With("OutputName", LogProps.FileName(outputFilePath)));
+
+        using var cts = CreateLinkedCancellationSource(cancellationToken);
+
+        var ffmpegTask = _ffmpegRunner.RunAsync(
+            inputPath: filePath,
+            outputPath: outputFilePath,
+            extraArgs: extraArgs,
+            overwrite: overwrite,
+            totalDuration: duration,
+            onProgress: progressInfo =>
+            {
+                string speedStr = progressInfo.Speed > 0 ? $"{progressInfo.Speed:F1}x" : "н/д";
+                string msg = $"Кодирование | {progressInfo.Percent:F1}% | Скорость: {speedStr}";
+                progressCallback(fileIndex, totalCount, msg, progressInfo.Percent, progressInfo.Fps, progressInfo.Bitrate);
+            },
+            cancellationToken: cts.Token);
+
+        while (!ffmpegTask.IsCompleted)
+        {
+            if (IsCancelled)
+            {
+                _logService.Write("script.audio_encoding.ffmpeg_cancelled", LogLevel.Info, LogStatus.Cancelled, $"Кодирование FFmpeg для '{originalName}' отменено", source: Name, properties: LogProps.Create("Tool", "ffmpeg").With("Reason", "UserRequested").With("CleanupState", "NotStarted"));
+                cts.Cancel();
+                break;
+            }
+            await Task.Delay(200);
+        }
+
+        try
+        {
+            return await ffmpegTask;
+        }
+        catch (Exception ex)
+        {
+            _logService.Write("script.audio_encoding.ffmpeg_failed", LogLevel.Error, LogStatus.Failed, $"Кодирование FFmpeg для '{originalName}' не выполнено", ex, Name, properties: LogProps.Create("ErrorCode", "FFMPEG_ENCODING_FAILED").With("Tool", "ffmpeg").With("InputName", LogProps.FileName(filePath)).With("Retryable", true));
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Обрабатывает успех, отмену или провал кодирования и строит итоговый результат файла.
+    /// </summary>
+    /// <param name="success">Результат внешней утилиты.</param>
+    /// <param name="filePath">Путь к исходному файлу.</param>
+    /// <param name="outputFilePath">Путь результата.</param>
+    /// <param name="outputFileName">Имя результата для сообщений.</param>
+    /// <param name="originalName">Имя исходного файла для сообщений.</param>
+    /// <param name="deleteOriginal">Требуется ли удалить исходник после успеха.</param>
+    /// <param name="results">Накопитель строк отчёта.</param>
+    /// <param name="progressCallback">Обратный вызов прогресса.</param>
+    /// <param name="fileIndex">Индекс файла в пакете.</param>
+    /// <param name="totalCount">Всего файлов в пакете.</param>
+    /// <param name="context">Контекст выполнения.</param>
+    /// <returns>Итоговый результат обработки файла.</returns>
+    private async Task<ExecutionResult> BuildEncodingResultAsync(
+        ProcessResult? success,
+        string filePath,
+        string outputFilePath,
+        string outputFileName,
+        string originalName,
+        bool deleteOriginal,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
         if (success?.IsSuccess == true)
         {
             _logService.Write("script.audio_encoding.completed", LogLevel.Info, LogStatus.Succeeded, $"Кодирование аудио завершено, выходной файл: '{LogProps.FileName(outputFilePath)}'", source: Name, properties: LogProps.Create("OutputName", LogProps.FileName(outputFilePath)).With("Verified", true));
