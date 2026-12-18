@@ -17,10 +17,6 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Navigation;
 
-using Windows.Storage.Pickers;
-
-using WinRT.Interop;
-
 namespace KTools_App.UI.Pages;
 
 /// <summary>
@@ -884,14 +880,18 @@ public sealed partial class WorkPanel : Page
     {
         try
         {
-            var picker = new FolderPicker();
+            var window = App.CurrentMainWindow;
+            if (window == null)
+            {
+                return;
+            }
 
-            // Настройка сопоставления с главным окном в WinUI 3
-            var hwnd = WindowNative.GetWindowHandle(App.CurrentMainWindow);
-            InitializeWithWindow.Initialize(picker, hwnd);
-
-            picker.SuggestedStartLocation = PickerLocationId.ComputerFolder;
-            picker.FileTypeFilter.Add("*");
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
+            var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
+            var picker = new Microsoft.Windows.Storage.Pickers.FolderPicker(windowId)
+            {
+                SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.ComputerFolder
+            };
 
             var folder = await picker.PickSingleFolderAsync();
             if (folder != null)

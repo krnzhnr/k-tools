@@ -9,9 +9,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
 using Windows.ApplicationModel.DataTransfer;
-using Windows.Storage.Pickers;
-
-using WinRT.Interop;
 
 namespace KTools_App.UI.Controls;
 
@@ -189,24 +186,26 @@ public sealed partial class AudioTransplantControl : UserControl
 
     private static async Task<string?> PickSingleFileAsync(string[] extensions)
     {
-        var picker = new FileOpenPicker();
-        InitPickerWindow(picker);
-        picker.FileTypeFilter.Clear();
+        if (App.CurrentMainWindow == null)
+        {
+            return null;
+        }
+
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(App.CurrentMainWindow);
+        var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
+        var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(windowId)
+        {
+            ViewMode = Microsoft.Windows.Storage.Pickers.PickerViewMode.List,
+            SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.ComputerFolder
+        };
+
         foreach (var ext in extensions)
         {
             picker.FileTypeFilter.Add(ext);
         }
+
         var file = await picker.PickSingleFileAsync();
         return file?.Path;
-    }
-
-    private static void InitPickerWindow(object picker)
-    {
-        if (App.CurrentMainWindow != null)
-        {
-            IntPtr hwnd = WindowNative.GetWindowHandle(App.CurrentMainWindow);
-            WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
-        }
     }
 
     #endregion

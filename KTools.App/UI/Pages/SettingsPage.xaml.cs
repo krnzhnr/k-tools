@@ -8,10 +8,6 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
-using Windows.Storage.Pickers;
-
-using WinRT.Interop;
-
 namespace KTools_App.UI.Pages;
 
 /// <summary>
@@ -125,20 +121,24 @@ public partial class SettingsPage : Page
 
     /// <summary>
     /// Обработчик клика по кнопке выбора директории для логов.
-    /// Требует HWND главного окна приложения для открытия системного FolderPicker в WinUI 3.
+    /// Диалог создаётся внутри процесса приложения по WindowId главного окна.
     /// </summary>
     private async void BrowseLogDirButton_Click(object sender, RoutedEventArgs e)
     {
         try
         {
-            var folderPicker = new FolderPicker();
+            var window = App.CurrentMainWindow;
+            if (window == null)
+            {
+                return;
+            }
 
-            // Получаем HWND главного окна для интеграции COM
-            var hwnd = WindowNative.GetWindowHandle(App.CurrentMainWindow);
-            InitializeWithWindow.Initialize(folderPicker, hwnd);
-
-            folderPicker.SuggestedStartLocation = PickerLocationId.ComputerFolder;
-            folderPicker.FileTypeFilter.Add("*");
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
+            var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
+            var folderPicker = new Microsoft.Windows.Storage.Pickers.FolderPicker(windowId)
+            {
+                SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.ComputerFolder
+            };
 
             var folder = await folderPicker.PickSingleFolderAsync();
             if (folder != null)
