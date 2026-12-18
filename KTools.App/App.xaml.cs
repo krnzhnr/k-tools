@@ -897,202 +897,39 @@ public partial class App : Application
         try
         {
             // Инициализируем логирование при старте приложения
-            ILogService logService = Volatile.Read(ref _logService) ?? Services.GetRequiredService<ILogService>();
-            LogLevel startupMinLevel = ResolveStartupLogLevel(
-                IsDiagnosticBuild,
-                Environment.GetEnvironmentVariable(MinLevelEnvironmentVariable));
-            logService.MinLevel = startupMinLevel;
-            WriteAppEvent(
-                AppEventIds.DiagnosticsLoggingArmed,
-                LogLevel.Info,
-                LogStatus.Changed,
-                "Минимальный уровень журналирования установлен",
-                null,
-                new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["Stage"] = "logging",
-                    ["Level"] = logService.MinLevel.ToString()
-                });
+            ILogService logService = InitializeStartupLogging();
 
-            bool isAdmin = false;
-            try
-            {
-                using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
-                {
-                    var principal = new System.Security.Principal.WindowsPrincipal(identity);
-                    isAdmin = principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
-                }
-            }
-            catch (Exception ex)
-            {
-                WriteAppEvent(
-                    AppEventIds.AdminCheckFailed,
-                    LogLevel.Error,
-                    LogStatus.Failed,
-                    "Не удалось проверить статус администратора",
-                    ex,
-                    new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        ["Stage"] = "administrator_check",
-                        ["ErrorCode"] = AppErrorCodes.AdminCheckFailed
-                    });
-            }
+            bool isAdmin = CheckAdministratorRole();
 
-            WriteAppEvent(
-                AppEventIds.Started,
-                LogLevel.Info,
-                LogStatus.Running,
-                "Запуск приложения начат",
-                null,
-                new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["IsAdmin"] = isAdmin,
-                    ["Platform"] = Environment.Is64BitProcess ? "x64" : "x86",
-                    ["Version"] = LogService.ResolveApplicationVersion()
-                });
+            WriteApplicationStartedEvent(isAdmin);
 
             // Характеристики системы собираются в фоне после window.Activate()
             // (см. QueueSystemInfoSnapshotInBackground): опрос дисков до первого кадра запрещён.
-            WriteAppEvent(
-                AppEventIds.SettingsResolved,
-                LogLevel.Info,
-                LogStatus.Succeeded,
-                "Служба настроек получена",
-                null,
-                new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["Stage"] = "settings"
-                });
-
             // При первом запуске автоматически инициализируем
             // все настройки по умолчанию
-            WriteAppEvent(
-                AppEventIds.DefaultSettingsInitializationStarted,
-                LogLevel.Info,
-                LogStatus.Running,
-                "Инициализация настроек по умолчанию начата",
-                null,
-                new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["Stage"] = "default_settings"
-                });
-            _ = Services.GetRequiredService<IScriptRegistry>().Scripts;
-            // PERF-05: проба NVENC отложена на 10 с после старта, результат кэшируется на диске.
-            // При раннем закрытии опрос не запускается: проверяем останов перед запуском.
-            // Ишью 139: экземпляр захватывается в корне композиции, в фоне локатор не используется.
-            IHardwareCapabilityCache capabilityCache = Services.GetRequiredService<KTools_App.Encoders.IHardwareCapabilityCache>();
+            InitializeStartupSettings();
 
-            // Пробу может завершить не только отложенная задача ниже: вкладка настроек видео
-            // просит её раньше, чтобы не показывать пустую форму. Поэтому уведомление
-            // поднимается самим кэшем и одинаково работает при любом пути инициализации.
-            capabilityCache.CapabilitiesInitialized += (_, _) => NotifyHardwareCapabilitiesChanged();
+            ScheduleHardwareCapabilityInitialization();
 
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
-                    if (IsControlledShutdownStarted || Volatile.Read(ref _servicesDisposed) != 0)
-                    {
-                        return;
-                    }
-
-                    await capabilityCache.InitializeAsync().ConfigureAwait(false);
-                }
-                catch (Exception)
-                {
-                    // Отложенная проба не должна ронять фоновую задачу: сбои уже залогированы внутри кэша.
-                }
-            });
-
-            // Ишью 46, фаза B: проверка переноса в фоне после старта. Опрос версий
-            // запускается только если квитанция миграции требует проверки (NeedsVerification),
-            // поэтому на обычных запусках процессов не создаётся. Оригиналы в каталоге
-            // установки удаляются только после версий, полученных по новым путям.
-            // Ишью 139: экземпляры захватываются в корне композиции, в фоне локатор не используется.
-            IUserDataMigrator startupMigrator = Services.GetRequiredService<IUserDataMigrator>();
-            IDependencyManager startupDependencies = Services.GetRequiredService<IDependencyManager>();
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    if (IsControlledShutdownStarted || Volatile.Read(ref _servicesDisposed) != 0)
-                    {
-                        return;
-                    }
-
-                    var migrator = startupMigrator;
-                    if (!migrator.NeedsVerification())
-                    {
-                        return;
-                    }
-
-                    var dependencies = startupDependencies;
-                    using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(2));
-                    var probes = await dependencies.ProbeInstalledBinariesAsync(cts.Token).ConfigureAwait(false);
-                    await migrator.VerifyAndCleanupAsync(probes, cts.Token).ConfigureAwait(false);
-                }
-                catch (Exception)
-                {
-                    // Сбои проверки уже залогированы внутри мигратора, оригиналы сохранены.
-                }
-            });
+            // Ишью 46, фаза B: проверка переноса в фоне после старта.
+            QueueStartupMigrationVerification();
 
             // Интеграция контекстного меню обновляется в фоне после window.Activate()
             // (см. QueueShellIntegrationRefreshInBackground): реестр shell до первого кадра не читается.
 
             // Создаём и активируем главное окно
-            var window = Services.GetRequiredService<MainWindow>();
-            CurrentMainWindow = window;
-            // Инициализируем провайдер дескриптора окна
-            var handleProvider = Services
-                .GetRequiredService<IWindowHandleProvider>();
-            if (handleProvider is WindowHandleProvider provider)
-            {
-                provider.SetMainWindow(window);
-            }
+            Window window = CreateAndActivateMainWindow();
 
-            UiDispatcherQueue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
-
-            window.Activate();
-
-            // Смоук-прогон (tools/smoke.py) стартует после обычного запуска окна:
-            // в штатном режиме аргумента нет и вызов ничего не делает. Зависимости
-            // передаются из корня композиции: локатор в SelfTest не используется (ишью 139).
-            SelfTest.SelfTestRunner.TryStart(
-                window,
-                Services.GetRequiredService<IScriptRegistry>(),
-                Services.GetRequiredService<INavigationService>(),
-                Services.GetRequiredService<ISettingsManager>());
+            TryStartSelfTest(window);
 
             // Зафиксированный порядок старта (PERF-01): логгер → настройки → окно → Activate() →
             // фон (система, shell, pending-args, watcher). До первого кадра на UI-потоке выполняются
             // только дешёвые шаги; опрос дисков, реестр shell и чтение PendingArgs уходят в фон,
             // поэтому холодный старт не зависит от спящих дисков и мусора в папке PendingArgs.
-            CancellationToken startupBackgroundToken = EnsureStartupBackgroundCancellation(window);
-            QueueSystemInfoSnapshotInBackground(startupBackgroundToken);
-            QueueShellIntegrationRefreshInBackground(startupBackgroundToken);
-            QueueStaleCopyCheckInBackground(startupBackgroundToken);
-            QueueStaleSetupCleanupInBackground(startupBackgroundToken);
+            QueueStartupBackgroundWork(window);
 
             // Обрабатываем собственные параметры запуска
-            var ownArgs = Environment.GetCommandLineArgs();
-            var (script, filesList) = ParseCommandLineArray(ownArgs);
-            if (!string.IsNullOrEmpty(script) || filesList.Count > 0)
-            {
-                WriteAppEvent(
-                    AppEventIds.OwnArgumentsReceived,
-                    LogLevel.Info,
-                    LogStatus.Running,
-                    "Получены аргументы собственного процесса",
-                    null,
-                    new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        ["Count"] = filesList.Count,
-                        ["Reason"] = string.IsNullOrEmpty(script) ? "files-only" : "script-and-files"
-                    });
-                WeakReferenceMessenger.Default.Send(new ShellActivationMessage(script, filesList));
-            }
+            ProcessOwnLaunchArguments();
 
             // Обрабатываем накопленные аргументы от других экземпляров из папки PendingArgs.
             // Метод только ставит задачу в фон и возвращается сразу; доставка через диспетчер сохраняется.
@@ -1117,6 +954,258 @@ public partial class App : Application
                     ["ErrorCode"] = AppErrorCodes.StartupFailed
                 });
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Инициализирует журналирование при старте приложения и фиксирует минимальный уровень.
+    /// </summary>
+    private static ILogService InitializeStartupLogging()
+    {
+        ILogService logService = Volatile.Read(ref _logService) ?? Services.GetRequiredService<ILogService>();
+        LogLevel startupMinLevel = ResolveStartupLogLevel(
+            IsDiagnosticBuild,
+            Environment.GetEnvironmentVariable(MinLevelEnvironmentVariable));
+        logService.MinLevel = startupMinLevel;
+        WriteAppEvent(
+            AppEventIds.DiagnosticsLoggingArmed,
+            LogLevel.Info,
+            LogStatus.Changed,
+            "Минимальный уровень журналирования установлен",
+            null,
+            new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["Stage"] = "logging",
+                ["Level"] = logService.MinLevel.ToString()
+            });
+        return logService;
+    }
+
+    /// <summary>
+    /// Проверяет, запущен ли процесс с правами администратора.
+    /// </summary>
+    private static bool CheckAdministratorRole()
+    {
+        bool isAdmin = false;
+        try
+        {
+            using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
+            {
+                var principal = new System.Security.Principal.WindowsPrincipal(identity);
+                isAdmin = principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+            }
+        }
+        catch (Exception ex)
+        {
+            WriteAppEvent(
+                AppEventIds.AdminCheckFailed,
+                LogLevel.Error,
+                LogStatus.Failed,
+                "Не удалось проверить статус администратора",
+                ex,
+                new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["Stage"] = "administrator_check",
+                    ["ErrorCode"] = AppErrorCodes.AdminCheckFailed
+                });
+        }
+
+        return isAdmin;
+    }
+
+    /// <summary>
+    /// Записывает событие начала запуска приложения с признаком администратора.
+    /// </summary>
+    private static void WriteApplicationStartedEvent(bool isAdmin)
+    {
+        WriteAppEvent(
+            AppEventIds.Started,
+            LogLevel.Info,
+            LogStatus.Running,
+            "Запуск приложения начат",
+            null,
+            new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["IsAdmin"] = isAdmin,
+                ["Platform"] = Environment.Is64BitProcess ? "x64" : "x86",
+                ["Version"] = LogService.ResolveApplicationVersion()
+            });
+    }
+
+    /// <summary>
+    /// Фиксирует события готовности настроек и предварительно инициализирует реестр скриптов.
+    /// </summary>
+    private static void InitializeStartupSettings()
+    {
+        WriteAppEvent(
+            AppEventIds.SettingsResolved,
+            LogLevel.Info,
+            LogStatus.Succeeded,
+            "Служба настроек получена",
+            null,
+            new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["Stage"] = "settings"
+            });
+
+        // При первом запуске автоматически инициализируем
+        // все настройки по умолчанию
+        WriteAppEvent(
+            AppEventIds.DefaultSettingsInitializationStarted,
+            LogLevel.Info,
+            LogStatus.Running,
+            "Инициализация настроек по умолчанию начата",
+            null,
+            new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["Stage"] = "default_settings"
+            });
+        _ = Services.GetRequiredService<IScriptRegistry>().Scripts;
+    }
+
+    /// <summary>
+    /// Подписывает обработчик готовности кэша характеристик и ставит отложенную пробу NVENC.
+    /// </summary>
+    private static void ScheduleHardwareCapabilityInitialization()
+    {
+        // PERF-05: проба NVENC отложена на 10 с после старта, результат кэшируется на диске.
+        // При раннем закрытии опрос не запускается: проверяем останов перед запуском.
+        // Ишью 139: экземпляр захватывается в корне композиции, в фоне локатор не используется.
+        IHardwareCapabilityCache capabilityCache = Services.GetRequiredService<KTools_App.Encoders.IHardwareCapabilityCache>();
+
+        // Пробу может завершить не только отложенная задача ниже: вкладка настроек видео
+        // просит её раньше, чтобы не показывать пустую форму. Поэтому уведомление
+        // поднимается самим кэшем и одинаково работает при любом пути инициализации.
+        capabilityCache.CapabilitiesInitialized += (_, _) => NotifyHardwareCapabilitiesChanged();
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                if (IsControlledShutdownStarted || Volatile.Read(ref _servicesDisposed) != 0)
+                {
+                    return;
+                }
+
+                await capabilityCache.InitializeAsync().ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // Отложенная проба не должна ронять фоновую задачу: сбои уже залогированы внутри кэша.
+            }
+        });
+    }
+
+    /// <summary>
+    /// Ставит в фон проверку переноса пользовательских данных после старта.
+    /// </summary>
+    private static void QueueStartupMigrationVerification()
+    {
+        // Ишью 46, фаза B: проверка переноса в фоне после старта. Опрос версий
+        // запускается только если квитанция миграции требует проверки (NeedsVerification),
+        // поэтому на обычных запусках процессов не создаётся. Оригиналы в каталоге
+        // установки удаляются только после версий, полученных по новым путям.
+        // Ишью 139: экземпляры захватываются в корне композиции, в фоне локатор не используется.
+        IUserDataMigrator startupMigrator = Services.GetRequiredService<IUserDataMigrator>();
+        IDependencyManager startupDependencies = Services.GetRequiredService<IDependencyManager>();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (IsControlledShutdownStarted || Volatile.Read(ref _servicesDisposed) != 0)
+                {
+                    return;
+                }
+
+                var migrator = startupMigrator;
+                if (!migrator.NeedsVerification())
+                {
+                    return;
+                }
+
+                var dependencies = startupDependencies;
+                using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+                var probes = await dependencies.ProbeInstalledBinariesAsync(cts.Token).ConfigureAwait(false);
+                await migrator.VerifyAndCleanupAsync(probes, cts.Token).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // Сбои проверки уже залогированы внутри мигратора, оригиналы сохранены.
+            }
+        });
+    }
+
+    /// <summary>
+    /// Создаёт главное окно, привязывает провайдер дескриптора окна и активирует окно.
+    /// </summary>
+    private static Window CreateAndActivateMainWindow()
+    {
+        var window = Services.GetRequiredService<MainWindow>();
+        CurrentMainWindow = window;
+        // Инициализируем провайдер дескриптора окна
+        var handleProvider = Services
+            .GetRequiredService<IWindowHandleProvider>();
+        if (handleProvider is WindowHandleProvider provider)
+        {
+            provider.SetMainWindow(window);
+        }
+
+        UiDispatcherQueue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+
+        window.Activate();
+
+        return window;
+    }
+
+    /// <summary>
+    /// Пытается запустить смоук-прогон после обычного запуска окна.
+    /// </summary>
+    private static void TryStartSelfTest(Window window)
+    {
+        // Смоук-прогон (tools/smoke.py) стартует после обычного запуска окна:
+        // в штатном режиме аргумента нет и вызов ничего не делает. Зависимости
+        // передаются из корня композиции: локатор в SelfTest не используется (ишью 139).
+        SelfTest.SelfTestRunner.TryStart(
+            window,
+            Services.GetRequiredService<IScriptRegistry>(),
+            Services.GetRequiredService<INavigationService>(),
+            Services.GetRequiredService<ISettingsManager>());
+    }
+
+    /// <summary>
+    /// Ставит в фон фоновые задачи старта: снимок системы, shell, устаревшие копии и очистку setup.
+    /// </summary>
+    private static void QueueStartupBackgroundWork(Window window)
+    {
+        CancellationToken startupBackgroundToken = EnsureStartupBackgroundCancellation(window);
+        QueueSystemInfoSnapshotInBackground(startupBackgroundToken);
+        QueueShellIntegrationRefreshInBackground(startupBackgroundToken);
+        QueueStaleCopyCheckInBackground(startupBackgroundToken);
+        QueueStaleSetupCleanupInBackground(startupBackgroundToken);
+    }
+
+    /// <summary>
+    /// Разбирает параметры запуска собственного процесса и отправляет сообщение активации оболочки.
+    /// </summary>
+    private static void ProcessOwnLaunchArguments()
+    {
+        var ownArgs = Environment.GetCommandLineArgs();
+        var (script, filesList) = ParseCommandLineArray(ownArgs);
+        if (!string.IsNullOrEmpty(script) || filesList.Count > 0)
+        {
+            WriteAppEvent(
+                AppEventIds.OwnArgumentsReceived,
+                LogLevel.Info,
+                LogStatus.Running,
+                "Получены аргументы собственного процесса",
+                null,
+                new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["Count"] = filesList.Count,
+                    ["Reason"] = string.IsNullOrEmpty(script) ? "files-only" : "script-and-files"
+                });
+            WeakReferenceMessenger.Default.Send(new ShellActivationMessage(script, filesList));
         }
     }
 
@@ -1174,6 +1263,32 @@ public partial class App : Application
     /// <param name="cancellationToken">Токен отмены фоновой обработки при закрытии приложения.</param>
     internal static async Task ProcessPendingArgsFilesAsync(CancellationToken cancellationToken)
     {
+        if (!EnsurePendingArgsDispatcherAvailable())
+        {
+            return;
+        }
+
+        try
+        {
+            await ProcessPendingArgsDirectoryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Отмена при закрытии приложения — штатный путь, отдельно не журналируется.
+        }
+        catch (Exception ex)
+        {
+            WritePendingArgsDirectoryFailed(ex);
+        }
+    }
+
+    /// <summary>
+    /// Проверяет готовность диспетчера интерфейса перед обработкой отложенных аргументов.
+    /// При отсутствии диспетчера фиксирует отложенную обработку в журнале.
+    /// </summary>
+    /// <returns>True, если диспетчер интерфейса доступен; иначе false.</returns>
+    private static bool EnsurePendingArgsDispatcherAvailable()
+    {
         if (UiDispatcherQueue == null)
         {
             WriteAppEvent(
@@ -1186,117 +1301,153 @@ public partial class App : Application
                 {
                     ["Stage"] = "pending_args"
                 });
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Разрешает каталог отложенных аргументов, очищает просроченные файлы
+    /// и обрабатывает оставшиеся файлы по очереди.
+    /// </summary>
+    /// <param name="cancellationToken">Токен отмены фоновой обработки при закрытии приложения.</param>
+    private static async Task ProcessPendingArgsDirectoryAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string directory = PendingArgsChannel.ResolveDirectory();
+        if (!Directory.Exists(directory))
+        {
             return;
         }
 
-        try
+        PruneExpiredPendingArgsFiles(directory);
+
+        foreach (string file in PendingArgsChannel.EnumeratePendingFiles(directory, PendingArgsChannel.MaxRetainedFiles))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            string directory = PendingArgsChannel.ResolveDirectory();
-            if (!Directory.Exists(directory))
+            string[]? args = await TryReadPendingArgsFileAsync(file, cancellationToken).ConfigureAwait(false);
+            if (args == null || args.Length == 0)
             {
-                return;
+                continue;
             }
 
-            int pruned = PendingArgsChannel.Prune(directory, PendingArgsChannel.MaxAge, PendingArgsChannel.MaxRetainedFiles);
-            if (pruned > 0)
-            {
-                WriteAppEvent(
-                    AppEventIds.PendingArgsPruned,
-                    LogLevel.Info,
-                    LogStatus.Succeeded,
-                    "Просроченные файлы отложенных аргументов удалены",
-                    null,
-                    new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        ["Count"] = pruned,
-                        ["Stage"] = "pending_args"
-                    });
-            }
+            DispatchPendingArgs(args);
+        }
+    }
 
-            foreach (string file in PendingArgsChannel.EnumeratePendingFiles(directory, PendingArgsChannel.MaxRetainedFiles))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                string[]? args = await TryReadPendingArgsFileAsync(file, cancellationToken).ConfigureAwait(false);
-                if (args == null || args.Length == 0)
+    /// <summary>
+    /// Удаляет просроченные и избыточные файлы отложенных аргументов,
+    /// при фактическом удалении фиксирует событие в журнале.
+    /// </summary>
+    /// <param name="directory">Каталог отложенных аргументов.</param>
+    private static void PruneExpiredPendingArgsFiles(string directory)
+    {
+        int pruned = PendingArgsChannel.Prune(directory, PendingArgsChannel.MaxAge, PendingArgsChannel.MaxRetainedFiles);
+        if (pruned > 0)
+        {
+            WriteAppEvent(
+                AppEventIds.PendingArgsPruned,
+                LogLevel.Info,
+                LogStatus.Succeeded,
+                "Просроченные файлы отложенных аргументов удалены",
+                null,
+                new Dictionary<string, object?>(StringComparer.Ordinal)
                 {
-                    continue;
-                }
+                    ["Count"] = pruned,
+                    ["Stage"] = "pending_args"
+                });
+        }
+    }
 
-                try
-                {
-                    var (script, filesList) = ParseCommandLineArray(args);
-                    if (UiDispatcherQueue is Microsoft.UI.Dispatching.DispatcherQueue dispatcherQueue)
-                    {
-                        bool enqueued = dispatcherQueue.TryEnqueue(() =>
-                        {
-                            WriteAppEvent(
-                                AppEventIds.PendingArgsProcessed,
-                                LogLevel.Info,
-                                LogStatus.Succeeded,
-                                "Отложенные аргументы обработаны",
-                                null,
-                                new Dictionary<string, object?>(StringComparer.Ordinal)
-                                {
-                                    ["Count"] = filesList.Count,
-                                    ["Reason"] = string.IsNullOrEmpty(script) ? "files-only" : "script-and-files"
-                                });
-                            BringMainWindowToFront();
-                            if (!string.IsNullOrEmpty(script) || filesList.Count > 0)
-                            {
-                                WeakReferenceMessenger.Default.Send(new ShellActivationMessage(script, filesList));
-                            }
-                        });
-                        if (!enqueued)
-                        {
-                            WriteAppEvent(
-                                AppEventIds.PendingArgsDispatchFailed,
-                                LogLevel.Error,
-                                LogStatus.Failed,
-                                "Не удалось передать отложенные аргументы",
-                                null,
-                                new Dictionary<string, object?>(StringComparer.Ordinal)
-                                {
-                                    ["Stage"] = "pending_args",
-                                    ["ErrorCode"] = AppErrorCodes.PendingArgsDispatchFailed
-                                });
-                        }
-                    }
-                }
-                catch (Exception ex)
+    /// <summary>
+    /// Разбирает аргументы одного файла и ставит активацию оболочки в очередь диспетчера интерфейса.
+    /// Сбои разбора и постановки в очередь журналируются отдельными событиями.
+    /// </summary>
+    /// <param name="args">Строки аргументов из файла отложенных аргументов.</param>
+    private static void DispatchPendingArgs(string[] args)
+    {
+        try
+        {
+            var (script, filesList) = ParseCommandLineArray(args);
+            if (UiDispatcherQueue is Microsoft.UI.Dispatching.DispatcherQueue dispatcherQueue)
+            {
+                bool enqueued = dispatcherQueue.TryEnqueue(() => ActivateShellWithPendingArgs(script, filesList));
+                if (!enqueued)
                 {
                     WriteAppEvent(
-                        AppEventIds.PendingArgsParseFailed,
+                        AppEventIds.PendingArgsDispatchFailed,
                         LogLevel.Error,
                         LogStatus.Failed,
-                        "Не удалось разобрать отложенные аргументы",
-                        ex,
+                        "Не удалось передать отложенные аргументы",
+                        null,
                         new Dictionary<string, object?>(StringComparer.Ordinal)
                         {
                             ["Stage"] = "pending_args",
-                            ["ErrorCode"] = AppErrorCodes.PendingArgsParseFailed
+                            ["ErrorCode"] = AppErrorCodes.PendingArgsDispatchFailed
                         });
                 }
             }
-        }
-        catch (OperationCanceledException)
-        {
-            // Отмена при закрытии приложения — штатный путь, отдельно не журналируется.
         }
         catch (Exception ex)
         {
             WriteAppEvent(
-                AppEventIds.PendingArgsDirectoryFailed,
+                AppEventIds.PendingArgsParseFailed,
                 LogLevel.Error,
                 LogStatus.Failed,
-                "Нет доступа к каталогу отложенных аргументов",
+                "Не удалось разобрать отложенные аргументы",
                 ex,
                 new Dictionary<string, object?>(StringComparer.Ordinal)
                 {
                     ["Stage"] = "pending_args",
-                    ["ErrorCode"] = AppErrorCodes.PendingArgsDirectoryFailed
+                    ["ErrorCode"] = AppErrorCodes.PendingArgsParseFailed
                 });
         }
+    }
+
+    /// <summary>
+    /// Журналирует обработку отложенных аргументов, поднимает главное окно
+    /// и передаёт оболочке активацию с разобранными аргументами.
+    /// </summary>
+    /// <param name="script">Тег скрипта из отложенных аргументов либо null.</param>
+    /// <param name="filesList">Список файлов из отложенных аргументов.</param>
+    private static void ActivateShellWithPendingArgs(string? script, List<string> filesList)
+    {
+        WriteAppEvent(
+            AppEventIds.PendingArgsProcessed,
+            LogLevel.Info,
+            LogStatus.Succeeded,
+            "Отложенные аргументы обработаны",
+            null,
+            new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["Count"] = filesList.Count,
+                ["Reason"] = string.IsNullOrEmpty(script) ? "files-only" : "script-and-files"
+            });
+        BringMainWindowToFront();
+        if (!string.IsNullOrEmpty(script) || filesList.Count > 0)
+        {
+            WeakReferenceMessenger.Default.Send(new ShellActivationMessage(script, filesList));
+        }
+    }
+
+    /// <summary>
+    /// Журналирует сбой доступа к каталогу отложенных аргументов.
+    /// </summary>
+    /// <param name="exception">Перехваченное исключение.</param>
+    private static void WritePendingArgsDirectoryFailed(Exception exception)
+    {
+        WriteAppEvent(
+            AppEventIds.PendingArgsDirectoryFailed,
+            LogLevel.Error,
+            LogStatus.Failed,
+            "Нет доступа к каталогу отложенных аргументов",
+            exception,
+            new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["Stage"] = "pending_args",
+                ["ErrorCode"] = AppErrorCodes.PendingArgsDirectoryFailed
+            });
     }
 
     /// <summary>

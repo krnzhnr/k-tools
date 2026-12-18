@@ -597,186 +597,38 @@ public sealed class VideoEncodingScript : AbstractScript
             return tempDirFailure;
         }
 
-        string? tempSubFile = null;
+        return await EncodeWithWorkDirectoryAsync(
+            filePath, settings, outputPath, progressCallback, fileIndex, totalCount, context, structure, tempDir, results);
+    }
+
+    /// <summary>
+    /// Выполняет этапы кодирования во временном каталоге и гарантированно убирает его за собой.
+    /// </summary>
+    private async Task<ExecutionResult> EncodeWithWorkDirectoryAsync(
+        string filePath,
+        Dictionary<string, object> settings,
+        string? outputPath,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context,
+        MediaStructure structure,
+        string tempDir,
+        List<string> results)
+    {
         string tempFontsDir = Path.Combine(tempDir, "fonts");
         Directory.CreateDirectory(tempFontsDir);
-        bool? resultSucceeded = null;
-        string? resultOutputFile = null;
-        bool sourceReplaced = false;
-        bool replaceSourceRequested = false;
 
+        (ExecutionResult? EarlyResult, bool ReplaceRequested, bool SourceReplaced, bool? ResultSucceeded, string? ResultOutputFile) outcome;
         try
         {
-            // 3. Извлечение шрифтов (вложений)
-            await ExtractFontsAsync(
-                filePath,
-                structure,
-                tempFontsDir,
-                fileIndex,
-                totalCount,
-                progressCallback);
-
-            // 4. Поиск и извлечение субтитров для вшивания (burn-in)
-            bool burnInSubtitles = GetSettingValue(settings, "burn_in_subtitles", true);
-            if (burnInSubtitles)
-            {
-                MediaTrack? targetSubTrack = await SelectSubtitleTrackAsync(
-                    filePath,
-                    structure,
-                    settings,
-                    fileIndex,
-                    totalCount,
-                    progressCallback);
-
-                if (targetSubTrack != null)
-                {
-                    tempSubFile = await ExtractBurnInSubtitlesAsync(
-                        filePath,
-                        structure,
-                        settings,
-                        tempDir,
-                        targetSubTrack,
-                        fileIndex,
-                        totalCount,
-                        progressCallback);
-                }
-            }
-
-            // 5. Поиск аудиодорожки на основе языковых приоритетов
-            int relAudioIdx = SelectAudioTrackIndex(settings, structure);
-
-            // 6. Вычисляем выходные пути
-            (string finalOutputFile, string containerExt) = ResolveFinalOutputPath(filePath, outputPath, settings);
-
-            // Объявляем finalOutputFile на уровне выше, чтобы она была доступна в catch блоке
-            _finalOutputFileForCleanup = finalOutputFile;
-
-            bool overwrite = _settingsManager.GetSetting("General", "OverwriteExisting", false);
-            if (File.Exists(finalOutputFile) && !overwrite)
-            {
-                string skipExist = $"⏭ ПРОПУСК (файл существует): {Path.GetFileName(finalOutputFile)}";
-                _logService.Write("script.video_encoding.output_exists", LogLevel.Info, LogStatus.Skipped, skipExist, source: Name, properties: LogProps.Create("OutputName", LogProps.FileName(finalOutputFile)).With("ArtifactExists", true));
-                progressCallback(fileIndex, totalCount, $"Пропущен (существует): {Path.GetFileName(finalOutputFile)}", 100.0);
-                results.Add(skipExist);
-                return ExecutionResult.Skipped(
-                    context,
-                    results,
-                    errorCode: "output-exists",
-                    outputFile: finalOutputFile,
-                    outputExists: true);
-            }
-
-            // 7. Сборка параметров FFmpeg
-            var ffmpegArgs = new List<string>();
-
-            // А) Видеопараметры
-            var (encoderInstance, encoderContext) = ResolveVideoEncoder(settings, containerExt);
-            var encoderArgs = encoderInstance.BuildEncoderArguments(settings, encoderContext);
-            ffmpegArgs.AddRange(encoderArgs);
-
-            // Б) Аудиопараметры
-            AddAudioArguments(ffmpegArgs, settings);
-
-            // В) Видеофильтры (Hardsub приоритет 0, AutoCrop приоритет 10, AutoScale приоритет 20)
-            List<string> videoFilters = await BuildVideoFiltersAsync(
-                filePath,
-                settings,
-                structure,
-                tempSubFile,
-                tempFontsDir,
-                burnInSubtitles,
-                fileIndex,
-                totalCount,
-                progressCallback);
-
-            if (videoFilters.Count > 0)
-            {
-                ffmpegArgs.Add("-vf");
-                ffmpegArgs.Add(string.Join(",", videoFilters));
-            }
-
-            // ГПУ-конвертация пиксельного формата (например, 8→10 бит через scale_cuda)
-            (bool gpuFormatUsed, string? gpuFormatFilter) = ApplyGpuFormatConversion(
-                ffmpegArgs,
-                videoFilters,
-                settings,
-                encoderInstance,
-                encoderContext);
-
-            // Г) Маппинг и общие флаги
-            AddMappingAndContainerArguments(
-                ffmpegArgs,
-                relAudioIdx,
-                containerExt,
-                settings,
-                encoderInstance,
-                encoderContext);
-
-            // 8. Запуск процесса кодирования
-            ProcessResult? success = await RunEncoderAsync(
-                filePath,
-                finalOutputFile,
-                ffmpegArgs,
-                overwrite,
-                structure,
-                gpuFormatUsed,
-                gpuFormatFilter,
-                encoderInstance,
-                encoderContext,
-                progressCallback,
-                fileIndex,
-                totalCount);
-
-            resultSucceeded = success?.IsSuccess == true;
-            resultOutputFile = finalOutputFile;
-
-            // 9. Обработка результатов
-            if (IsCancelled)
-            {
-                await CleanupFailedOutputFileAsync(finalOutputFile);
-                string cancelMsg = $"⚠ Обработка отменена пользователем: {Path.GetFileName(finalOutputFile)}";
-                _logService.Write("script.video_encoding.cancelled", LogLevel.Info, LogStatus.Cancelled, cancelMsg, source: Name, properties: LogProps.Create("Reason", "UserRequested").With("CleanupState", "NotStarted"));
-                results.Add(cancelMsg);
-                return ExecutionResult.Cancelled(
-                    context,
-                    results,
-                    errorCode: "cancelled",
-                    outputFile: finalOutputFile,
-                    outputExists: File.Exists(finalOutputFile),
-                    cleanupState: CleanupState.Completed);
-            }
-
-            (replaceSourceRequested, sourceReplaced) = await HandleEncodingOutcomeAsync(
-                filePath,
-                finalOutputFile,
-                settings,
-                outputPath,
-                success,
-                progressCallback,
-                fileIndex,
-                totalCount,
-                results);
+            outcome = await RunEncodingStagesAsync(
+                filePath, settings, outputPath, progressCallback, fileIndex, totalCount, context,
+                structure, tempDir, tempFontsDir, results);
         }
         catch (Exception ex)
         {
-            if (!string.IsNullOrEmpty(_finalOutputFileForCleanup))
-            {
-                await CleanupFailedOutputFileAsync(_finalOutputFileForCleanup);
-            }
-            // Ошибка конфигурации (например, Lossless + AV1) не лечится повтором:
-            // InvalidOperationException из валидации кодеков помечаем как неповторяемую.
-            bool retryable = ex is not InvalidOperationException;
-            string runErr = $"❌ Критическая ошибка при кодировании видео для '{Path.GetFileName(filePath)}'";
-            _logService.Write("script.video_encoding.failed", LogLevel.Error, LogStatus.Failed, $"Кодирование видео '{LogProps.FileName(filePath)}' не выполнено", ex, Name, properties: LogProps.Create("ErrorCode", "VIDEO_ENCODING_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", retryable));
-            results.Add(runErr);
-            return ExecutionResult.FromException(
-                context,
-                ex,
-                results,
-                errorCode: "video-encoding-exception",
-                outputFile: _finalOutputFileForCleanup,
-                outputExists: !string.IsNullOrEmpty(_finalOutputFileForCleanup) && File.Exists(_finalOutputFileForCleanup),
-                cleanupState: CleanupState.Completed);
+            return await BuildEncodingFailureResultAsync(filePath, results, context, ex);
         }
         finally
         {
@@ -785,16 +637,281 @@ public sealed class VideoEncodingScript : AbstractScript
             DeleteWorkDirectory(tempDir);
         }
 
+        if (outcome.EarlyResult is not null)
+        {
+            return outcome.EarlyResult;
+        }
+
         return BuildFinalOutcome(
             filePath,
             outputPath,
             settings,
             results,
             context,
-            sourceReplaced,
-            replaceSourceRequested,
-            resultSucceeded,
-            resultOutputFile);
+            outcome.SourceReplaced,
+            outcome.ReplaceRequested,
+            outcome.ResultSucceeded,
+            outcome.ResultOutputFile);
+    }
+
+    /// <summary>
+    /// Выполняет смысловые этапы кодирования: извлечение ресурсов, расчёт путей, сборку аргументов и запуск энкодера.
+    /// </summary>
+    private async Task<(
+        ExecutionResult? EarlyResult,
+        bool ReplaceRequested,
+        bool SourceReplaced,
+        bool? ResultSucceeded,
+        string? ResultOutputFile)> RunEncodingStagesAsync(
+        string filePath,
+        Dictionary<string, object> settings,
+        string? outputPath,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context,
+        MediaStructure structure,
+        string tempDir,
+        string tempFontsDir,
+        List<string> results)
+    {
+        // 3. Извлечение шрифтов (вложений)
+        await ExtractFontsAsync(filePath, structure, tempFontsDir, fileIndex, totalCount, progressCallback);
+
+        // 4. Поиск и извлечение субтитров для вшивания (burn-in)
+        (bool burnInSubtitles, string? tempSubFile) = await PrepareBurnInSubtitlesAsync(
+            filePath, structure, settings, tempDir, fileIndex, totalCount, progressCallback);
+
+        // 5. Поиск аудиодорожки на основе языковых приоритетов
+        int relAudioIdx = SelectAudioTrackIndex(settings, structure);
+
+        // 6. Вычисляем выходные пути
+        (string finalOutputFile, string containerExt, bool overwrite, ExecutionResult? skippedResult) = ResolveEncodingOutput(
+            filePath, outputPath, settings, context, results, progressCallback, fileIndex, totalCount);
+        if (skippedResult is not null)
+        {
+            return (skippedResult, false, false, null, null);
+        }
+
+        // 7. Сборка параметров FFmpeg
+        (List<string> ffmpegArgs, bool gpuFormatUsed, string? gpuFormatFilter, IVideoEncoder encoderInstance, KTools_App.Encoders.EncoderSharedContext encoderContext) = await BuildEncodingArgumentsAsync(
+            filePath, settings, structure, tempSubFile, tempFontsDir, burnInSubtitles, relAudioIdx, containerExt, fileIndex, totalCount, progressCallback);
+
+        // 8. Запуск процесса кодирования
+        ProcessResult? success = await RunEncoderAsync(
+            filePath, finalOutputFile, ffmpegArgs, overwrite, structure, gpuFormatUsed, gpuFormatFilter,
+            encoderInstance, encoderContext, progressCallback, fileIndex, totalCount);
+
+        bool? resultSucceeded = success?.IsSuccess == true;
+        string? resultOutputFile = finalOutputFile;
+
+        // 9. Обработка результатов
+        if (IsCancelled)
+        {
+            ExecutionResult cancelledResult = await BuildCancelledEncodingResultAsync(finalOutputFile, results, context);
+            return (cancelledResult, false, false, resultSucceeded, resultOutputFile);
+        }
+
+        (bool replaceSourceRequested, bool sourceReplaced) = await HandleEncodingOutcomeAsync(
+            filePath, finalOutputFile, settings, outputPath, success, progressCallback, fileIndex, totalCount, results);
+
+        return (null, replaceSourceRequested, sourceReplaced, resultSucceeded, resultOutputFile);
+    }
+
+    /// <summary>
+    /// Ищет дорожку субтитров для вшивания и извлекает её во временный каталог.
+    /// </summary>
+    private async Task<(bool BurnInSubtitles, string? TempSubFile)> PrepareBurnInSubtitlesAsync(
+        string filePath,
+        MediaStructure structure,
+        Dictionary<string, object> settings,
+        string tempDir,
+        int fileIndex,
+        int totalCount,
+        ScriptProgressCallback progressCallback)
+    {
+        string? tempSubFile = null;
+        bool burnInSubtitles = GetSettingValue(settings, "burn_in_subtitles", true);
+        if (burnInSubtitles)
+        {
+            MediaTrack? targetSubTrack = await SelectSubtitleTrackAsync(
+                filePath,
+                structure,
+                settings,
+                fileIndex,
+                totalCount,
+                progressCallback);
+
+            if (targetSubTrack != null)
+            {
+                tempSubFile = await ExtractBurnInSubtitlesAsync(
+                    filePath,
+                    structure,
+                    settings,
+                    tempDir,
+                    targetSubTrack,
+                    fileIndex,
+                    totalCount,
+                    progressCallback);
+            }
+        }
+
+        return (burnInSubtitles, tempSubFile);
+    }
+
+    /// <summary>
+    /// Вычисляет выходные пути и проверяет, не существует ли уже готовый результат.
+    /// </summary>
+    private (string FinalOutputFile, string ContainerExt, bool Overwrite, ExecutionResult? SkippedResult) ResolveEncodingOutput(
+        string filePath,
+        string? outputPath,
+        Dictionary<string, object> settings,
+        ExecutionContext context,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount)
+    {
+        (string finalOutputFile, string containerExt) = ResolveFinalOutputPath(filePath, outputPath, settings);
+
+        // Объявляем finalOutputFile на уровне выше, чтобы она была доступна в catch блоке
+        _finalOutputFileForCleanup = finalOutputFile;
+
+        bool overwrite = _settingsManager.GetSetting("General", "OverwriteExisting", false);
+        if (File.Exists(finalOutputFile) && !overwrite)
+        {
+            string skipExist = $"⏭ ПРОПУСК (файл существует): {Path.GetFileName(finalOutputFile)}";
+            _logService.Write("script.video_encoding.output_exists", LogLevel.Info, LogStatus.Skipped, skipExist, source: Name, properties: LogProps.Create("OutputName", LogProps.FileName(finalOutputFile)).With("ArtifactExists", true));
+            progressCallback(fileIndex, totalCount, $"Пропущен (существует): {Path.GetFileName(finalOutputFile)}", 100.0);
+            results.Add(skipExist);
+            return (finalOutputFile, containerExt, overwrite, ExecutionResult.Skipped(
+                context,
+                results,
+                errorCode: "output-exists",
+                outputFile: finalOutputFile,
+                outputExists: true));
+        }
+
+        return (finalOutputFile, containerExt, overwrite, null);
+    }
+
+    /// <summary>
+    /// Собирает аргументы FFmpeg: видео, аудио, фильтры, GPU-конвертацию, маппинг и контейнер.
+    /// </summary>
+    private async Task<(
+        List<string> FfmpegArgs,
+        bool GpuFormatUsed,
+        string? GpuFormatFilter,
+        IVideoEncoder EncoderInstance,
+        KTools_App.Encoders.EncoderSharedContext EncoderContext)> BuildEncodingArgumentsAsync(
+        string filePath,
+        Dictionary<string, object> settings,
+        MediaStructure structure,
+        string? tempSubFile,
+        string tempFontsDir,
+        bool burnInSubtitles,
+        int relAudioIdx,
+        string containerExt,
+        int fileIndex,
+        int totalCount,
+        ScriptProgressCallback progressCallback)
+    {
+        var ffmpegArgs = new List<string>();
+
+        // А) Видеопараметры
+        var (encoderInstance, encoderContext) = ResolveVideoEncoder(settings, containerExt);
+        var encoderArgs = encoderInstance.BuildEncoderArguments(settings, encoderContext);
+        ffmpegArgs.AddRange(encoderArgs);
+
+        // Б) Аудиопараметры
+        AddAudioArguments(ffmpegArgs, settings);
+
+        // В) Видеофильтры (Hardsub приоритет 0, AutoCrop приоритет 10, AutoScale приоритет 20)
+        List<string> videoFilters = await BuildVideoFiltersAsync(
+            filePath,
+            settings,
+            structure,
+            tempSubFile,
+            tempFontsDir,
+            burnInSubtitles,
+            fileIndex,
+            totalCount,
+            progressCallback);
+
+        if (videoFilters.Count > 0)
+        {
+            ffmpegArgs.Add("-vf");
+            ffmpegArgs.Add(string.Join(",", videoFilters));
+        }
+
+        // ГПУ-конвертация пиксельного формата (например, 8→10 бит через scale_cuda)
+        (bool gpuFormatUsed, string? gpuFormatFilter) = ApplyGpuFormatConversion(
+            ffmpegArgs,
+            videoFilters,
+            settings,
+            encoderInstance,
+            encoderContext);
+
+        // Г) Маппинг и общие флаги
+        AddMappingAndContainerArguments(
+            ffmpegArgs,
+            relAudioIdx,
+            containerExt,
+            settings,
+            encoderInstance,
+            encoderContext);
+
+        return (ffmpegArgs, gpuFormatUsed, gpuFormatFilter, encoderInstance, encoderContext);
+    }
+
+    /// <summary>
+    /// Удаляет незавершённый результат и формирует итог отмены кодирования пользователем.
+    /// </summary>
+    private async Task<ExecutionResult> BuildCancelledEncodingResultAsync(
+        string finalOutputFile,
+        List<string> results,
+        ExecutionContext context)
+    {
+        await CleanupFailedOutputFileAsync(finalOutputFile);
+        string cancelMsg = $"⚠ Обработка отменена пользователем: {Path.GetFileName(finalOutputFile)}";
+        _logService.Write("script.video_encoding.cancelled", LogLevel.Info, LogStatus.Cancelled, cancelMsg, source: Name, properties: LogProps.Create("Reason", "UserRequested").With("CleanupState", "NotStarted"));
+        results.Add(cancelMsg);
+        return ExecutionResult.Cancelled(
+            context,
+            results,
+            errorCode: "cancelled",
+            outputFile: finalOutputFile,
+            outputExists: File.Exists(finalOutputFile),
+            cleanupState: CleanupState.Completed);
+    }
+
+    /// <summary>
+    /// Убирает незавершённый результат и формирует итог критической ошибки кодирования.
+    /// </summary>
+    private async Task<ExecutionResult> BuildEncodingFailureResultAsync(
+        string filePath,
+        List<string> results,
+        ExecutionContext context,
+        Exception ex)
+    {
+        if (!string.IsNullOrEmpty(_finalOutputFileForCleanup))
+        {
+            await CleanupFailedOutputFileAsync(_finalOutputFileForCleanup);
+        }
+        // Ошибка конфигурации (например, Lossless + AV1) не лечится повтором:
+        // InvalidOperationException из валидации кодеков помечаем как неповторяемую.
+        bool retryable = ex is not InvalidOperationException;
+        string runErr = $"❌ Критическая ошибка при кодировании видео для '{Path.GetFileName(filePath)}'";
+        _logService.Write("script.video_encoding.failed", LogLevel.Error, LogStatus.Failed, $"Кодирование видео '{LogProps.FileName(filePath)}' не выполнено", ex, Name, properties: LogProps.Create("ErrorCode", "VIDEO_ENCODING_FAILED").With("InputName", LogProps.FileName(filePath)).With("Retryable", retryable));
+        results.Add(runErr);
+        return ExecutionResult.FromException(
+            context,
+            ex,
+            results,
+            errorCode: "video-encoding-exception",
+            outputFile: _finalOutputFileForCleanup,
+            outputExists: !string.IsNullOrEmpty(_finalOutputFileForCleanup) && File.Exists(_finalOutputFileForCleanup),
+            cleanupState: CleanupState.Completed);
     }
 
     /// <summary>
@@ -1960,6 +2077,62 @@ public sealed class VideoEncodingScript : AbstractScript
         int totalCount,
         CancellationToken cancellationToken)
     {
+        var detector = ReadCropDetectorSettings(settings);
+        var probeOffsets = BuildProbeOffsets(duration, detector.ProbePoints);
+
+        LogCropDetectorStarted(filePath, probeOffsets.Count, detector.CropMode);
+
+        var probe = await ProbeCropPointsAsync(
+            filePath,
+            probeOffsets,
+            detector,
+            srcW,
+            srcH,
+            progressCallback,
+            fileIndex,
+            totalCount,
+            cancellationToken);
+
+        if (probe.SuccessfulProbes > 0 && probe.MaxCropW > 0 && probe.MaxCropH > 0)
+        {
+            if (probe.FullScreenDetectedInPoint)
+            {
+                _logService.Write("crop.detector.fullscreen_detected", LogLevel.Warning, LogStatus.Skipped, $"В контрольной точке {probe.FullScreenTimestamp:F1} с обнаружен полнокадровый фрагмент, кадрирование отменено во избежание обрезки полезного видеоряда", source: Name, properties: LogProps.Create("ErrorCode", "FULLSCREEN_CONTENT").With("InputName", LogProps.FileName(filePath)).With("DurationMs", probe.FullScreenTimestamp * 1000d));
+                return new CropDetectionResult(false, 0, 0, null);
+            }
+
+            (int maxCropW, int maxCropH) = NormalizeCropDimensions(
+                probe.MaxCropW,
+                probe.MaxCropH,
+                detector.CropRound,
+                detector.Tolerance,
+                srcW,
+                srcH);
+
+            bool isResolutionChanged = true;
+            if (srcW > 0 && srcH > 0)
+            {
+                isResolutionChanged = maxCropW != srcW || maxCropH != srcH;
+            }
+
+            if (isResolutionChanged)
+            {
+                return BuildCropAppliedResult(filePath, maxCropW, maxCropH, srcW, srcH);
+            }
+
+            _logService.Write("crop.detector.not_required", LogLevel.Debug, LogStatus.Skipped, "Чёрные полосы не обнаружены или не требуют обрезки, разрешение сохранено", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Reason", "NoCropNeeded"));
+            return new CropDetectionResult(false, 0, 0, null);
+        }
+
+        _logService.Write("crop.detector.indeterminate", LogLevel.Warning, LogStatus.PartiallySucceeded, "Детектор чёрных полос не определил параметры кадрирования ни в одной контрольной точке, применены исходные", source: Name, properties: LogProps.Create("ErrorCode", "CROP_INDETERMINATE").With("InputName", LogProps.FileName(filePath)));
+        return new CropDetectionResult(false, 0, 0, null);
+    }
+
+    /// <summary>
+    /// Читает параметры детектора чёрных полос из словаря настроек.
+    /// </summary>
+    private (double CropLimit, int CropRound, string CropMode, int ProbeFrames, int SkipFrames, int ResetFrames, int ProbePoints, int Tolerance) ReadCropDetectorSettings(Dictionary<string, object> settings)
+    {
         double cropLimit = GetSettingValue(settings, "autocrop_limit", 0.094);
         int cropRound = GetSettingValue(settings, "autocrop_round", 16);
         string cropMode = GetSettingValue(settings, "autocrop_mode", "black");
@@ -1969,6 +2142,14 @@ public sealed class VideoEncodingScript : AbstractScript
         int probePoints = GetSettingValue(settings, "autocrop_probe_points", 3);
         int tolerance = GetSettingValue(settings, "autocrop_tolerance", 16);
 
+        return (cropLimit, cropRound, cropMode, probeFrames, skipFrames, resetFrames, probePoints, tolerance);
+    }
+
+    /// <summary>
+    /// Вычисляет метки времени контрольных точек зондирования чёрных полос.
+    /// </summary>
+    private static List<double> BuildProbeOffsets(double duration, int probePoints)
+    {
         var probeOffsets = new List<double>();
 
         if (duration <= 0 || duration < 5.0 || probePoints <= 1)
@@ -1984,8 +2165,31 @@ public sealed class VideoEncodingScript : AbstractScript
             }
         }
 
-        _logService.Write("crop.detector.started", LogLevel.Debug, LogStatus.Running, $"Запущен многоточечный детектор чёрных полос для '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Count", probeOffsets.Count).With("Mode", LogRedactor.CompactSafeToken(cropMode)));
+        return probeOffsets;
+    }
 
+    /// <summary>
+    /// Пишет в журнал событие запуска многоточечного детектора чёрных полос.
+    /// </summary>
+    private void LogCropDetectorStarted(string filePath, int probeCount, string cropMode)
+    {
+        _logService.Write("crop.detector.started", LogLevel.Debug, LogStatus.Running, $"Запущен многоточечный детектор чёрных полос для '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Count", probeCount).With("Mode", LogRedactor.CompactSafeToken(cropMode)));
+    }
+
+    /// <summary>
+    /// Зондирует контрольные точки и собирает максимальные найденные размеры области кадрирования.
+    /// </summary>
+    private async Task<(int MaxCropW, int MaxCropH, int SuccessfulProbes, bool FullScreenDetectedInPoint, double FullScreenTimestamp)> ProbeCropPointsAsync(
+        string filePath,
+        List<double> probeOffsets,
+        (double CropLimit, int CropRound, string CropMode, int ProbeFrames, int SkipFrames, int ResetFrames, int ProbePoints, int Tolerance) detector,
+        int srcW,
+        int srcH,
+        ScriptProgressCallback? progressCallback,
+        int fileIndex,
+        int totalCount,
+        CancellationToken cancellationToken)
+    {
         int maxCropW = 0;
         int maxCropH = 0;
         int successfulProbes = 0;
@@ -2000,12 +2204,12 @@ public sealed class VideoEncodingScript : AbstractScript
             string? pointCrop = await _ffmpegRunner.DetectCropAsync(
                 filePath,
                 skipSeconds: seekSec,
-                probeFrames: probeFrames,
-                limit: cropLimit,
-                round: cropRound,
-                skip: skipFrames,
-                reset: resetFrames,
-                mode: cropMode,
+                probeFrames: detector.ProbeFrames,
+                limit: detector.CropLimit,
+                round: detector.CropRound,
+                skip: detector.SkipFrames,
+                reset: detector.ResetFrames,
+                mode: detector.CropMode,
                 cancellationToken: cancellationToken
             );
 
@@ -2035,68 +2239,66 @@ public sealed class VideoEncodingScript : AbstractScript
             }
         }
 
-        if (successfulProbes > 0 && maxCropW > 0 && maxCropH > 0)
+        return (maxCropW, maxCropH, successfulProbes, fullScreenDetectedInPoint, fullScreenTimestamp);
+    }
+
+    /// <summary>
+    /// Приводит найденные размеры области кадрирования к сетке, чётности и допуску.
+    /// </summary>
+    private (int MaxCropW, int MaxCropH) NormalizeCropDimensions(
+        int maxCropW,
+        int maxCropH,
+        int cropRound,
+        int tolerance,
+        int srcW,
+        int srcH)
+    {
+        // 1. Выравнивание кратности cropRound вверх
+        if (cropRound > 1)
         {
-            if (fullScreenDetectedInPoint)
-            {
-                _logService.Write("crop.detector.fullscreen_detected", LogLevel.Warning, LogStatus.Skipped, $"В контрольной точке {fullScreenTimestamp:F1} с обнаружен полнокадровый фрагмент, кадрирование отменено во избежание обрезки полезного видеоряда", source: Name, properties: LogProps.Create("ErrorCode", "FULLSCREEN_CONTENT").With("InputName", LogProps.FileName(filePath)).With("DurationMs", fullScreenTimestamp * 1000d));
-                return new CropDetectionResult(false, 0, 0, null);
-            }
-
-            // 1. Выравнивание кратности cropRound вверх
-            if (cropRound > 1)
-            {
-                maxCropW = ((maxCropW + cropRound - 1) / cropRound) * cropRound;
-                maxCropH = ((maxCropH + cropRound - 1) / cropRound) * cropRound;
-            }
-
-            // 2. Гарантия четности для кодеков YUV420p
-            if (maxCropW % 2 != 0) maxCropW++;
-            if (maxCropH % 2 != 0) maxCropH++;
-
-            if (srcW > 0 && maxCropW > srcW) maxCropW = srcW;
-            if (srcH > 0 && maxCropH > srcH) maxCropH = srcH;
-
-            // 3. Фильтр допуска (Tolerance): отмена микрообрезки
-            int diffW = srcW - maxCropW;
-            if (srcW > 0 && diffW > 0 && diffW <= tolerance)
-            {
-                _logService.Write("crop.diff.dimension_reset", LogLevel.Debug, LogStatus.Changed, $"Разница по ширине {diffW} px не превышает порог допуска {tolerance} px, ширина сброшена в исходные {srcW} px", source: Name, properties: LogProps.Create("Resolution", $"{srcW} px").With("Count", tolerance));
-                maxCropW = srcW;
-            }
-
-            int diffH = srcH - maxCropH;
-            if (srcH > 0 && diffH > 0 && diffH <= tolerance)
-            {
-                _logService.Write("crop.diff.dimension_reset", LogLevel.Debug, LogStatus.Changed, $"Разница по высоте {diffH} px не превышает порог допуска {tolerance} px, высота сброшена в исходные {srcH} px", source: Name, properties: LogProps.Create("Resolution", $"{srcH} px").With("Count", tolerance));
-                maxCropH = srcH;
-            }
-
-            bool isResolutionChanged = true;
-            if (srcW > 0 && srcH > 0)
-            {
-                isResolutionChanged = maxCropW != srcW || maxCropH != srcH;
-            }
-
-            if (isResolutionChanged)
-            {
-                // 4. Симметричное центрирование координат
-                int cropX = srcW > maxCropW ? (srcW - maxCropW) / 2 : 0;
-                int cropY = srcH > maxCropH ? (srcH - maxCropH) / 2 : 0;
-                cropX = (cropX / 2) * 2;
-                cropY = (cropY / 2) * 2;
-
-                string finalCrop = $"{maxCropW}:{maxCropH}:{cropX}:{cropY}";
-                _logService.Write("crop.detector.completed", LogLevel.Info, LogStatus.Succeeded, $"Кадрирование применено, итоговые параметры: {finalCrop}", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Resolution", finalCrop.ToString()).With("Verified", true));
-                return new CropDetectionResult(true, maxCropW, maxCropH, $"crop={finalCrop}");
-            }
-
-            _logService.Write("crop.detector.not_required", LogLevel.Debug, LogStatus.Skipped, "Чёрные полосы не обнаружены или не требуют обрезки, разрешение сохранено", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Reason", "NoCropNeeded"));
-            return new CropDetectionResult(false, 0, 0, null);
+            maxCropW = ((maxCropW + cropRound - 1) / cropRound) * cropRound;
+            maxCropH = ((maxCropH + cropRound - 1) / cropRound) * cropRound;
         }
 
-        _logService.Write("crop.detector.indeterminate", LogLevel.Warning, LogStatus.PartiallySucceeded, "Детектор чёрных полос не определил параметры кадрирования ни в одной контрольной точке, применены исходные", source: Name, properties: LogProps.Create("ErrorCode", "CROP_INDETERMINATE").With("InputName", LogProps.FileName(filePath)));
-        return new CropDetectionResult(false, 0, 0, null);
+        // 2. Гарантия четности для кодеков YUV420p
+        if (maxCropW % 2 != 0) maxCropW++;
+        if (maxCropH % 2 != 0) maxCropH++;
+
+        if (srcW > 0 && maxCropW > srcW) maxCropW = srcW;
+        if (srcH > 0 && maxCropH > srcH) maxCropH = srcH;
+
+        // 3. Фильтр допуска (Tolerance): отмена микрообрезки
+        int diffW = srcW - maxCropW;
+        if (srcW > 0 && diffW > 0 && diffW <= tolerance)
+        {
+            _logService.Write("crop.diff.dimension_reset", LogLevel.Debug, LogStatus.Changed, $"Разница по ширине {diffW} px не превышает порог допуска {tolerance} px, ширина сброшена в исходные {srcW} px", source: Name, properties: LogProps.Create("Resolution", $"{srcW} px").With("Count", tolerance));
+            maxCropW = srcW;
+        }
+
+        int diffH = srcH - maxCropH;
+        if (srcH > 0 && diffH > 0 && diffH <= tolerance)
+        {
+            _logService.Write("crop.diff.dimension_reset", LogLevel.Debug, LogStatus.Changed, $"Разница по высоте {diffH} px не превышает порог допуска {tolerance} px, высота сброшена в исходные {srcH} px", source: Name, properties: LogProps.Create("Resolution", $"{srcH} px").With("Count", tolerance));
+            maxCropH = srcH;
+        }
+
+        return (maxCropW, maxCropH);
+    }
+
+    /// <summary>
+    /// Центрирует область кадрирования, пишет итоговое событие и возвращает применённый фильтр.
+    /// </summary>
+    private CropDetectionResult BuildCropAppliedResult(string filePath, int maxCropW, int maxCropH, int srcW, int srcH)
+    {
+        // 4. Симметричное центрирование координат
+        int cropX = srcW > maxCropW ? (srcW - maxCropW) / 2 : 0;
+        int cropY = srcH > maxCropH ? (srcH - maxCropH) / 2 : 0;
+        cropX = (cropX / 2) * 2;
+        cropY = (cropY / 2) * 2;
+
+        string finalCrop = $"{maxCropW}:{maxCropH}:{cropX}:{cropY}";
+        _logService.Write("crop.detector.completed", LogLevel.Info, LogStatus.Succeeded, $"Кадрирование применено, итоговые параметры: {finalCrop}", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Resolution", finalCrop.ToString()).With("Verified", true));
+        return new CropDetectionResult(true, maxCropW, maxCropH, $"crop={finalCrop}");
     }
 
     /// <summary>
@@ -2398,6 +2600,40 @@ public sealed class VideoEncodingScript : AbstractScript
             return;
         }
 
+        List<FileQueueItem>? items = SnapshotPreviewQueue();
+        if (items == null)
+        {
+            return;
+        }
+
+        string group = ResolvePreviewSettingsGroup();
+        Dictionary<string, object> live = LoadLivePreviewSettings(group);
+
+        bool cropOn = GetPreviewBool(live, "autocrop_enabled", false);
+        bool resizeOn = GetPreviewBool(live, "resize_enabled", false);
+
+        if (!cropOn && !resizeOn)
+        {
+            ClearPreviewBadges(items);
+            return;
+        }
+
+        string fingerprint = SyncPreviewCacheFingerprint(live);
+
+        int? changedCount = await RefreshPreviewBadgesAsync(items, live, fingerprint, cropOn, resizeOn, token).ConfigureAwait(false);
+        if (changedCount == null)
+        {
+            return;
+        }
+
+        LogPreviewBadgesUpdated(changedCount.Value);
+    }
+
+    /// <summary>
+    /// Снимает копию очереди файлов для фонового пересчёта превью; null — пересчитывать нечего.
+    /// </summary>
+    private List<FileQueueItem>? SnapshotPreviewQueue()
+    {
         List<FileQueueItem> items;
         try
         {
@@ -2405,14 +2641,22 @@ public sealed class VideoEncodingScript : AbstractScript
         }
         catch
         {
-            return;
+            return null;
         }
 
         if (items.Count == 0)
         {
-            return;
+            return null;
         }
 
+        return items;
+    }
+
+    /// <summary>
+    /// Определяет имя группы настроек скрипта, из которой читаются живые параметры превью.
+    /// </summary>
+    private string ResolvePreviewSettingsGroup()
+    {
         string group = Name;
         try
         {
@@ -2427,6 +2671,14 @@ public sealed class VideoEncodingScript : AbstractScript
             group = Name;
         }
 
+        return group;
+    }
+
+    /// <summary>
+    /// Читает текущие настройки группы для расчёта превью; при сбое возвращает пустой набор.
+    /// </summary>
+    private Dictionary<string, object> LoadLivePreviewSettings(string group)
+    {
         Dictionary<string, object> live;
         try
         {
@@ -2438,25 +2690,32 @@ public sealed class VideoEncodingScript : AbstractScript
             live = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         }
 
-        bool cropOn = GetPreviewBool(live, "autocrop_enabled", false);
-        bool resizeOn = GetPreviewBool(live, "resize_enabled", false);
+        return live;
+    }
 
-        if (!cropOn && !resizeOn)
+    /// <summary>
+    /// Сбрасывает превью-бейджи, когда и авто-кроп, и изменение размера выключены.
+    /// </summary>
+    private void ClearPreviewBadges(List<FileQueueItem> items)
+    {
+        int cleared = 0;
+        foreach (var item in items)
         {
-            int cleared = 0;
-            foreach (var item in items)
+            if (item.CropBadgeText != null)
             {
-                if (item.CropBadgeText != null)
-                {
-                    item.CropBadgeText = null;
-                    cleared++;
-                }
+                item.CropBadgeText = null;
+                cleared++;
             }
-
-            LogPreviewBadgesUpdated(cleared);
-            return;
         }
 
+        LogPreviewBadgesUpdated(cleared);
+    }
+
+    /// <summary>
+    /// Сверяет отпечаток настроек с прошлым проходом и при изменении сбрасывает кэш кропа.
+    /// </summary>
+    private string SyncPreviewCacheFingerprint(Dictionary<string, object> live)
+    {
         string fingerprint = BuildCropFingerprint(live);
         lock (_previewLock)
         {
@@ -2467,114 +2726,39 @@ public sealed class VideoEncodingScript : AbstractScript
             }
         }
 
+        return fingerprint;
+    }
+
+    /// <summary>
+    /// Пересчитывает бейджи по очереди: строго по одному файлу с паузой между ними.
+    /// Возвращает число изменённых бейджей; null — проход прерван остановкой или отменой.
+    /// </summary>
+    private async Task<int?> RefreshPreviewBadgesAsync(
+        List<FileQueueItem> items,
+        Dictionary<string, object> live,
+        string fingerprint,
+        bool cropOn,
+        bool resizeOn,
+        CancellationToken token)
+    {
         int changedCount = 0;
         foreach (var item in items)
         {
             token.ThrowIfCancellationRequested();
             if (IsCancelled || IsProcessing || _isExecuting)
             {
-                return;
+                return null;
             }
 
-            string path = item.FilePath;
-            if (string.IsNullOrWhiteSpace(path))
+            (bool skipped, bool badgeUpdated) = await RefreshPreviewItemAsync(
+                item, live, fingerprint, cropOn, resizeOn, token).ConfigureAwait(false);
+            if (skipped)
             {
                 continue;
             }
 
-            bool exists;
-            try
+            if (badgeUpdated)
             {
-                exists = File.Exists(path);
-            }
-            catch
-            {
-                continue;
-            }
-
-            if (!exists)
-            {
-                continue;
-            }
-
-            int srcW = 0;
-            int srcH = 0;
-            string srcRes = "";
-            double duration = 0;
-            MediaStructure? known = item.MediaInfo;
-            if (known != null)
-            {
-                var knownVideo = known.GetVideoTracks().FirstOrDefault();
-                if (knownVideo != null && TryParseResolution(knownVideo.Resolution, out srcW, out srcH))
-                {
-                    srcRes = knownVideo.Resolution ?? "";
-                    duration = known.Duration;
-                }
-            }
-
-            if (srcW <= 0 || srcH <= 0)
-            {
-                MediaStructure? probed = null;
-                try
-                {
-                    probed = await _mediaProbeService.ProbeAsync(path, token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch
-                {
-                    continue;
-                }
-
-                var probedVideo = probed?.GetVideoTracks().FirstOrDefault();
-                if (probedVideo == null || !TryParseResolution(probedVideo.Resolution, out srcW, out srcH))
-                {
-                    continue;
-                }
-
-                srcRes = probedVideo.Resolution ?? "";
-                duration = probed?.Duration ?? 0;
-            }
-
-            int baseW = srcW;
-            int baseH = srcH;
-            string? cropPart = null;
-            if (cropOn)
-            {
-                if (!TryGetCachedCrop(path, fingerprint, out CropPreviewEntry? cached) || cached == null)
-                {
-                    CropDetectionResult detected;
-                    try
-                    {
-                        detected = await DetectCropMultiPointAsync(path, live, srcW, srcH, duration, null, 0, 0, token).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        throw;
-                    }
-                    catch
-                    {
-                        continue;
-                    }
-
-                    StoreCropCache(path, fingerprint, detected);
-                    cached = new CropPreviewEntry { Applied = detected.Applied, Width = detected.Width, Height = detected.Height };
-                }
-
-                if (cached.Applied && cached.Width > 0 && cached.Height > 0)
-                {
-                    baseW = cached.Width;
-                    baseH = cached.Height;
-                    cropPart = $"{cached.Width}x{cached.Height}";
-                }
-            }
-
-            string? badge = BuildPreviewBadge(srcRes, cropPart, baseW, baseH, live, resizeOn);
-            if (!string.Equals(item.CropBadgeText, badge, StringComparison.Ordinal))
-            {
-                item.CropBadgeText = badge;
                 changedCount++;
             }
 
@@ -2584,11 +2768,168 @@ public sealed class VideoEncodingScript : AbstractScript
             }
             catch (OperationCanceledException)
             {
-                return;
+                return null;
             }
         }
 
-        LogPreviewBadgesUpdated(changedCount);
+        return changedCount;
+    }
+
+    /// <summary>
+    /// Пересчитывает превью одного файла: исходное разрешение, кроп при включённом авто-кропе, текст бейджа.
+    /// Skipped — файл пропускается целиком (нет пути, файла, структуры или сбой детекта кропа).
+    /// </summary>
+    private async Task<(bool Skipped, bool BadgeUpdated)> RefreshPreviewItemAsync(
+        FileQueueItem item,
+        Dictionary<string, object> live,
+        string fingerprint,
+        bool cropOn,
+        bool resizeOn,
+        CancellationToken token)
+    {
+        string path = item.FilePath;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return (true, false);
+        }
+
+        bool exists;
+        try
+        {
+            exists = File.Exists(path);
+        }
+        catch
+        {
+            return (true, false);
+        }
+
+        if (!exists)
+        {
+            return (true, false);
+        }
+
+        (bool sourceResolved, int srcW, int srcH, string srcRes, double duration) = await ResolvePreviewSourceAsync(item, path, token).ConfigureAwait(false);
+        if (!sourceResolved)
+        {
+            return (true, false);
+        }
+
+        (bool cropResolved, int baseW, int baseH, string? cropPart) = await ResolvePreviewCropAsync(
+            path, live, fingerprint, srcW, srcH, duration, cropOn, token).ConfigureAwait(false);
+        if (!cropResolved)
+        {
+            return (true, false);
+        }
+
+        string? badge = BuildPreviewBadge(srcRes, cropPart, baseW, baseH, live, resizeOn);
+        if (!string.Equals(item.CropBadgeText, badge, StringComparison.Ordinal))
+        {
+            item.CropBadgeText = badge;
+            return (false, true);
+        }
+
+        return (false, false);
+    }
+
+    /// <summary>
+    /// Берёт исходное разрешение и длительность файла из известной структуры, а при её отсутствии — тихим зондированием.
+    /// </summary>
+    private async Task<(bool Resolved, int SrcW, int SrcH, string SrcRes, double Duration)> ResolvePreviewSourceAsync(
+        FileQueueItem item,
+        string path,
+        CancellationToken token)
+    {
+        int srcW = 0;
+        int srcH = 0;
+        string srcRes = "";
+        double duration = 0;
+        MediaStructure? known = item.MediaInfo;
+        if (known != null)
+        {
+            var knownVideo = known.GetVideoTracks().FirstOrDefault();
+            if (knownVideo != null && TryParseResolution(knownVideo.Resolution, out srcW, out srcH))
+            {
+                srcRes = knownVideo.Resolution ?? "";
+                duration = known.Duration;
+            }
+        }
+
+        if (srcW <= 0 || srcH <= 0)
+        {
+            MediaStructure? probed = null;
+            try
+            {
+                probed = await _mediaProbeService.ProbeAsync(path, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return (false, 0, 0, "", 0);
+            }
+
+            var probedVideo = probed?.GetVideoTracks().FirstOrDefault();
+            if (probedVideo == null || !TryParseResolution(probedVideo.Resolution, out srcW, out srcH))
+            {
+                return (false, 0, 0, "", 0);
+            }
+
+            srcRes = probedVideo.Resolution ?? "";
+            duration = probed?.Duration ?? 0;
+        }
+
+        return (true, srcW, srcH, srcRes, duration);
+    }
+
+    /// <summary>
+    /// Применяет кроп к базовому разрешению: берёт результат из кэша или тихо детектит и кладёт в кэш.
+    /// </summary>
+    private async Task<(bool Resolved, int BaseW, int BaseH, string? CropPart)> ResolvePreviewCropAsync(
+        string path,
+        Dictionary<string, object> live,
+        string fingerprint,
+        int srcW,
+        int srcH,
+        double duration,
+        bool cropOn,
+        CancellationToken token)
+    {
+        int baseW = srcW;
+        int baseH = srcH;
+        string? cropPart = null;
+        if (cropOn)
+        {
+            if (!TryGetCachedCrop(path, fingerprint, out CropPreviewEntry? cached) || cached == null)
+            {
+                CropDetectionResult detected;
+                try
+                {
+                    detected = await DetectCropMultiPointAsync(path, live, srcW, srcH, duration, null, 0, 0, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    return (false, 0, 0, null);
+                }
+
+                StoreCropCache(path, fingerprint, detected);
+                cached = new CropPreviewEntry { Applied = detected.Applied, Width = detected.Width, Height = detected.Height };
+            }
+
+            if (cached.Applied && cached.Width > 0 && cached.Height > 0)
+            {
+                baseW = cached.Width;
+                baseH = cached.Height;
+                cropPart = $"{cached.Width}x{cached.Height}";
+            }
+        }
+
+        return (true, baseW, baseH, cropPart);
     }
 
     /// <summary>

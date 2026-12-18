@@ -256,18 +256,7 @@ public sealed class MediaProbeService : IMediaProbeService
 
         if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
         {
-            _logService.Write(
-                "media_probe.input_missing",
-                LogLevel.Error,
-                LogStatus.Failed,
-                "Файл для анализа не найден или путь пуст",
-                null,
-                "MediaProbeService",
-                properties: new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["ErrorCode"] = "input-missing",
-                    ["InputName"] = SafeFileName(filePath)
-                });
+            LogProbeInputMissing(filePath);
             return null;
         }
 
@@ -282,85 +271,7 @@ public sealed class MediaProbeService : IMediaProbeService
 
         try
         {
-            try
-            {
-                await semaphore.WaitAsync(probeToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                return null;
-            }
-
-            try
-            {
-                if (probeToken.IsCancellationRequested)
-                {
-                    return null;
-                }
-
-                string extension = Path.GetExtension(filePath).ToLowerInvariant();
-                _logService.Write("media.probe.started", LogLevel.Debug, LogStatus.Running, $"Начат фоновый анализ структуры файла '{LogProps.FileName(filePath)}'", source: SourceName, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
-
-                // Определяем, является ли файл MKV-контейнером
-                bool isMkv = extension == ".mkv" || extension == ".mka";
-                MediaStructure? result = isMkv
-                    ? await ProbeMkvAsync(filePath, probeToken).ConfigureAwait(false)
-                    : await ProbeGenericAsync(filePath, probeToken).ConfigureAwait(false);
-
-                // Если первичный метод анализа не смог извлечь длительность (например, сырые потоки DTS/AC3 в ffprobe),
-                // выполняем перекрестную проверку через mkvmerge --identify (и наоборот), так как mkvmerge считывает длительность сырых потоков
-                if (!probeToken.IsCancellationRequested && result != null && result.Duration <= 0)
-                {
-                    var altResult = isMkv
-                        ? await ProbeGenericAsync(filePath, probeToken).ConfigureAwait(false)
-                        : await ProbeMkvAsync(filePath, probeToken).ConfigureAwait(false);
-
-                    if (altResult != null && altResult.Duration > 0)
-                    {
-                        result.Duration = altResult.Duration;
-                        _logService.Write("media.duration.alternate_probe", LogLevel.Debug, LogStatus.Succeeded, $"Длительность для '{LogProps.FileName(filePath)}' уточнена альтернативным зондом", source: SourceName, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("DurationMs", result.Duration * 1000d).With("Tool", "ffprobe"));
-                    }
-                }
-
-                // Дополнительный ультранадежный фоллбэк: если длительность всё ещё не определена (сырые потоки AC3, EAC3, DTS, MP3 VBR без Xing),
-                // запускаем быстрый анализ через заголовочный вывод FFmpeg (Duration: HH:MM:SS.ms)
-                if (!probeToken.IsCancellationRequested && result != null && result.Duration <= 0)
-                {
-                    double ffmpegHeaderDuration = await _ffmpegRunner.ProbeDurationViaFfmpegAsync(filePath, probeToken).ConfigureAwait(false);
-                    if (ffmpegHeaderDuration > 0)
-                    {
-                        result.Duration = ffmpegHeaderDuration;
-                        _logService.Write("media.duration.header_probe", LogLevel.Debug, LogStatus.Succeeded, $"Длительность для '{LogProps.FileName(filePath)}' определена заголовочным зондом FFmpeg", source: SourceName, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("DurationMs", result.Duration * 1000d).With("Tool", "ffmpeg"));
-                    }
-                }
-
-                return probeToken.IsCancellationRequested ? null : result;
-            }
-            catch (OperationCanceledException)
-            {
-                return null;
-            }
-            catch (Exception ex)
-            {
-                _logService.Write(
-                    "media_probe.unexpected_failure",
-                    LogLevel.Error,
-                    LogStatus.Failed,
-                    "Непредвиденная ошибка при зондировании структуры файла",
-                    ex,
-                    "MediaProbeService",
-                    properties: new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        ["ErrorCode"] = "probe-failed",
-                        ["InputName"] = SafeFileName(filePath)
-                    });
-                return null;
-            }
-            finally
-            {
-                // Слот семафора освобождается при любом исходе, включая отмену (ишью #124).
-                semaphore.Release();
-            }
+            return await RunProbeWithSemaphoreAsync(semaphore, filePath, probeToken).ConfigureAwait(false);
         }
         finally
         {
@@ -368,6 +279,145 @@ public sealed class MediaProbeService : IMediaProbeService
             ((System.Collections.Generic.ICollection<System.Collections.Generic.KeyValuePair<string, CancellationTokenSource>>)_activeProbeSources).Remove(new System.Collections.Generic.KeyValuePair<string, CancellationTokenSource>(probeKey, linkedCts));
             linkedCts.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Ожидает слот ограничителя параллельности и выполняет зонд файла,
+    /// освобождая слот при любом исходе.
+    /// </summary>
+    private async Task<MediaStructure?> RunProbeWithSemaphoreAsync(System.Threading.SemaphoreSlim semaphore, string filePath, CancellationToken probeToken)
+    {
+        try
+        {
+            await semaphore.WaitAsync(probeToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+
+        try
+        {
+            if (probeToken.IsCancellationRequested)
+            {
+                return null;
+            }
+
+            return await ProbeMediaByContainerAsync(filePath, probeToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            LogUnexpectedProbeFailure(filePath, ex);
+            return null;
+        }
+        finally
+        {
+            // Слот семафора освобождается при любом исходе, включая отмену (ишью #124).
+            semaphore.Release();
+        }
+    }
+
+    /// <summary>
+    /// Выбирает стратегию анализа по расширению контейнера и уточняет длительность
+    /// альтернативным зондом и заголовочным выводом FFmpeg, если она не определена.
+    /// </summary>
+    private async Task<MediaStructure?> ProbeMediaByContainerAsync(string filePath, CancellationToken probeToken)
+    {
+        string extension = Path.GetExtension(filePath).ToLowerInvariant();
+        _logService.Write("media.probe.started", LogLevel.Debug, LogStatus.Running, $"Начат фоновый анализ структуры файла '{LogProps.FileName(filePath)}'", source: SourceName, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
+
+        // Определяем, является ли файл MKV-контейнером
+        bool isMkv = extension == ".mkv" || extension == ".mka";
+        MediaStructure? result = isMkv
+            ? await ProbeMkvAsync(filePath, probeToken).ConfigureAwait(false)
+            : await ProbeGenericAsync(filePath, probeToken).ConfigureAwait(false);
+
+        // Если первичный метод анализа не смог извлечь длительность (например, сырые потоки DTS/AC3 в ffprobe),
+        // выполняем перекрестную проверку через mkvmerge --identify (и наоборот), так как mkvmerge считывает длительность сырых потоков
+        if (!probeToken.IsCancellationRequested && result != null && result.Duration <= 0)
+        {
+            await RefineDurationWithAlternateProbeAsync(result, filePath, isMkv, probeToken).ConfigureAwait(false);
+        }
+
+        // Дополнительный ультранадежный фоллбэк: если длительность всё ещё не определена (сырые потоки AC3, EAC3, DTS, MP3 VBR без Xing),
+        // запускаем быстрый анализ через заголовочный вывод FFmpeg (Duration: HH:MM:SS.ms)
+        if (!probeToken.IsCancellationRequested && result != null && result.Duration <= 0)
+        {
+            await RefineDurationWithFfmpegHeaderAsync(result, filePath, probeToken).ConfigureAwait(false);
+        }
+
+        return probeToken.IsCancellationRequested ? null : result;
+    }
+
+    /// <summary>
+    /// Перекрестно уточняет длительность альтернативным зондом (ffprobe вместо mkvmerge и наоборот).
+    /// </summary>
+    private async Task RefineDurationWithAlternateProbeAsync(MediaStructure result, string filePath, bool isMkv, CancellationToken probeToken)
+    {
+        var altResult = isMkv
+            ? await ProbeGenericAsync(filePath, probeToken).ConfigureAwait(false)
+            : await ProbeMkvAsync(filePath, probeToken).ConfigureAwait(false);
+
+        if (altResult != null && altResult.Duration > 0)
+        {
+            result.Duration = altResult.Duration;
+            _logService.Write("media.duration.alternate_probe", LogLevel.Debug, LogStatus.Succeeded, $"Длительность для '{LogProps.FileName(filePath)}' уточнена альтернативным зондом", source: SourceName, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("DurationMs", result.Duration * 1000d).With("Tool", "ffprobe"));
+        }
+    }
+
+    /// <summary>
+    /// Уточняет длительность по заголовочному выводу FFmpeg (Duration: HH:MM:SS.ms).
+    /// </summary>
+    private async Task RefineDurationWithFfmpegHeaderAsync(MediaStructure result, string filePath, CancellationToken probeToken)
+    {
+        double ffmpegHeaderDuration = await _ffmpegRunner.ProbeDurationViaFfmpegAsync(filePath, probeToken).ConfigureAwait(false);
+        if (ffmpegHeaderDuration > 0)
+        {
+            result.Duration = ffmpegHeaderDuration;
+            _logService.Write("media.duration.header_probe", LogLevel.Debug, LogStatus.Succeeded, $"Длительность для '{LogProps.FileName(filePath)}' определена заголовочным зондом FFmpeg", source: SourceName, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("DurationMs", result.Duration * 1000d).With("Tool", "ffmpeg"));
+        }
+    }
+
+    /// <summary>
+    /// Журналирует отсутствие входного файла для зондирования.
+    /// </summary>
+    private void LogProbeInputMissing(string filePath)
+    {
+        _logService.Write(
+            "media_probe.input_missing",
+            LogLevel.Error,
+            LogStatus.Failed,
+            "Файл для анализа не найден или путь пуст",
+            null,
+            "MediaProbeService",
+            properties: new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["ErrorCode"] = "input-missing",
+                ["InputName"] = SafeFileName(filePath)
+            });
+    }
+
+    /// <summary>
+    /// Журналирует непредвиденную ошибку зондирования структуры файла.
+    /// </summary>
+    private void LogUnexpectedProbeFailure(string filePath, Exception ex)
+    {
+        _logService.Write(
+            "media_probe.unexpected_failure",
+            LogLevel.Error,
+            LogStatus.Failed,
+            "Непредвиденная ошибка при зондировании структуры файла",
+            ex,
+            "MediaProbeService",
+            properties: new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["ErrorCode"] = "probe-failed",
+                ["InputName"] = SafeFileName(filePath)
+            });
     }
 
     /// <summary>
@@ -389,18 +439,7 @@ public sealed class MediaProbeService : IMediaProbeService
         }
         if (jsonDoc == null)
         {
-            _logService.Write(
-                "media_probe.mkv_identify_failed",
-                LogLevel.Error,
-                LogStatus.Failed,
-                "Не удалось выполнить mkvmerge --identify для файла",
-                null,
-                "MediaProbeService",
-                properties: new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["ErrorCode"] = "identify-failed",
-                    ["InputName"] = SafeFileName(filePath)
-                });
+            LogMkvIdentifyFailed(filePath);
             return null;
         }
 
@@ -408,6 +447,71 @@ public sealed class MediaProbeService : IMediaProbeService
         var root = jsonDoc.RootElement;
 
         // 1. Извлекаем длительность контейнера (в наносекундах)
+        ParseMkvDuration(structure, root);
+
+        // 2. Парсим дорожки
+        ParseMkvTracks(structure, root);
+
+        // 3. Парсим встроенные вложения (attachments)
+        ParseMkvAttachments(structure, root);
+
+        // Обогащение частоты кадров MKV через ffprobe: avg/r/nb уточняют фолбэк из default_duration.
+        // При отмене пропускаем: лишний процесс ffprobe отменённому зонду не нужен (ишью #122).
+        if (!cancellationToken.IsCancellationRequested)
+        {
+            await EnrichFrameRateFromFfprobeAsync(structure, cancellationToken);
+        }
+
+        LogFrameRate(structure, "mkvmerge");
+
+        LogMkvProbeCompleted(structure, filePath);
+        return structure;
+    }
+
+    /// <summary>
+    /// Журналирует сбой mkvmerge --identify.
+    /// </summary>
+    private void LogMkvIdentifyFailed(string filePath)
+    {
+        _logService.Write(
+            "media_probe.mkv_identify_failed",
+            LogLevel.Error,
+            LogStatus.Failed,
+            "Не удалось выполнить mkvmerge --identify для файла",
+            null,
+            "MediaProbeService",
+            properties: new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["ErrorCode"] = "identify-failed",
+                ["InputName"] = SafeFileName(filePath)
+            });
+    }
+
+    /// <summary>
+    /// Журналирует успешное завершение анализа MKV.
+    /// </summary>
+    private void LogMkvProbeCompleted(MediaStructure structure, string filePath)
+    {
+        _logService.Write(
+            "media_probe.mkv_completed",
+            LogLevel.Info,
+            LogStatus.Succeeded,
+            $"Анализ MKV завершен: '{Path.GetFileName(filePath)}'",
+            null,
+            "MediaProbeService",
+            properties: new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["Count"] = structure.Tracks.Count,
+                ["Total"] = structure.Attachments.Count,
+                ["InputName"] = Path.GetFileName(filePath)
+            });
+    }
+
+    /// <summary>
+    /// Извлекает длительность MKV из контейнера, а при её отсутствии — из свойств дорожек mkvmerge.
+    /// </summary>
+    private static void ParseMkvDuration(MediaStructure structure, JsonElement root)
+    {
         if (root.TryGetProperty("container", out var containerProp) &&
             containerProp.TryGetProperty("properties", out var containerPropsProp) &&
             containerPropsProp.TryGetProperty("duration", out var durationProp))
@@ -454,8 +558,13 @@ public sealed class MediaProbeService : IMediaProbeService
                 }
             }
         }
+    }
 
-        // 2. Парсим дорожки
+    /// <summary>
+    /// Разбирает дорожки MKV из ответа mkvmerge --identify.
+    /// </summary>
+    private static void ParseMkvTracks(MediaStructure structure, JsonElement root)
+    {
         if (root.TryGetProperty("tracks", out var tracksProp) && tracksProp.ValueKind == JsonValueKind.Array)
         {
             foreach (var rawTrack in tracksProp.EnumerateArray())
@@ -479,84 +588,97 @@ public sealed class MediaProbeService : IMediaProbeService
 
                 if (rawTrack.TryGetProperty("properties", out var props))
                 {
-                    // Определяем и нормализуем язык
-                    string langRaw = "und";
-                    if (props.TryGetProperty("language_ietf", out var langIetf))
-                    {
-                        langRaw = langIetf.GetString() ?? "und";
-                    }
-                    else if (props.TryGetProperty("language", out var langIso))
-                    {
-                        langRaw = langIso.GetString() ?? "und";
-                    }
-                    track.Language = AppConstants.NormalizeLanguage(langRaw);
-
-                    // Извлекаем заголовок
-                    if (props.TryGetProperty("track_name", out var nameProp))
-                    {
-                        track.Name = nameProp.GetString() ?? string.Empty;
-                    }
-
-                    // Разрешение видео
-                    string resolution = string.Empty;
-                    if (props.TryGetProperty("display_dimensions", out var dispDim))
-                    {
-                        resolution = dispDim.GetString() ?? string.Empty;
-                    }
-                    else if (props.TryGetProperty("pixel_dimensions", out var pixDim))
-                    {
-                        resolution = pixDim.GetString() ?? string.Empty;
-                    }
-                    track.Resolution = resolution;
-
-                    // Аудиоканалы
-                    if (props.TryGetProperty("audio_channels", out var chanProp))
-                    {
-                        track.Channels = chanProp.GetInt32();
-                    }
-
-                    // Флаги disposition
-                    if (props.TryGetProperty("default_track", out var defProp))
-                    {
-                        track.IsDefault = defProp.GetBoolean();
-                    }
-                    if (props.TryGetProperty("forced_track", out var forceProp))
-                    {
-                        track.IsForced = forceProp.GetBoolean();
-                    }
-                    if (props.TryGetProperty("hearing_impaired_track", out var hearProp))
-                    {
-                        track.IsHearingImpaired = hearProp.GetBoolean();
-                    }
-                    if (props.TryGetProperty("commentary_track", out var commProp))
-                    {
-                        track.IsCommentary = commProp.GetBoolean();
-                    }
-                    if (props.TryGetProperty("flag_original", out var origProp))
-                    {
-                        track.IsOriginal = origProp.GetBoolean();
-                    }
-                    if (props.TryGetProperty("visual_impaired_track", out var visProp))
-                    {
-                        track.IsVisualImpaired = visProp.GetBoolean();
-                    }
-
-                    // Фолбэк FPS из default_duration mkvmerge (нс/кадр): FPS = 1e9 / default_duration.
-                    if (track.TrackType.Equals("video", StringComparison.OrdinalIgnoreCase) && !track.FrameRate.HasValue)
-                    {
-                        double? fallbackFps = TryParseDefaultDuration(props);
-                        if (fallbackFps.HasValue)
-                        {
-                            track.FrameRate = fallbackFps.Value;
-                        }
-                    }
+                    ApplyMkvTrackProperties(track, props);
                 }
 
                 structure.Tracks.Add(track);
             }
         }
+    }
 
-        // 3. Парсим встроенные вложения (attachments)
+    /// <summary>
+    /// Заполняет свойства дорожки MKV (язык, заголовок, разрешение, каналы, флаги) и фолбэк FPS.
+    /// </summary>
+    private static void ApplyMkvTrackProperties(MediaTrack track, JsonElement props)
+    {
+        // Определяем и нормализуем язык
+        string langRaw = "und";
+        if (props.TryGetProperty("language_ietf", out var langIetf))
+        {
+            langRaw = langIetf.GetString() ?? "und";
+        }
+        else if (props.TryGetProperty("language", out var langIso))
+        {
+            langRaw = langIso.GetString() ?? "und";
+        }
+        track.Language = AppConstants.NormalizeLanguage(langRaw);
+
+        // Извлекаем заголовок
+        if (props.TryGetProperty("track_name", out var nameProp))
+        {
+            track.Name = nameProp.GetString() ?? string.Empty;
+        }
+
+        // Разрешение видео
+        string resolution = string.Empty;
+        if (props.TryGetProperty("display_dimensions", out var dispDim))
+        {
+            resolution = dispDim.GetString() ?? string.Empty;
+        }
+        else if (props.TryGetProperty("pixel_dimensions", out var pixDim))
+        {
+            resolution = pixDim.GetString() ?? string.Empty;
+        }
+        track.Resolution = resolution;
+
+        // Аудиоканалы
+        if (props.TryGetProperty("audio_channels", out var chanProp))
+        {
+            track.Channels = chanProp.GetInt32();
+        }
+
+        // Флаги disposition
+        if (props.TryGetProperty("default_track", out var defProp))
+        {
+            track.IsDefault = defProp.GetBoolean();
+        }
+        if (props.TryGetProperty("forced_track", out var forceProp))
+        {
+            track.IsForced = forceProp.GetBoolean();
+        }
+        if (props.TryGetProperty("hearing_impaired_track", out var hearProp))
+        {
+            track.IsHearingImpaired = hearProp.GetBoolean();
+        }
+        if (props.TryGetProperty("commentary_track", out var commProp))
+        {
+            track.IsCommentary = commProp.GetBoolean();
+        }
+        if (props.TryGetProperty("flag_original", out var origProp))
+        {
+            track.IsOriginal = origProp.GetBoolean();
+        }
+        if (props.TryGetProperty("visual_impaired_track", out var visProp))
+        {
+            track.IsVisualImpaired = visProp.GetBoolean();
+        }
+
+        // Фолбэк FPS из default_duration mkvmerge (нс/кадр): FPS = 1e9 / default_duration.
+        if (track.TrackType.Equals("video", StringComparison.OrdinalIgnoreCase) && !track.FrameRate.HasValue)
+        {
+            double? fallbackFps = TryParseDefaultDuration(props);
+            if (fallbackFps.HasValue)
+            {
+                track.FrameRate = fallbackFps.Value;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Разбирает встроенные вложения (attachments) MKV из ответа mkvmerge --identify.
+    /// </summary>
+    private static void ParseMkvAttachments(MediaStructure structure, JsonElement root)
+    {
         if (root.TryGetProperty("attachments", out var attachsProp) && attachsProp.ValueKind == JsonValueKind.Array)
         {
             foreach (var rawAttach in attachsProp.EnumerateArray())
@@ -586,30 +708,6 @@ public sealed class MediaProbeService : IMediaProbeService
                 structure.Attachments.Add(attach);
             }
         }
-
-        // Обогащение частоты кадров MKV через ffprobe: avg/r/nb уточняют фолбэк из default_duration.
-        // При отмене пропускаем: лишний процесс ffprobe отменённому зонду не нужен (ишью #122).
-        if (!cancellationToken.IsCancellationRequested)
-        {
-            await EnrichFrameRateFromFfprobeAsync(structure, cancellationToken);
-        }
-
-        LogFrameRate(structure, "mkvmerge");
-
-        _logService.Write(
-            "media_probe.mkv_completed",
-            LogLevel.Info,
-            LogStatus.Succeeded,
-            $"Анализ MKV завершен: '{Path.GetFileName(filePath)}'",
-            null,
-            "MediaProbeService",
-            properties: new Dictionary<string, object?>(StringComparer.Ordinal)
-            {
-                ["Count"] = structure.Tracks.Count,
-                ["Total"] = structure.Attachments.Count,
-                ["InputName"] = Path.GetFileName(filePath)
-            });
-        return structure;
     }
 
     /// <summary>
@@ -619,30 +717,9 @@ public sealed class MediaProbeService : IMediaProbeService
     /// </summary>
     private async Task<MediaStructure?> ProbeGenericAsync(string filePath, CancellationToken cancellationToken)
     {
-        if (cancellationToken.IsCancellationRequested)
-        {
-            return null;
-        }
-
-        using var jsonDoc = await _ffmpegRunner.GetVideoInfoAsync(filePath, cancellationToken: cancellationToken);
-        if (cancellationToken.IsCancellationRequested)
-        {
-            return null;
-        }
+        using var jsonDoc = await GetFfprobeDocumentAsync(filePath, cancellationToken);
         if (jsonDoc == null)
         {
-            _logService.Write(
-                "media_probe.ffprobe_failed",
-                LogLevel.Error,
-                LogStatus.Failed,
-                "Не удалось выполнить ffprobe для файла",
-                null,
-                "MediaProbeService",
-                properties: new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["ErrorCode"] = "ffprobe-failed",
-                    ["InputName"] = SafeFileName(filePath)
-                });
             return null;
         }
 
@@ -650,6 +727,70 @@ public sealed class MediaProbeService : IMediaProbeService
         var root = jsonDoc.RootElement;
 
         // 1. Извлекаем длительность из формата
+        ParseGenericFormatDuration(structure, root);
+
+        // 2. Если длительность в формате отсутствует, ищем длительность в свойствах или тегах потоков streams
+        ParseGenericStreamsDuration(structure, root);
+
+        // 3. Парсим дорожки и вложения
+        ParseGenericStreams(structure, root);
+
+        LogFrameRate(structure, "ffprobe");
+
+        LogGenericProbeCompleted(structure, filePath);
+        return structure;
+    }
+
+    /// <summary>
+    /// Запрашивает у ffprobe сведения о файле с учётом отмены и журналирует сбой запуска.
+    /// Возвращает null при отмене или сбое; документ освобождает вызывающий код.
+    /// </summary>
+    private async Task<JsonDocument?> GetFfprobeDocumentAsync(string filePath, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+
+        var jsonDoc = await _ffmpegRunner.GetVideoInfoAsync(filePath, cancellationToken: cancellationToken);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            jsonDoc?.Dispose();
+            return null;
+        }
+        if (jsonDoc == null)
+        {
+            LogFfprobeFailed(filePath);
+            return null;
+        }
+
+        return jsonDoc;
+    }
+
+    /// <summary>
+    /// Журналирует сбой ffprobe.
+    /// </summary>
+    private void LogFfprobeFailed(string filePath)
+    {
+        _logService.Write(
+            "media_probe.ffprobe_failed",
+            LogLevel.Error,
+            LogStatus.Failed,
+            "Не удалось выполнить ffprobe для файла",
+            null,
+            "MediaProbeService",
+            properties: new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["ErrorCode"] = "ffprobe-failed",
+                ["InputName"] = SafeFileName(filePath)
+            });
+    }
+
+    /// <summary>
+    /// Извлекает длительность из секции format ответа ffprobe.
+    /// </summary>
+    private static void ParseGenericFormatDuration(MediaStructure structure, JsonElement root)
+    {
         if (root.TryGetProperty("format", out var formatProp))
         {
             if (formatProp.TryGetProperty("duration", out var durationProp))
@@ -668,8 +809,13 @@ public sealed class MediaProbeService : IMediaProbeService
                 }
             }
         }
+    }
 
-        // 2. Если длительность в формате отсутствует, ищем длительность в свойствах или тегах потоков streams
+    /// <summary>
+    /// Ищет длительность в свойствах или тегах потоков streams, если в формате её нет.
+    /// </summary>
+    private static void ParseGenericStreamsDuration(MediaStructure structure, JsonElement root)
+    {
         if (structure.Duration <= 0 && root.TryGetProperty("streams", out var streamsPropDuration) && streamsPropDuration.ValueKind == JsonValueKind.Array)
         {
             foreach (var stProp in streamsPropDuration.EnumerateArray())
@@ -714,8 +860,13 @@ public sealed class MediaProbeService : IMediaProbeService
                 }
             }
         }
+    }
 
-        // 3. Парсим дорожки и вложения
+    /// <summary>
+    /// Разбирает потоки ffprobe: вложения и дорожки видео, аудио, субтитров.
+    /// </summary>
+    private static void ParseGenericStreams(MediaStructure structure, JsonElement root)
+    {
         if (root.TryGetProperty("streams", out var streamsProp) && streamsProp.ValueKind == JsonValueKind.Array)
         {
             foreach (var stream in streamsProp.EnumerateArray())
@@ -729,25 +880,7 @@ public sealed class MediaProbeService : IMediaProbeService
                 // Вложения в ffprobe идут как отдельный тип потока "attachment"
                 if (codecType.Equals("attachment", StringComparison.OrdinalIgnoreCase))
                 {
-                    var attach = new MediaAttachment();
-                    if (stream.TryGetProperty("index", out var idxProp))
-                    {
-                        attach.AttachmentId = idxProp.GetInt32();
-                    }
-
-                    if (stream.TryGetProperty("tags", out var tags))
-                    {
-                        if (tags.TryGetProperty("filename", out var fileProp))
-                        {
-                            attach.FileName = fileProp.GetString() ?? string.Empty;
-                        }
-                        if (tags.TryGetProperty("mimetype", out var mimeProp))
-                        {
-                            attach.MimeType = mimeProp.GetString() ?? string.Empty;
-                        }
-                    }
-
-                    structure.Attachments.Add(attach);
+                    ParseGenericAttachment(structure, stream);
                     continue;
                 }
 
@@ -761,98 +894,168 @@ public sealed class MediaProbeService : IMediaProbeService
                 // Парсим стандартную аудио/видео/субтитр дорожку
                 if (trackType == "video" || trackType == "audio" || trackType == "subtitles")
                 {
-                    var track = new MediaTrack { TrackType = trackType };
-
-                    if (stream.TryGetProperty("index", out var indexProp))
-                    {
-                        track.TrackId = indexProp.GetInt32();
-                    }
-
-                    if (stream.TryGetProperty("codec_name", out var codecProp))
-                    {
-                        track.Codec = codecProp.GetString() ?? string.Empty;
-                    }
-
-                    // Разрешение для видео
-                    if (trackType == "video")
-                    {
-                        int w = 0, h = 0;
-                        if (stream.TryGetProperty("width", out var wProp)) w = wProp.GetInt32();
-                        if (stream.TryGetProperty("height", out var hProp)) h = hProp.GetInt32();
-                        if (w > 0 && h > 0)
-                        {
-                            track.Resolution = $"{w}x{h}";
-                        }
-                    }
-
-                    // Частота кадров видео: FPS = avg_frame_rate, VFR-эвристика по r_frame_rate и nb_frames.
-                    if (trackType == "video")
-                    {
-                        double? avgFps = TryParseFrameRate(GetStreamField(stream, "avg_frame_rate"));
-                        double? rFps = TryParseFrameRate(GetStreamField(stream, "r_frame_rate"));
-                        long? nbFrames = TryParseFrameCount(stream);
-                        if (avgFps.HasValue)
-                        {
-                            track.FrameRate = avgFps.Value;
-                            track.FrameCount = nbFrames;
-                            track.IsVariableFrameRate = ResolveVariableFrameRate(avgFps.Value, rFps, nbFrames, structure.Duration);
-                        }
-                    }
-
-                    // Каналы для аудио
-                    if (trackType == "audio" && stream.TryGetProperty("channels", out var chanProp))
-                    {
-                        track.Channels = chanProp.GetInt32();
-                    }
-
-                    // Парсим тэги (язык и название)
-                    if (stream.TryGetProperty("tags", out var tags))
-                    {
-                        string langRaw = "und";
-                        if (tags.TryGetProperty("language", out var langProp))
-                        {
-                            langRaw = langProp.GetString() ?? "und";
-                        }
-                        track.Language = AppConstants.NormalizeLanguage(langRaw);
-
-                        if (tags.TryGetProperty("title", out var titleProp))
-                        {
-                            track.Name = titleProp.GetString() ?? string.Empty;
-                        }
-                    }
-
-                    // Парсим disposition
-                    if (stream.TryGetProperty("disposition", out var disp))
-                    {
-                        if (disp.TryGetProperty("default", out var defProp))
-                        {
-                            track.IsDefault = defProp.GetInt32() == 1;
-                        }
-                        if (disp.TryGetProperty("forced", out var forceProp))
-                        {
-                            track.IsForced = forceProp.GetInt32() == 1;
-                        }
-                        if (disp.TryGetProperty("hearing_impaired", out var hearProp))
-                        {
-                            track.IsHearingImpaired = hearProp.GetInt32() == 1;
-                        }
-                        if (disp.TryGetProperty("comment", out var commProp))
-                        {
-                            track.IsCommentary = commProp.GetInt32() == 1;
-                        }
-                        if (disp.TryGetProperty("original", out var origProp))
-                        {
-                            track.IsOriginal = origProp.GetInt32() == 1;
-                        }
-                    }
-
-                    structure.Tracks.Add(track);
+                    ParseGenericTrack(structure, stream, trackType);
                 }
             }
         }
+    }
 
-        LogFrameRate(structure, "ffprobe");
+    /// <summary>
+    /// Разбирает вложение потока ffprobe (тип "attachment").
+    /// </summary>
+    private static void ParseGenericAttachment(MediaStructure structure, JsonElement stream)
+    {
+        var attach = new MediaAttachment();
+        if (stream.TryGetProperty("index", out var idxProp))
+        {
+            attach.AttachmentId = idxProp.GetInt32();
+        }
 
+        if (stream.TryGetProperty("tags", out var tags))
+        {
+            if (tags.TryGetProperty("filename", out var fileProp))
+            {
+                attach.FileName = fileProp.GetString() ?? string.Empty;
+            }
+            if (tags.TryGetProperty("mimetype", out var mimeProp))
+            {
+                attach.MimeType = mimeProp.GetString() ?? string.Empty;
+            }
+        }
+
+        structure.Attachments.Add(attach);
+    }
+
+    /// <summary>
+    /// Разбирает стандартную дорожку ffprobe (видео, аудио, субтитры) и добавляет её в структуру.
+    /// </summary>
+    private static void ParseGenericTrack(MediaStructure structure, JsonElement stream, string trackType)
+    {
+        var track = new MediaTrack { TrackType = trackType };
+
+        if (stream.TryGetProperty("index", out var indexProp))
+        {
+            track.TrackId = indexProp.GetInt32();
+        }
+
+        if (stream.TryGetProperty("codec_name", out var codecProp))
+        {
+            track.Codec = codecProp.GetString() ?? string.Empty;
+        }
+
+        // Разрешение для видео
+        if (trackType == "video")
+        {
+            ApplyGenericVideoResolution(track, stream);
+        }
+
+        // Частота кадров видео: FPS = avg_frame_rate, VFR-эвристика по r_frame_rate и nb_frames.
+        if (trackType == "video")
+        {
+            ApplyGenericVideoFrameRate(track, stream, structure);
+        }
+
+        // Каналы для аудио
+        if (trackType == "audio" && stream.TryGetProperty("channels", out var chanProp))
+        {
+            track.Channels = chanProp.GetInt32();
+        }
+
+        // Парсим тэги (язык и название)
+        ApplyGenericTrackTags(track, stream);
+
+        // Парсим disposition
+        ApplyGenericTrackDisposition(track, stream);
+
+        structure.Tracks.Add(track);
+    }
+
+    /// <summary>
+    /// Заполняет разрешение видеодорожки ffprobe по ширине и высоте.
+    /// </summary>
+    private static void ApplyGenericVideoResolution(MediaTrack track, JsonElement stream)
+    {
+        int w = 0, h = 0;
+        if (stream.TryGetProperty("width", out var wProp)) w = wProp.GetInt32();
+        if (stream.TryGetProperty("height", out var hProp)) h = hProp.GetInt32();
+        if (w > 0 && h > 0)
+        {
+            track.Resolution = $"{w}x{h}";
+        }
+    }
+
+    /// <summary>
+    /// Заполняет частоту кадров, число кадров и признак VFR видеодорожки ffprobe.
+    /// </summary>
+    private static void ApplyGenericVideoFrameRate(MediaTrack track, JsonElement stream, MediaStructure structure)
+    {
+        double? avgFps = TryParseFrameRate(GetStreamField(stream, "avg_frame_rate"));
+        double? rFps = TryParseFrameRate(GetStreamField(stream, "r_frame_rate"));
+        long? nbFrames = TryParseFrameCount(stream);
+        if (avgFps.HasValue)
+        {
+            track.FrameRate = avgFps.Value;
+            track.FrameCount = nbFrames;
+            track.IsVariableFrameRate = ResolveVariableFrameRate(avgFps.Value, rFps, nbFrames, structure.Duration);
+        }
+    }
+
+    /// <summary>
+    /// Парсит тэги потока ffprobe: язык и название дорожки.
+    /// </summary>
+    private static void ApplyGenericTrackTags(MediaTrack track, JsonElement stream)
+    {
+        if (stream.TryGetProperty("tags", out var tags))
+        {
+            string langRaw = "und";
+            if (tags.TryGetProperty("language", out var langProp))
+            {
+                langRaw = langProp.GetString() ?? "und";
+            }
+            track.Language = AppConstants.NormalizeLanguage(langRaw);
+
+            if (tags.TryGetProperty("title", out var titleProp))
+            {
+                track.Name = titleProp.GetString() ?? string.Empty;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Парсит disposition потока ffprobe (default, forced, hearing_impaired, comment, original).
+    /// </summary>
+    private static void ApplyGenericTrackDisposition(MediaTrack track, JsonElement stream)
+    {
+        if (stream.TryGetProperty("disposition", out var disp))
+        {
+            if (disp.TryGetProperty("default", out var defProp))
+            {
+                track.IsDefault = defProp.GetInt32() == 1;
+            }
+            if (disp.TryGetProperty("forced", out var forceProp))
+            {
+                track.IsForced = forceProp.GetInt32() == 1;
+            }
+            if (disp.TryGetProperty("hearing_impaired", out var hearProp))
+            {
+                track.IsHearingImpaired = hearProp.GetInt32() == 1;
+            }
+            if (disp.TryGetProperty("comment", out var commProp))
+            {
+                track.IsCommentary = commProp.GetInt32() == 1;
+            }
+            if (disp.TryGetProperty("original", out var origProp))
+            {
+                track.IsOriginal = origProp.GetInt32() == 1;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Журналирует успешное завершение анализа ffprobe.
+    /// </summary>
+    private void LogGenericProbeCompleted(MediaStructure structure, string filePath)
+    {
         _logService.Write(
             "media_probe.ffprobe_completed",
             LogLevel.Info,
@@ -866,7 +1069,6 @@ public sealed class MediaProbeService : IMediaProbeService
                 ["Total"] = structure.Attachments.Count,
                 ["InputName"] = Path.GetFileName(filePath)
             });
-        return structure;
     }
 
     /// <summary>

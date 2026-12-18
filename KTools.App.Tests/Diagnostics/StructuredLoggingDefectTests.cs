@@ -37,7 +37,7 @@ public sealed class StructuredLoggingDefectTests
     public void LogService_ProcessBatch_IsolatesPerItemFailureAndAlwaysDrains()
     {
         // Arrange
-        string source = File.ReadAllText(FindSourceFile("Services", "Implementations", "LogService.cs"));
+        string source = ReadLogServiceSource();
 
         // Act
         string body = ExtractMethodBody(source, "private void ProcessBatch(");
@@ -675,7 +675,7 @@ public sealed class StructuredLoggingDefectTests
     public void ProductionCode_HasNoDeadApplyRetentionIfBudgetAged()
     {
         // Arrange
-        string source = File.ReadAllText(FindSourceFile("Services", "Implementations", "LogService.cs"));
+        string source = ReadLogServiceSource();
 
         // Arrange
         var calls = Regex.Count(source, @"ApplyRetentionIfBudgetAged\(");
@@ -691,7 +691,7 @@ public sealed class StructuredLoggingDefectTests
     {
         // Arrange
         string policy = File.ReadAllText(FindSourceFile("Diagnostics", "LogFilePolicy.cs"));
-        string service = File.ReadAllText(FindSourceFile("Services", "Implementations", "LogService.cs"));
+        string service = ReadLogServiceSource();
 
         // Assert
         policy.Should().NotContain("protectedPaths",
@@ -703,7 +703,7 @@ public sealed class StructuredLoggingDefectTests
     public void ProductionCode_HasNoDeadNetworkSchemaBranch()
     {
         // Arrange
-        string source = File.ReadAllText(FindSourceFile("Services", "Implementations", "LogService.cs"));
+        string source = ReadLogServiceSource();
 
         // Assert
         source.Should().NotContain("\"network.\"",
@@ -714,7 +714,7 @@ public sealed class StructuredLoggingDefectTests
     public void ProductionCode_FlusherLoop_CountsScheduleFailures()
     {
         // Arrange
-        string source = File.ReadAllText(FindSourceFile("Services", "Implementations", "LogService.cs"));
+        string source = ReadLogServiceSource();
 
         // Act
         string body = ExtractMethodBody(source, "private void FlusherLoop()");
@@ -729,7 +729,7 @@ public sealed class StructuredLoggingDefectTests
     public void ProductionCode_HasNoDeadMarkerBytesCheck()
     {
         // Arrange
-        string source = File.ReadAllText(FindSourceFile("Services", "Implementations", "LogService.cs"));
+        string source = ReadLogServiceSource();
 
         // Assert
         ExtractMethodBody(source, "private void AppendOversizedMarkerNoLock()")
@@ -1115,5 +1115,20 @@ public sealed class StructuredLoggingDefectTests
     private static string FindSourceFile(params string[] relativeParts)
     {
         return ProductionSourceProjects.FindFile(Path.Combine(relativeParts));
+    }
+
+    /// <summary>
+    /// Читает исходник LogService целиком: основной файл и все partial-файлы
+    /// (LogService.*.cs) того же каталога, чтобы проверки по тексту охватывали класс
+    /// независимо от разбиения на файлы.
+    /// </summary>
+    private static string ReadLogServiceSource()
+    {
+        string directory = Path.GetDirectoryName(
+            FindSourceFile("Services", "Implementations", "LogService.cs"))!;
+        IEnumerable<string> files = Directory
+            .GetFiles(directory, "LogService*.cs", SearchOption.TopDirectoryOnly)
+            .OrderBy(path => path, StringComparer.Ordinal);
+        return string.Join("\n", files.Select(File.ReadAllText));
     }
 }
