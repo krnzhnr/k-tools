@@ -602,119 +602,19 @@ public abstract class AbstractScript
             string ext = Path.GetExtension(outResolved);
 
             // Обработка автоматического создания подпапки результатов
-            if (_settingsManager.UseAutoSubfolder)
-            {
-                string inputDir = Path.GetDirectoryName(inResolved) ?? "";
-
-                // Если пользователь не выбрал кастомный путь или выбрал ту же папку, что и исходный файл
-                if (string.IsNullOrEmpty(dir) || dir.Equals(inputDir, StringComparison.OrdinalIgnoreCase))
-                {
-                    string subfolderName = _settingsManager.DefaultOutputSubfolder;
-                    if (string.IsNullOrWhiteSpace(subfolderName))
-                    {
-                        subfolderName = "KTools_Result";
-                    }
-
-                    string targetSubdir = Path.Combine(inputDir, subfolderName);
-                    try
-                    {
-                        if (!Directory.Exists(targetSubdir))
-                        {
-                            Directory.CreateDirectory(targetSubdir);
-                            _logService.Write(
-                                "script.output.subfolder_created",
-                                LogLevel.Debug,
-                                LogStatus.Succeeded,
-                                "Автоматически создана папка для результатов обработки",
-                                source: ScriptSource,
-                                properties: LogProps
-                                    .Create("FileName", LogProps.FileName(targetSubdir))
-                                    .With("InputName", LogProps.FileName(inResolved)));
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _logService.Write(
-                            "script.output.subfolder_failed",
-                            LogLevel.Warning,
-                            LogStatus.Failed,
-                            "Не удалось создать папку для результатов обработки",
-                            ex,
-                            ScriptSource,
-                            properties: LogProps
-                                .Create("FileName", LogProps.FileName(targetSubdir))
-                                .With("ErrorCode", "OUTPUT_SUBFOLDER_FAILED"));
-                    }
-
-                    dir = targetSubdir;
-                    outResolved = Path.Combine(dir, $"{stem}{ext}");
-                }
-            }
+            ApplyAutoOutputSubfolder(inResolved, stem, ext, ref dir, ref outResolved);
 
             // Получаем порядковый номер файла в текущей пакетной обработке
-            int fileNum = 1;
-            lock (_batchLock)
-            {
-                _batchRenameCounter++;
-                fileNum = _batchRenameCounter;
-            }
+            int fileNum = NextBatchRenameNumber();
 
             // Переименование выходных файлов (PowerRename логика)
-            string renamedStem = SanitizeRenameStem(ApplyPowerRename(stem, fileNum, settings));
-            bool wasRenamed = !renamedStem.Equals(stem, StringComparison.Ordinal);
-            if (wasRenamed)
-            {
-                stem = renamedStem;
-                outResolved = Path.Combine(dir, $"{stem}{ext}");
-            }
+            bool wasRenamed = ApplyOutputRename(dir, ext, fileNum, settings, ref stem, ref outResolved);
 
             // Защита от выхода из целевой папки через шаблон (разделители, корневые пути, "..").
-            try
-            {
-                string dirFull = Path.GetFullPath(dir);
-                string outFull = Path.GetFullPath(outResolved);
-                if (!outFull.StartsWith(dirFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-                    && !outFull.Equals(dirFull, StringComparison.OrdinalIgnoreCase))
-                {
-                    stem = SanitizeRenameStem(stem);
-                    outResolved = Path.Combine(dirFull, $"{stem}{ext}");
-                    dir = dirFull;
-                    _logService.Write(
-                        "script.output.traversal_blocked",
-                        LogLevel.Warning,
-                        LogStatus.Skipped,
-                        "Шаблон переименования пытался вывести запись из целевой папки, применено безопасное имя",
-                        source: ScriptSource,
-                        properties: LogProps
-                            .Create("ErrorCode", "TRAVERSAL_BLOCKED")
-                            .With("OutputName", LogProps.FileName(outResolved)));
-                }
-                else
-                {
-                    dir = dirFull;
-                    outResolved = outFull;
-                }
-            }
-            catch
-            {
-            }
+            GuardOutputPathTraversal(ext, ref dir, ref stem, ref outResolved);
 
             // 1. Защита исходного файла от перезаписи
-            bool autoProtected = false;
-            if (inResolved.Equals(outResolved, StringComparison.OrdinalIgnoreCase))
-            {
-                outResolved = Path.Combine(dir, $"{stem}_processed{ext}");
-                autoProtected = true;
-                _logService.Write(
-                    "script.output.collision_avoided",
-                    LogLevel.Debug,
-                    LogStatus.Changed,
-                    "Выходной путь совпал с исходным, к имени результата добавлен суффикс _processed",
-                    source: ScriptSource,
-                    properties: LogProps
-                        .Create("InputName", LogProps.FileName(inResolved))
-                        .With("OutputName", LogProps.FileName(outResolved)));
-            }
+            bool autoProtected = ProtectInputFileFromOverwrite(inResolved, dir, stem, ext, ref outResolved);
 
             // 2. Защита от коллизий имен при пакетной обработке и с файлами на диске вне очереди.
             // Дисковая проверка (File.Exists) действует только для переименованных или автозащищённых путей —
@@ -723,40 +623,7 @@ public abstract class AbstractScript
             // автосуффикс здесь сломал бы перезапись при overwrite=true и детект «файл существует»
             // при overwrite=false, а также разошёлся бы с предпросмотром пути. Внутри батча обычные
             // пути всё равно уникализируются через _batchReservedPaths.
-            lock (_batchLock)
-            {
-                string originalDir = Path.GetDirectoryName(outResolved) ?? "";
-                string originalStem = Path.GetFileNameWithoutExtension(outResolved);
-                ext = Path.GetExtension(outResolved);
-                int counter = 1;
-                bool diskCollision = false;
-
-                while (_batchReservedPaths.Contains(outResolved)
-                    || ((wasRenamed || autoProtected) && File.Exists(outResolved)))
-                {
-                    if (File.Exists(outResolved) && !_batchReservedPaths.Contains(outResolved))
-                    {
-                        diskCollision = true;
-                    }
-                    outResolved = Path.Combine(originalDir, $"{originalStem}_{counter}{ext}");
-                    counter++;
-                }
-
-                if (diskCollision)
-                {
-                    _logService.Write(
-                        "script.output.disk_collision_avoided",
-                        LogLevel.Debug,
-                        LogStatus.Changed,
-                        "Выходной путь совпал с существующим файлом на диске, к имени результата добавлен числовой суффикс",
-                        source: ScriptSource,
-                        properties: LogProps
-                            .Create("InputName", LogProps.FileName(inResolved))
-                            .With("OutputName", LogProps.FileName(outResolved)));
-                }
-
-                _batchReservedPaths.Add(outResolved);
-            }
+            outResolved = ResolveOutputPathCollisions(inResolved, outResolved, wasRenamed, autoProtected);
 
             return outResolved;
         }
@@ -772,70 +639,279 @@ public abstract class AbstractScript
                 properties: LogProps
                     .Create("InputName", LogProps.FileName(inputPath))
                     .With("ErrorCode", "OUTPUT_PATH_RESOLVE_FAILED"));
-            try
+            return ResolveFallbackOutputPath(inputPath, outputPath);
+        }
+    }
+
+    /// <summary>
+    /// Создаёт подпапку результатов при включённой автопапке и переносит в неё выходной путь.
+    /// </summary>
+    private void ApplyAutoOutputSubfolder(string inResolved, string stem, string ext, ref string dir, ref string outResolved)
+    {
+        if (_settingsManager.UseAutoSubfolder)
+        {
+            string inputDir = Path.GetDirectoryName(inResolved) ?? "";
+
+            // Если пользователь не выбрал кастомный путь или выбрал ту же папку, что и исходный файл
+            if (string.IsNullOrEmpty(dir) || dir.Equals(inputDir, StringComparison.OrdinalIgnoreCase))
             {
-                if (!string.IsNullOrWhiteSpace(inputPath))
+                string subfolderName = _settingsManager.DefaultOutputSubfolder;
+                if (string.IsNullOrWhiteSpace(subfolderName))
                 {
-                    string inFull = Path.GetFullPath(inputPath);
-                    string inDir = Path.GetDirectoryName(inFull) ?? "";
-                    string inStem = Path.GetFileNameWithoutExtension(inFull);
-                    string fallbackExt = "";
+                    subfolderName = "KTools_Result";
+                }
+
+                string targetSubdir = Path.Combine(inputDir, subfolderName);
+                try
+                {
+                    if (!Directory.Exists(targetSubdir))
+                    {
+                        Directory.CreateDirectory(targetSubdir);
+                        _logService.Write(
+                            "script.output.subfolder_created",
+                            LogLevel.Debug,
+                            LogStatus.Succeeded,
+                            "Автоматически создана папка для результатов обработки",
+                            source: ScriptSource,
+                            properties: LogProps
+                                .Create("FileName", LogProps.FileName(targetSubdir))
+                                .With("InputName", LogProps.FileName(inResolved)));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logService.Write(
+                        "script.output.subfolder_failed",
+                        LogLevel.Warning,
+                        LogStatus.Failed,
+                        "Не удалось создать папку для результатов обработки",
+                        ex,
+                        ScriptSource,
+                        properties: LogProps
+                            .Create("FileName", LogProps.FileName(targetSubdir))
+                            .With("ErrorCode", "OUTPUT_SUBFOLDER_FAILED"));
+                }
+
+                dir = targetSubdir;
+                outResolved = Path.Combine(dir, $"{stem}{ext}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Возвращает очередной порядковый номер файла в текущей пакетной обработке.
+    /// </summary>
+    private int NextBatchRenameNumber()
+    {
+        int fileNum = 1;
+        lock (_batchLock)
+        {
+            _batchRenameCounter++;
+            fileNum = _batchRenameCounter;
+        }
+        return fileNum;
+    }
+
+    /// <summary>
+    /// Применяет правило переименования PowerRename к основе имени выходного файла.
+    /// </summary>
+    private bool ApplyOutputRename(
+        string dir,
+        string ext,
+        int fileNum,
+        Dictionary<string, object>? settings,
+        ref string stem,
+        ref string outResolved)
+    {
+        string renamedStem = SanitizeRenameStem(ApplyPowerRename(stem, fileNum, settings));
+        bool wasRenamed = !renamedStem.Equals(stem, StringComparison.Ordinal);
+        if (wasRenamed)
+        {
+            stem = renamedStem;
+            outResolved = Path.Combine(dir, $"{stem}{ext}");
+        }
+        return wasRenamed;
+    }
+
+    /// <summary>
+    /// Не даёт шаблону переименования вывести запись за пределы целевой папки.
+    /// </summary>
+    private void GuardOutputPathTraversal(string ext, ref string dir, ref string stem, ref string outResolved)
+    {
+        try
+        {
+            string dirFull = Path.GetFullPath(dir);
+            string outFull = Path.GetFullPath(outResolved);
+            if (!outFull.StartsWith(dirFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                && !outFull.Equals(dirFull, StringComparison.OrdinalIgnoreCase))
+            {
+                stem = SanitizeRenameStem(stem);
+                outResolved = Path.Combine(dirFull, $"{stem}{ext}");
+                dir = dirFull;
+                _logService.Write(
+                    "script.output.traversal_blocked",
+                    LogLevel.Warning,
+                    LogStatus.Skipped,
+                    "Шаблон переименования пытался вывести запись из целевой папки, применено безопасное имя",
+                    source: ScriptSource,
+                    properties: LogProps
+                        .Create("ErrorCode", "TRAVERSAL_BLOCKED")
+                        .With("OutputName", LogProps.FileName(outResolved)));
+            }
+            else
+            {
+                dir = dirFull;
+                outResolved = outFull;
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    /// <summary>
+    /// Добавляет суффикс _processed, если выходной путь совпал с исходным файлом.
+    /// </summary>
+    private bool ProtectInputFileFromOverwrite(
+        string inResolved,
+        string dir,
+        string stem,
+        string ext,
+        ref string outResolved)
+    {
+        bool autoProtected = false;
+        if (inResolved.Equals(outResolved, StringComparison.OrdinalIgnoreCase))
+        {
+            outResolved = Path.Combine(dir, $"{stem}_processed{ext}");
+            autoProtected = true;
+            _logService.Write(
+                "script.output.collision_avoided",
+                LogLevel.Debug,
+                LogStatus.Changed,
+                "Выходной путь совпал с исходным, к имени результата добавлен суффикс _processed",
+                source: ScriptSource,
+                properties: LogProps
+                    .Create("InputName", LogProps.FileName(inResolved))
+                    .With("OutputName", LogProps.FileName(outResolved)));
+        }
+        return autoProtected;
+    }
+
+    /// <summary>
+    /// Уникализирует выходной путь относительно занятых имён батча и файлов на диске.
+    /// </summary>
+    private string ResolveOutputPathCollisions(
+        string inResolved,
+        string outResolved,
+        bool wasRenamed,
+        bool autoProtected)
+    {
+        lock (_batchLock)
+        {
+            string originalDir = Path.GetDirectoryName(outResolved) ?? "";
+            string originalStem = Path.GetFileNameWithoutExtension(outResolved);
+            string ext = Path.GetExtension(outResolved);
+            int counter = 1;
+            bool diskCollision = false;
+
+            while (_batchReservedPaths.Contains(outResolved)
+                || ((wasRenamed || autoProtected) && File.Exists(outResolved)))
+            {
+                if (File.Exists(outResolved) && !_batchReservedPaths.Contains(outResolved))
+                {
+                    diskCollision = true;
+                }
+                outResolved = Path.Combine(originalDir, $"{originalStem}_{counter}{ext}");
+                counter++;
+            }
+
+            if (diskCollision)
+            {
+                _logService.Write(
+                    "script.output.disk_collision_avoided",
+                    LogLevel.Debug,
+                    LogStatus.Changed,
+                    "Выходной путь совпал с существующим файлом на диске, к имени результата добавлен числовой суффикс",
+                    source: ScriptSource,
+                    properties: LogProps
+                        .Create("InputName", LogProps.FileName(inResolved))
+                        .With("OutputName", LogProps.FileName(outResolved)));
+            }
+
+            _batchReservedPaths.Add(outResolved);
+        }
+
+        return outResolved;
+    }
+
+    /// <summary>
+    /// Строит резервный выходной путь с суффиксом _processed при сбое основного расчёта.
+    /// </summary>
+    private string ResolveFallbackOutputPath(string inputPath, string outputPath)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(inputPath))
+            {
+                string inFull = Path.GetFullPath(inputPath);
+                string inDir = Path.GetDirectoryName(inFull) ?? "";
+                string inStem = Path.GetFileNameWithoutExtension(inFull);
+                string fallbackExt = "";
+                try
+                {
+                    fallbackExt = Path.GetExtension(outputPath ?? string.Empty);
+                }
+                catch
+                {
+                    fallbackExt = "";
+                }
+                if (string.IsNullOrEmpty(fallbackExt))
+                {
                     try
                     {
-                        fallbackExt = Path.GetExtension(outputPath ?? string.Empty);
+                        fallbackExt = Path.GetExtension(inFull);
                     }
                     catch
                     {
-                        fallbackExt = "";
+                        fallbackExt = ".mkv";
                     }
-                    if (string.IsNullOrEmpty(fallbackExt))
-                    {
-                        try
-                        {
-                            fallbackExt = Path.GetExtension(inFull);
-                        }
-                        catch
-                        {
-                            fallbackExt = ".mkv";
-                        }
-                    }
-                    if (string.IsNullOrWhiteSpace(inStem))
-                    {
-                        inStem = "result";
-                    }
-                    else
-                    {
-                        inStem = SanitizeRenameStem(inStem);
-                    }
-                    if (string.IsNullOrWhiteSpace(inStem))
-                    {
-                        inStem = "result";
-                    }
-                    string baseDir = string.IsNullOrEmpty(inDir) ? Path.GetTempPath() : inDir;
-                    string candidate = Path.Combine(baseDir, $"{inStem}_processed{fallbackExt}");
-                    string candidateFull = Path.GetFullPath(candidate);
-                    if (!candidateFull.Equals(inFull, StringComparison.OrdinalIgnoreCase))
-                    {
-                        lock (_batchLock)
-                        {
-                            _batchReservedPaths.Add(candidateFull);
-                        }
-                        return candidateFull;
-                    }
-                    string numbered = Path.Combine(baseDir, $"{inStem}_processed_1{fallbackExt}");
-                    string numberedFull = Path.GetFullPath(numbered);
+                }
+                if (string.IsNullOrWhiteSpace(inStem))
+                {
+                    inStem = "result";
+                }
+                else
+                {
+                    inStem = SanitizeRenameStem(inStem);
+                }
+                if (string.IsNullOrWhiteSpace(inStem))
+                {
+                    inStem = "result";
+                }
+                string baseDir = string.IsNullOrEmpty(inDir) ? Path.GetTempPath() : inDir;
+                string candidate = Path.Combine(baseDir, $"{inStem}_processed{fallbackExt}");
+                string candidateFull = Path.GetFullPath(candidate);
+                if (!candidateFull.Equals(inFull, StringComparison.OrdinalIgnoreCase))
+                {
                     lock (_batchLock)
                     {
-                        _batchReservedPaths.Add(numberedFull);
+                        _batchReservedPaths.Add(candidateFull);
                     }
-                    return numberedFull;
+                    return candidateFull;
                 }
+                string numbered = Path.Combine(baseDir, $"{inStem}_processed_1{fallbackExt}");
+                string numberedFull = Path.GetFullPath(numbered);
+                lock (_batchLock)
+                {
+                    _batchReservedPaths.Add(numberedFull);
+                }
+                return numberedFull;
             }
-            catch
-            {
-            }
-            return outputPath;
         }
+        catch
+        {
+        }
+        return outputPath;
     }
 
     /// <summary>
@@ -1111,9 +1187,19 @@ public abstract class AbstractScript
     /// <returns>true, если подмена выполнена; иначе false, причём исходный файл остаётся на диске.</returns>
     protected async Task<bool> ReplaceSourceWithResultAsync(string sourcePath, string resultPath, List<string> results)
     {
-        const int maxRetries = 5;
-        const int delayMs = 500;
+        if (!ValidateReplaceResultExists(sourcePath, resultPath, results))
+        {
+            return false;
+        }
 
+        return await ReplaceSourceAtomicallyAsync(sourcePath, resultPath, results);
+    }
+
+    /// <summary>
+    /// Проверяет наличие подготовленного результата для подмены исходного файла.
+    /// </summary>
+    private bool ValidateReplaceResultExists(string sourcePath, string resultPath, List<string> results)
+    {
         if (string.IsNullOrWhiteSpace(resultPath) || !File.Exists(resultPath))
         {
             string missingMsg = $"❌ Ошибка замены: результат '{LogProps.FileName(resultPath)}' не найден, исходник сохранён";
@@ -1132,6 +1218,17 @@ public abstract class AbstractScript
             return false;
         }
 
+        return true;
+    }
+
+    /// <summary>
+    /// Заменяет исходный файл результатом с повторами при занятости файла и восстановлением резервной копии.
+    /// </summary>
+    private async Task<bool> ReplaceSourceAtomicallyAsync(string sourcePath, string resultPath, List<string> results)
+    {
+        const int maxRetries = 5;
+        const int delayMs = 500;
+
         string? backupPath = null;
         try
         {
@@ -1142,104 +1239,143 @@ public abstract class AbstractScript
                     ReplaceFilesAtomically(sourcePath, resultPath, ref backupPath);
                     TryDeleteBackupFile(backupPath);
                     backupPath = null;
-
-                    string msg = $"🔄 Исходный файл заменён результатом обработки: {LogProps.FileName(sourcePath)}";
-                    results.Add(msg);
-                    _logService.Write(
-                        "script.source.replaced",
-                        LogLevel.Info,
-                        LogStatus.Succeeded,
-                        $"Исходный файл '{LogProps.FileName(sourcePath)}' заменён результатом обработки '{LogProps.FileName(resultPath)}'",
-                        source: ScriptSource,
-                        properties: LogProps
-                            .Create("InputName", LogProps.FileName(sourcePath))
-                            .With("OutputName", LogProps.FileName(sourcePath))
-                            .With("Verified", true)
-                            .With("CleanupState", "BackupRemoved"));
+                    ReportSourceReplaced(sourcePath, resultPath, results);
                     return true;
                 }
                 catch (IOException ioEx)
                 {
                     if (attempt < maxRetries)
                     {
-                        string lockingInfo = FileLockDetector.GetLockingProcessesInfo(sourcePath, _logService);
-                        _logService.Write(
-                            "script.source.replace_retry",
-                            LogLevel.Warning,
-                            LogStatus.RetryScheduled,
-                            $"Исходный файл занят, запланирована повторная попытка замены {attempt}/{maxRetries} через {delayMs} мс",
-                            ioEx,
-                            ScriptSource,
-                            properties: LogProps
-                                .Create("ErrorCode", "SOURCE_FILE_BUSY")
-                                .With("InputName", LogProps.FileName(sourcePath))
-                                .With("Attempt", attempt)
-                                .With("MaxAttempts", maxRetries)
-                                .With("ElapsedMs", delayMs)
-                                .With("Retryable", true)
-                                .With("Count", string.IsNullOrEmpty(lockingInfo) ? 0 : 1));
+                        LogReplaceRetry(sourcePath, ioEx, attempt, maxRetries, delayMs);
                         await Task.Delay(delayMs);
                         continue;
                     }
 
-                    _logService.Write(
-                        "script.source.replace_exhausted_attempts",
-                        LogLevel.Error,
-                        LogStatus.Failed,
-                        $"Исходный файл '{LogProps.FileName(sourcePath)}' не удалось заменить после {maxRetries} попыток",
-                        ioEx,
-                        ScriptSource,
-                        properties: LogProps
-                            .Create("ErrorCode", "SOURCE_REPLACE_LOCKED")
-                            .With("InputName", LogProps.FileName(sourcePath))
-                            .With("MaxAttempts", maxRetries)
-                            .With("Retryable", false)
-                            .With("CleanupState", "SourcePreserved"));
+                    LogReplaceAttemptsExhausted(sourcePath, ioEx, maxRetries);
                     break;
                 }
             }
 
-            string finalLockInfo = FileLockDetector.GetLockingProcessesInfo(sourcePath, _logService);
-            string finalProcStr = string.IsNullOrEmpty(finalLockInfo) ? "процесс неизвестен" : $"занят процессами: {finalLockInfo}";
-            string failMsg = $"❌ Ошибка замены: {LogProps.FileName(sourcePath)} ({finalProcStr}), исходник сохранён";
-            results.Add(failMsg);
-            _logService.Write(
-                "script.source.replace_failed",
-                LogLevel.Error,
-                LogStatus.Failed,
-                $"Исходный файл '{LogProps.FileName(sourcePath)}' не заменён результатом '{LogProps.FileName(resultPath)}' после {maxRetries} попыток, файл {finalProcStr}. Исходный файл сохранён.",
-                source: ScriptSource,
-                properties: LogProps
-                    .Create("InputName", LogProps.FileName(sourcePath))
-                    .With("OutputName", LogProps.FileName(resultPath))
-                    .With("ErrorCode", "SOURCE_REPLACE_FAILED")
-                    .With("MaxAttempts", maxRetries)
-                    .With("Retryable", false)
-                    .With("CleanupState", "SourcePreserved"));
+            ReportReplaceFailed(sourcePath, resultPath, results, maxRetries);
             return false;
         }
         catch (Exception ex)
         {
-            _logService.Write(
-                "script.source.replace_error",
-                LogLevel.Error,
-                LogStatus.Failed,
-                $"Не удалось заменить исходный файл '{LogProps.FileName(sourcePath)}' результатом '{LogProps.FileName(resultPath)}', исходник сохранён",
-                ex,
-                ScriptSource,
-                properties: LogProps
-                    .Create("InputName", LogProps.FileName(sourcePath))
-                    .With("OutputName", LogProps.FileName(resultPath))
-                    .With("ErrorCode", "SOURCE_REPLACE_ERROR")
-                    .With("Retryable", false)
-                    .With("CleanupState", "SourcePreserved"));
-            results.Add($"❌ Ошибка замены: {LogProps.FileName(sourcePath)}, исходник сохранён");
+            ReportReplaceError(sourcePath, resultPath, results, ex);
             return false;
         }
         finally
         {
             RestoreBackupFile(backupPath, sourcePath);
         }
+    }
+
+    /// <summary>
+    /// Сообщает об успешной замене исходного файла результатом обработки.
+    /// </summary>
+    private void ReportSourceReplaced(string sourcePath, string resultPath, List<string> results)
+    {
+        string msg = $"🔄 Исходный файл заменён результатом обработки: {LogProps.FileName(sourcePath)}";
+        results.Add(msg);
+        _logService.Write(
+            "script.source.replaced",
+            LogLevel.Info,
+            LogStatus.Succeeded,
+            $"Исходный файл '{LogProps.FileName(sourcePath)}' заменён результатом обработки '{LogProps.FileName(resultPath)}'",
+            source: ScriptSource,
+            properties: LogProps
+                .Create("InputName", LogProps.FileName(sourcePath))
+                .With("OutputName", LogProps.FileName(sourcePath))
+                .With("Verified", true)
+                .With("CleanupState", "BackupRemoved"));
+    }
+
+    /// <summary>
+    /// Логирует запланированную повторную попытку замены занятого исходного файла.
+    /// </summary>
+    private void LogReplaceRetry(string sourcePath, IOException ioEx, int attempt, int maxRetries, int delayMs)
+    {
+        string lockingInfo = FileLockDetector.GetLockingProcessesInfo(sourcePath, _logService);
+        _logService.Write(
+            "script.source.replace_retry",
+            LogLevel.Warning,
+            LogStatus.RetryScheduled,
+            $"Исходный файл занят, запланирована повторная попытка замены {attempt}/{maxRetries} через {delayMs} мс",
+            ioEx,
+            ScriptSource,
+            properties: LogProps
+                .Create("ErrorCode", "SOURCE_FILE_BUSY")
+                .With("InputName", LogProps.FileName(sourcePath))
+                .With("Attempt", attempt)
+                .With("MaxAttempts", maxRetries)
+                .With("ElapsedMs", delayMs)
+                .With("Retryable", true)
+                .With("Count", string.IsNullOrEmpty(lockingInfo) ? 0 : 1));
+    }
+
+    /// <summary>
+    /// Логирует исчерпание попыток замены занятого исходного файла.
+    /// </summary>
+    private void LogReplaceAttemptsExhausted(string sourcePath, IOException ioEx, int maxRetries)
+    {
+        _logService.Write(
+            "script.source.replace_exhausted_attempts",
+            LogLevel.Error,
+            LogStatus.Failed,
+            $"Исходный файл '{LogProps.FileName(sourcePath)}' не удалось заменить после {maxRetries} попыток",
+            ioEx,
+            ScriptSource,
+            properties: LogProps
+                .Create("ErrorCode", "SOURCE_REPLACE_LOCKED")
+                .With("InputName", LogProps.FileName(sourcePath))
+                .With("MaxAttempts", maxRetries)
+                .With("Retryable", false)
+                .With("CleanupState", "SourcePreserved"));
+    }
+
+    /// <summary>
+    /// Сообщает о неудачной замене исходного файла после всех попыток.
+    /// </summary>
+    private void ReportReplaceFailed(string sourcePath, string resultPath, List<string> results, int maxRetries)
+    {
+        string finalLockInfo = FileLockDetector.GetLockingProcessesInfo(sourcePath, _logService);
+        string finalProcStr = string.IsNullOrEmpty(finalLockInfo) ? "процесс неизвестен" : $"занят процессами: {finalLockInfo}";
+        string failMsg = $"❌ Ошибка замены: {LogProps.FileName(sourcePath)} ({finalProcStr}), исходник сохранён";
+        results.Add(failMsg);
+        _logService.Write(
+            "script.source.replace_failed",
+            LogLevel.Error,
+            LogStatus.Failed,
+            $"Исходный файл '{LogProps.FileName(sourcePath)}' не заменён результатом '{LogProps.FileName(resultPath)}' после {maxRetries} попыток, файл {finalProcStr}. Исходный файл сохранён.",
+            source: ScriptSource,
+            properties: LogProps
+                .Create("InputName", LogProps.FileName(sourcePath))
+                .With("OutputName", LogProps.FileName(resultPath))
+                .With("ErrorCode", "SOURCE_REPLACE_FAILED")
+                .With("MaxAttempts", maxRetries)
+                .With("Retryable", false)
+                .With("CleanupState", "SourcePreserved"));
+    }
+
+    /// <summary>
+    /// Сообщает о непредвиденной ошибке замены исходного файла.
+    /// </summary>
+    private void ReportReplaceError(string sourcePath, string resultPath, List<string> results, Exception ex)
+    {
+        _logService.Write(
+            "script.source.replace_error",
+            LogLevel.Error,
+            LogStatus.Failed,
+            $"Не удалось заменить исходный файл '{LogProps.FileName(sourcePath)}' результатом '{LogProps.FileName(resultPath)}', исходник сохранён",
+            ex,
+            ScriptSource,
+            properties: LogProps
+                .Create("InputName", LogProps.FileName(sourcePath))
+                .With("OutputName", LogProps.FileName(resultPath))
+                .With("ErrorCode", "SOURCE_REPLACE_ERROR")
+                .With("Retryable", false)
+                .With("CleanupState", "SourcePreserved"));
+        results.Add($"❌ Ошибка замены: {LogProps.FileName(sourcePath)}, исходник сохранён");
     }
 
     /// <summary>

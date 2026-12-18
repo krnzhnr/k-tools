@@ -1343,27 +1343,74 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         AbstractScript script = session.Script;
         List<FileQueueItem> filesList = session.Files;
         int total = filesList.Count;
-        int succeeded;
-        int failed;
-        int cancelled;
-        int skipped;
-        int partial;
-        int terminal;
-        lock (session.ResultLock)
-        {
-            succeeded = session.SucceededCount;
-            failed = session.FailedCount;
-            cancelled = session.CancelledCount;
-            skipped = session.SkippedCount;
-            partial = session.PartiallySucceededCount;
-            terminal = session.ItemResults.Count;
-        }
+
+        (int Succeeded, int Failed, int Cancelled, int Skipped, int Partial, int Terminal) counters =
+            ReadSessionCounters(session);
+        int succeeded = counters.Succeeded;
+        int failed = counters.Failed;
+        int cancelled = counters.Cancelled;
+        int skipped = counters.Skipped;
+        int partial = counters.Partial;
+        int terminal = counters.Terminal;
 
         bool allTerminal = total > 0 && terminal == total;
         bool hasProblems = failed > 0 || cancelled > 0 || partial > 0;
+        ExecutionStatus aggregateStatus = ResolveAggregateStatus(
+            total,
+            succeeded,
+            failed,
+            cancelled,
+            skipped,
+            partial,
+            allTerminal,
+            out string finalStatus);
+
+        ApplyFinalScriptState(script, allTerminal, finalStatus);
+        PublishQueueCompletion(
+            session,
+            script,
+            aggregateStatus,
+            finalStatus,
+            total,
+            succeeded,
+            failed,
+            cancelled,
+            skipped,
+            partial,
+            hasProblems);
+        UpdateUiAfterFinalize(filesList, script, aggregateStatus, hasProblems);
+        ReportTaskbarFinished(failed > 0 || partial > 0, allTerminal ? 100.0 : 0.0, session.BatchContext.OperationId);
+        script.RaiseStateChanged();
+        ReleaseSessionResources(session);
+    }
+
+    private static (int Succeeded, int Failed, int Cancelled, int Skipped, int Partial, int Terminal) ReadSessionCounters(
+        QueueExecutionSession session)
+    {
+        lock (session.ResultLock)
+        {
+            return (
+                session.SucceededCount,
+                session.FailedCount,
+                session.CancelledCount,
+                session.SkippedCount,
+                session.PartiallySucceededCount,
+                session.ItemResults.Count);
+        }
+    }
+
+    private static ExecutionStatus ResolveAggregateStatus(
+        int total,
+        int succeeded,
+        int failed,
+        int cancelled,
+        int skipped,
+        int partial,
+        bool allTerminal,
+        out string finalStatus)
+    {
         bool anyTerminalOutcome = succeeded > 0 || failed > 0 || cancelled > 0 || skipped > 0 || partial > 0;
         ExecutionStatus aggregateStatus;
-        string finalStatus;
         if (allTerminal && succeeded == total)
         {
             aggregateStatus = ExecutionStatus.Succeeded;
@@ -1391,6 +1438,11 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
             finalStatus = $"Обработка отменена: {cancelled} из {total}";
         }
 
+        return aggregateStatus;
+    }
+
+    private static void ApplyFinalScriptState(AbstractScript script, bool allTerminal, string finalStatus)
+    {
         if (allTerminal)
         {
             script.SavedGlobalProgress = 100;
@@ -1401,60 +1453,79 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         }
         script.SavedStatusText = finalStatus;
         script.IsProcessing = false;
+    }
 
+    private void PublishQueueCompletion(
+        QueueExecutionSession session,
+        AbstractScript script,
+        ExecutionStatus aggregateStatus,
+        string finalStatus,
+        int total,
+        int succeeded,
+        int failed,
+        int cancelled,
+        int skipped,
+        int partial,
+        bool hasProblems)
+    {
         ExecutionContext batch = session.BatchContext;
+        // При Succeeded ErrorCode обязан быть пустым: потребитель, ищущий отказы
+        // по errorCode != null, иначе получал бы ложное срабатывание на успехе.
+        // Диагностика успеха остаётся в отдельном свойстве Status.
+        string? queueErrorCode = aggregateStatus == ExecutionStatus.Succeeded
+            ? null
+            : aggregateStatus == ExecutionStatus.Cancelled
+                ? "queue-cancelled"
+                : hasProblems ? "queue-partial" : "queue-incomplete";
+        CleanupState queueCleanupState = aggregateStatus switch
         {
-            // При Succeeded ErrorCode обязан быть пустым: потребитель, ищущий отказы
-            // по errorCode != null, иначе получал бы ложное срабатывание на успехе.
-            // Диагностика успеха остаётся в отдельном свойстве Status.
-            string? queueErrorCode = aggregateStatus == ExecutionStatus.Succeeded
-                ? null
-                : aggregateStatus == ExecutionStatus.Cancelled
-                    ? "queue-cancelled"
-                    : hasProblems ? "queue-partial" : "queue-incomplete";
-            CleanupState queueCleanupState = aggregateStatus switch
-            {
-                ExecutionStatus.Succeeded => CleanupState.Completed,
-                ExecutionStatus.Cancelled => CleanupState.Partial,
-                _ => CleanupState.Partial
-            };
-            ExecutionResult queueResult = ExecutionResult.Create(
-                batch,
-                aggregateStatus,
-                new[] { finalStatus },
-                errorCode: queueErrorCode,
-                cleanupState: queueCleanupState,
-                durationMs: (DateTime.UtcNow - session.StartTime).TotalMilliseconds);
-            lock (session.ResultLock)
-            {
-                session.LastQueueResult = queueResult;
-            }
-            AppendJournalText(script, finalStatus);
-            if (aggregateStatus == ExecutionStatus.Succeeded)
-            {
-                AppendJournalText(script, "🎉 Все файлы успешно обработаны.");
-            }
-            WriteQueueEvent(
-                "exec.queue.ended",
-                QueueEventLevel(aggregateStatus),
-                queueResult.LogStatus,
-                finalStatus,
-                batch,
-                new Dictionary<string, object?>
-                {
-                    ["Total"] = total,
-                    ["Succeeded"] = succeeded,
-                    ["Failed"] = failed,
-                    ["Cancelled"] = cancelled,
-                    ["Skipped"] = skipped,
-                    ["PartiallySucceeded"] = partial,
-                    ["Status"] = aggregateStatus.ToString(),
-                    ["CleanupState"] = queueCleanupState.ToString(),
-                    ["DurationMs"] = queueResult.DurationMs
-                },
-                queueErrorCode);
+            ExecutionStatus.Succeeded => CleanupState.Completed,
+            ExecutionStatus.Cancelled => CleanupState.Partial,
+            _ => CleanupState.Partial
+        };
+        ExecutionResult queueResult = ExecutionResult.Create(
+            batch,
+            aggregateStatus,
+            new[] { finalStatus },
+            errorCode: queueErrorCode,
+            cleanupState: queueCleanupState,
+            durationMs: (DateTime.UtcNow - session.StartTime).TotalMilliseconds);
+        lock (session.ResultLock)
+        {
+            session.LastQueueResult = queueResult;
         }
+        AppendJournalText(script, finalStatus);
+        if (aggregateStatus == ExecutionStatus.Succeeded)
+        {
+            AppendJournalText(script, "🎉 Все файлы успешно обработаны.");
+        }
+        WriteQueueEvent(
+            "exec.queue.ended",
+            QueueEventLevel(aggregateStatus),
+            queueResult.LogStatus,
+            finalStatus,
+            batch,
+            new Dictionary<string, object?>
+            {
+                ["Total"] = total,
+                ["Succeeded"] = succeeded,
+                ["Failed"] = failed,
+                ["Cancelled"] = cancelled,
+                ["Skipped"] = skipped,
+                ["PartiallySucceeded"] = partial,
+                ["Status"] = aggregateStatus.ToString(),
+                ["CleanupState"] = queueCleanupState.ToString(),
+                ["DurationMs"] = queueResult.DurationMs
+            },
+            queueErrorCode);
+    }
 
+    private void UpdateUiAfterFinalize(
+        List<FileQueueItem> filesList,
+        AbstractScript script,
+        ExecutionStatus aggregateStatus,
+        bool hasProblems)
+    {
         bool isActive = ReferenceEquals(ActiveScript, script);
         RunOnUi(() =>
         {
@@ -1469,9 +1540,10 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
                 ProjectExecutionState(script);
             }
         });
-        ReportTaskbarFinished(failed > 0 || partial > 0, allTerminal ? 100.0 : 0.0, session.BatchContext.OperationId);
-        script.RaiseStateChanged();
+    }
 
+    private void ReleaseSessionResources(QueueExecutionSession session)
+    {
         lock (session.ItemSources)
         {
             foreach (CancellationTokenSource source in session.ItemSources.Values)
@@ -1957,97 +2029,17 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
 
         double overallPercent;
         int finishedCount;
-        string etaStr = "-";
-        double? displayFps = null;
-        string? displayBitrate = null;
+        string etaStr;
         string metricsText;
 
         lock (session.ProgressLock)
         {
-            // 1. Обновляем индивидуальный прогресс файла в словаре (инкрементально)
-            double oldPercent = session.FilesProgress.TryGetValue(fileIndex, out var oldVal) ? oldVal : 0.0;
-            session.FilesProgress[fileIndex] = filePercent;
-            session.ProgressSumTotal += filePercent - oldPercent;
+            UpdateFileProgressLocked(session, fileIndex, filePercent, fps, bitrate);
 
-            if (filePercent >= 100.0)
-            {
-                if (session.FinishedIndices.Add(fileIndex))
-                {
-                    session.FinishedCountIndex++;
-                }
-                session.ActiveFps.Remove(fileIndex);
-                session.ActiveBitrates.Remove(fileIndex);
-            }
-            else
-            {
-                if (fps.HasValue)
-                {
-                    session.ActiveFps[fileIndex] = fps.Value;
-                }
-                if (!string.IsNullOrEmpty(bitrate))
-                {
-                    session.ActiveBitrates[fileIndex] = bitrate;
-                }
-            }
-
-            // 2. Рассчитываем общий процент очереди (0-100%)
-            overallPercent = (session.ProgressSumTotal / (totalCount * 100.0)) * 100.0;
-            overallPercent = Math.Min(Math.Max(overallPercent, 0.0), 100.0);
-
-            // 3. Рассчитываем общее оставшееся время (ETA) для очереди
-            double elapsedSeconds = (DateTime.UtcNow - session.StartTime).TotalSeconds;
-
-            if (overallPercent > 1.0) // Начинаем расчет после 1% для стабильности
-            {
-                double totalEstSeconds = elapsedSeconds / (overallPercent / 100.0);
-                double remainingSeconds = totalEstSeconds - elapsedSeconds;
-                if (remainingSeconds > 0)
-                {
-                    int remM = (int)(remainingSeconds / 60);
-                    int remS = (int)(remainingSeconds % 60);
-                    if (remM > 60)
-                    {
-                        int remH = remM / 60;
-                        remM = remM % 60;
-                        etaStr = $"{remH:D2}:{remM:D2}:{remS:D2}";
-                    }
-                    else
-                    {
-                        etaStr = $"{remM:D2}:{remS:D2}";
-                    }
-                }
-            }
-
+            overallPercent = CalculateOverallPercent(session, totalCount);
+            etaStr = CalculateEta(session, overallPercent);
             finishedCount = session.FinishedCountIndex;
-
-            // Находим первый активный файл для отображения его метрик
-            int? targetIndex = null;
-            foreach (var idx in session.FilesProgress.Keys)
-            {
-                if (!session.FinishedIndices.Contains(idx) && session.FilesProgress[idx] < 100.0)
-                {
-                    if (targetIndex == null || idx < targetIndex.Value)
-                    {
-                        targetIndex = idx;
-                    }
-                }
-            }
-
-            if (targetIndex.HasValue)
-            {
-                if (session.ActiveFps.TryGetValue(targetIndex.Value, out double f)) displayFps = f;
-                if (session.ActiveBitrates.TryGetValue(targetIndex.Value, out string? b)) displayBitrate = b;
-            }
-
-            metricsText = "";
-            if (displayFps.HasValue)
-            {
-                metricsText += $" | {displayFps.Value:F0} FPS";
-            }
-            if (!string.IsNullOrEmpty(displayBitrate))
-            {
-                metricsText += $" | {displayBitrate}";
-            }
+            metricsText = BuildMetricsText(session);
 
             // Публикуем состояние под тем же lock: при параллельной обработке
             // более старый поток иначе мог бы записать данные после более новых.
@@ -2059,6 +2051,130 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
         ReportTaskbarProgress(overallPercent, session.BatchContext.OperationId);
 
         script.RaiseStateChanged();
+    }
+
+    /// <summary>
+    /// Обновляет индивидуальный прогресс файла в словарях сессии.
+    /// Вызывается под захваченным <see cref="QueueExecutionSession.ProgressLock"/>.
+    /// </summary>
+    private static void UpdateFileProgressLocked(
+        QueueExecutionSession session,
+        int fileIndex,
+        double filePercent,
+        double? fps,
+        string? bitrate)
+    {
+        // 1. Обновляем индивидуальный прогресс файла в словаре (инкрементально)
+        double oldPercent = session.FilesProgress.TryGetValue(fileIndex, out var oldVal) ? oldVal : 0.0;
+        session.FilesProgress[fileIndex] = filePercent;
+        session.ProgressSumTotal += filePercent - oldPercent;
+
+        if (filePercent >= 100.0)
+        {
+            if (session.FinishedIndices.Add(fileIndex))
+            {
+                session.FinishedCountIndex++;
+            }
+            session.ActiveFps.Remove(fileIndex);
+            session.ActiveBitrates.Remove(fileIndex);
+        }
+        else
+        {
+            if (fps.HasValue)
+            {
+                session.ActiveFps[fileIndex] = fps.Value;
+            }
+            if (!string.IsNullOrEmpty(bitrate))
+            {
+                session.ActiveBitrates[fileIndex] = bitrate;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Рассчитывает общий процент очереди (0-100%) по сумме прогресса файлов.
+    /// Вызывается под захваченным <see cref="QueueExecutionSession.ProgressLock"/>.
+    /// </summary>
+    private static double CalculateOverallPercent(QueueExecutionSession session, int totalCount)
+    {
+        // 2. Рассчитываем общий процент очереди (0-100%)
+        double overallPercent = (session.ProgressSumTotal / (totalCount * 100.0)) * 100.0;
+        return Math.Min(Math.Max(overallPercent, 0.0), 100.0);
+    }
+
+    /// <summary>
+    /// Формирует строку оставшегося времени (ETA) очереди.
+    /// Вызывается под захваченным <see cref="QueueExecutionSession.ProgressLock"/>.
+    /// </summary>
+    private static string CalculateEta(QueueExecutionSession session, double overallPercent)
+    {
+        // 3. Рассчитываем общее оставшееся время (ETA) для очереди
+        double elapsedSeconds = (DateTime.UtcNow - session.StartTime).TotalSeconds;
+        string etaStr = "-";
+
+        if (overallPercent > 1.0) // Начинаем расчет после 1% для стабильности
+        {
+            double totalEstSeconds = elapsedSeconds / (overallPercent / 100.0);
+            double remainingSeconds = totalEstSeconds - elapsedSeconds;
+            if (remainingSeconds > 0)
+            {
+                int remM = (int)(remainingSeconds / 60);
+                int remS = (int)(remainingSeconds % 60);
+                if (remM > 60)
+                {
+                    int remH = remM / 60;
+                    remM = remM % 60;
+                    etaStr = $"{remH:D2}:{remM:D2}:{remS:D2}";
+                }
+                else
+                {
+                    etaStr = $"{remM:D2}:{remS:D2}";
+                }
+            }
+        }
+
+        return etaStr;
+    }
+
+    /// <summary>
+    /// Собирает текстовые метрики (FPS, битрейт) первого активного файла.
+    /// Вызывается под захваченным <see cref="QueueExecutionSession.ProgressLock"/>.
+    /// </summary>
+    private static string BuildMetricsText(QueueExecutionSession session)
+    {
+        double? displayFps = null;
+        string? displayBitrate = null;
+
+        // Находим первый активный файл для отображения его метрик
+        int? targetIndex = null;
+        foreach (var idx in session.FilesProgress.Keys)
+        {
+            if (!session.FinishedIndices.Contains(idx) && session.FilesProgress[idx] < 100.0)
+            {
+                if (targetIndex == null || idx < targetIndex.Value)
+                {
+                    targetIndex = idx;
+                }
+            }
+        }
+
+        if (targetIndex.HasValue)
+        {
+            if (session.ActiveFps.TryGetValue(targetIndex.Value, out double f)) displayFps = f;
+            if (session.ActiveBitrates.TryGetValue(targetIndex.Value, out string? b)) displayBitrate = b;
+        }
+
+        string metricsText = "";
+        if (displayFps.HasValue)
+        {
+            metricsText += $" | {displayFps.Value:F0} FPS";
+        }
+        if (!string.IsNullOrEmpty(displayBitrate))
+        {
+            metricsText += $" | {displayBitrate}";
+        }
+
+        return metricsText;
     }
 
     /// <summary>

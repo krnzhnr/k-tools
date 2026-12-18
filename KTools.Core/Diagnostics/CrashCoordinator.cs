@@ -364,77 +364,55 @@ public sealed class CrashCoordinator : ICrashCoordinator, IDisposable
         ShutdownStageTracker tracker = new();
         try
         {
-            bool operationsStopped = await RunStageAsync(
-                ShutdownStages.OperationIntake,
+            bool operationsStopped = await RunOperationIntakeStageAsync(
                 stopOperations,
                 tracker,
                 cancellationToken).ConfigureAwait(false);
-            SettingsPersistenceResult settingsPersistence = await RunSettingsStageAsync(
+            bool settingsPersisted = await RunSettingsPersistenceStageAsync(
                 persistSettings,
                 tracker,
                 cancellationToken).ConfigureAwait(false);
-            bool settingsPersisted = settingsPersistence.Persisted;
-            ProcessTerminationSummary processSummary = await RunProcessStageAsync(
+            ProcessTerminationSummary processSummary = await RunProcessTerminationStageAsync(
                 terminateProcesses,
                 tracker,
                 cancellationToken).ConfigureAwait(false);
             bool processesVerified = processSummary.AllVerified;
-            bool watcherStopped = await RunStageAsync(
-                ShutdownStages.Watcher,
+            bool watcherStopped = await RunWatcherStageAsync(
                 stopWatcher,
                 tracker,
                 cancellationToken).ConfigureAwait(false);
-            bool flushSucceeded = await RunStageAsync(
-                ShutdownStages.LogFlush,
+            bool flushSucceeded = await RunLogFlushStageAsync(
                 flush,
                 tracker,
                 cancellationToken).ConfigureAwait(false);
-            if (writeTerminalEvent is not null && !cancellationToken.IsCancellationRequested)
-            {
-                tracker.MarkExecuted(ShutdownStages.TerminalEvent);
-            }
+            MarkTerminalEventStage(tracker, writeTerminalEvent, cancellationToken);
 
-            CrashShutdownResult provisional = new(
+            CrashShutdownResult provisional = BuildProvisionalShutdownResult(
                 shutdownRequested,
                 operationsStopped,
                 settingsPersisted,
                 processesVerified,
                 watcherStopped,
                 flushSucceeded,
-                servicesDisposed: false,
-                exitRequested: false,
-                GetStageErrorCode(
-                    shutdownRequested,
-                    operationsStopped,
-                    settingsPersisted,
-                    processesVerified,
-                    watcherStopped,
-                    flushSucceeded,
-                    tracker.HasMissing,
-                    cancellationToken.IsCancellationRequested) ?? CrashShutdownResult.ErrorExitRequestPending,
                 processSummary,
-                tracker.Executed);
-            if (writeTerminalEvent is not null)
-            {
-                await RunTerminalEventAsync(
-                    writeTerminalEvent,
-                    provisional,
-                    cancellationToken).ConfigureAwait(false);
-            }
+                tracker,
+                cancellationToken);
+            await WriteTerminalEventStageAsync(
+                writeTerminalEvent,
+                provisional,
+                cancellationToken).ConfigureAwait(false);
 
             RecordShutdownOutcome(provisional);
 
-            bool servicesDisposed = await RunStageAsync(
-                ShutdownStages.DisposeServices,
-                disposeServices is null ? null : _ => disposeServices(),
+            bool servicesDisposed = await RunDisposeServicesStageAsync(
+                disposeServices,
                 tracker,
                 cancellationToken).ConfigureAwait(false);
-            bool exitRequested = await RunStageAsync(
-                ShutdownStages.ExitRequest,
-                requestExit is null ? null : _ => requestExit(),
+            bool exitRequested = await RunExitRequestStageAsync(
+                requestExit,
                 tracker,
                 cancellationToken).ConfigureAwait(false);
-            return new CrashShutdownResult(
+            return BuildShutdownResult(
                 shutdownRequested,
                 operationsStopped,
                 settingsPersisted,
@@ -443,35 +421,210 @@ public sealed class CrashCoordinator : ICrashCoordinator, IDisposable
                 flushSucceeded,
                 servicesDisposed,
                 exitRequested,
-                GetShutdownErrorCode(
-                    shutdownRequested,
-                    operationsStopped,
-                    settingsPersisted,
-                    processesVerified,
-                    watcherStopped,
-                    flushSucceeded,
-                    servicesDisposed,
-                    exitRequested,
-                    tracker.HasMissing,
-                    cancellationToken.IsCancellationRequested),
                 processSummary,
-                tracker.Executed);
+                tracker,
+                cancellationToken);
         }
         catch (Exception)
         {
-            return new CrashShutdownResult(
-                shutdownRequested: shutdownRequested,
-                operationsStopped: false,
-                settingsPersisted: false,
-                processesVerified: false,
-                watcherStopped: false,
-                flushSucceeded: false,
-                servicesDisposed: false,
-                exitRequested: false,
-                CrashShutdownResult.ErrorStageFailed,
-                ProcessTerminationSummary.Unavailable(CrashShutdownResult.ErrorStageFailed),
-                tracker.Executed);
+            return BuildStageFailedShutdownResult(shutdownRequested, tracker);
         }
+    }
+
+    private static Task<bool> RunOperationIntakeStageAsync(
+        Func<CancellationToken, Task<bool>>? stopOperations,
+        ShutdownStageTracker tracker,
+        CancellationToken cancellationToken)
+    {
+        return RunStageAsync(
+            ShutdownStages.OperationIntake,
+            stopOperations,
+            tracker,
+            cancellationToken);
+    }
+
+    private static async Task<bool> RunSettingsPersistenceStageAsync(
+        Func<CancellationToken, Task<SettingsPersistenceResult>>? persistSettings,
+        ShutdownStageTracker tracker,
+        CancellationToken cancellationToken)
+    {
+        SettingsPersistenceResult settingsPersistence = await RunSettingsStageAsync(
+            persistSettings,
+            tracker,
+            cancellationToken).ConfigureAwait(false);
+        return settingsPersistence.Persisted;
+    }
+
+    private static Task<ProcessTerminationSummary> RunProcessTerminationStageAsync(
+        Func<CancellationToken, Task<ProcessTerminationSummary>>? terminateProcesses,
+        ShutdownStageTracker tracker,
+        CancellationToken cancellationToken)
+    {
+        return RunProcessStageAsync(
+            terminateProcesses,
+            tracker,
+            cancellationToken);
+    }
+
+    private static Task<bool> RunWatcherStageAsync(
+        Func<CancellationToken, Task<bool>>? stopWatcher,
+        ShutdownStageTracker tracker,
+        CancellationToken cancellationToken)
+    {
+        return RunStageAsync(
+            ShutdownStages.Watcher,
+            stopWatcher,
+            tracker,
+            cancellationToken);
+    }
+
+    private static Task<bool> RunLogFlushStageAsync(
+        Func<CancellationToken, Task<bool>>? flush,
+        ShutdownStageTracker tracker,
+        CancellationToken cancellationToken)
+    {
+        return RunStageAsync(
+            ShutdownStages.LogFlush,
+            flush,
+            tracker,
+            cancellationToken);
+    }
+
+    private static void MarkTerminalEventStage(
+        ShutdownStageTracker tracker,
+        Func<CrashShutdownResult, CancellationToken, Task>? writeTerminalEvent,
+        CancellationToken cancellationToken)
+    {
+        if (writeTerminalEvent is not null && !cancellationToken.IsCancellationRequested)
+        {
+            tracker.MarkExecuted(ShutdownStages.TerminalEvent);
+        }
+    }
+
+    private static CrashShutdownResult BuildProvisionalShutdownResult(
+        bool shutdownRequested,
+        bool operationsStopped,
+        bool settingsPersisted,
+        bool processesVerified,
+        bool watcherStopped,
+        bool flushSucceeded,
+        ProcessTerminationSummary processSummary,
+        ShutdownStageTracker tracker,
+        CancellationToken cancellationToken)
+    {
+        return new CrashShutdownResult(
+            shutdownRequested,
+            operationsStopped,
+            settingsPersisted,
+            processesVerified,
+            watcherStopped,
+            flushSucceeded,
+            servicesDisposed: false,
+            exitRequested: false,
+            GetStageErrorCode(
+                shutdownRequested,
+                operationsStopped,
+                settingsPersisted,
+                processesVerified,
+                watcherStopped,
+                flushSucceeded,
+                tracker.HasMissing,
+                cancellationToken.IsCancellationRequested) ?? CrashShutdownResult.ErrorExitRequestPending,
+            processSummary,
+            tracker.Executed);
+    }
+
+    private static async Task WriteTerminalEventStageAsync(
+        Func<CrashShutdownResult, CancellationToken, Task>? writeTerminalEvent,
+        CrashShutdownResult provisional,
+        CancellationToken cancellationToken)
+    {
+        if (writeTerminalEvent is not null)
+        {
+            await RunTerminalEventAsync(
+                writeTerminalEvent,
+                provisional,
+                cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static Task<bool> RunDisposeServicesStageAsync(
+        Func<Task<bool>>? disposeServices,
+        ShutdownStageTracker tracker,
+        CancellationToken cancellationToken)
+    {
+        return RunStageAsync(
+            ShutdownStages.DisposeServices,
+            disposeServices is null ? null : _ => disposeServices(),
+            tracker,
+            cancellationToken);
+    }
+
+    private static Task<bool> RunExitRequestStageAsync(
+        Func<Task<bool>>? requestExit,
+        ShutdownStageTracker tracker,
+        CancellationToken cancellationToken)
+    {
+        return RunStageAsync(
+            ShutdownStages.ExitRequest,
+            requestExit is null ? null : _ => requestExit(),
+            tracker,
+            cancellationToken);
+    }
+
+    private static CrashShutdownResult BuildShutdownResult(
+        bool shutdownRequested,
+        bool operationsStopped,
+        bool settingsPersisted,
+        bool processesVerified,
+        bool watcherStopped,
+        bool flushSucceeded,
+        bool servicesDisposed,
+        bool exitRequested,
+        ProcessTerminationSummary processSummary,
+        ShutdownStageTracker tracker,
+        CancellationToken cancellationToken)
+    {
+        return new CrashShutdownResult(
+            shutdownRequested,
+            operationsStopped,
+            settingsPersisted,
+            processesVerified,
+            watcherStopped,
+            flushSucceeded,
+            servicesDisposed,
+            exitRequested,
+            GetShutdownErrorCode(
+                shutdownRequested,
+                operationsStopped,
+                settingsPersisted,
+                processesVerified,
+                watcherStopped,
+                flushSucceeded,
+                servicesDisposed,
+                exitRequested,
+                tracker.HasMissing,
+                cancellationToken.IsCancellationRequested),
+            processSummary,
+            tracker.Executed);
+    }
+
+    private static CrashShutdownResult BuildStageFailedShutdownResult(
+        bool shutdownRequested,
+        ShutdownStageTracker tracker)
+    {
+        return new CrashShutdownResult(
+            shutdownRequested: shutdownRequested,
+            operationsStopped: false,
+            settingsPersisted: false,
+            processesVerified: false,
+            watcherStopped: false,
+            flushSucceeded: false,
+            servicesDisposed: false,
+            exitRequested: false,
+            CrashShutdownResult.ErrorStageFailed,
+            ProcessTerminationSummary.Unavailable(CrashShutdownResult.ErrorStageFailed),
+            tracker.Executed);
     }
 
     public static bool IsShutdownOutcomeFailed(CrashShutdownResult result)

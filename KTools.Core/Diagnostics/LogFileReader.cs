@@ -118,7 +118,7 @@ internal sealed class LogFileReader
 
             for (int index = rawLines.Count - 1; index >= 0; index--)
             {
-                LogEvent? parsed = LogService.LogEventJson.TryParse(rawLines[index], _validate);
+                LogEvent? parsed = LogEventJson.TryParse(rawLines[index], _validate);
                 if (parsed is not null)
                 {
                     result.Add(_prepare(parsed));
@@ -155,7 +155,7 @@ internal sealed class LogFileReader
 
     private string RenderLine(string rawLine)
     {
-        LogEvent? parsed = LogService.LogEventJson.TryParse(rawLine);
+        LogEvent? parsed = LogEventJson.TryParse(rawLine);
         if (parsed is not null)
         {
             string? error = _validate(parsed);
@@ -175,7 +175,7 @@ internal sealed class LogFileReader
     }
 
     private bool IsValidLine(string line) =>
-        LogService.LogEventJson.TryParse(line, _validate) is not null;
+        LogEventJson.TryParse(line, _validate) is not null;
 
     private bool TryReadTailLines(
         string path,

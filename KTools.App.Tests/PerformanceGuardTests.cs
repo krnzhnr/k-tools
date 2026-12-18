@@ -559,7 +559,12 @@ public class PerformanceGuardTests
     [TestMethod]
     public void SourceGuard_LogService_DoesNotWriteEachLineSynchronously()
     {
-        string source = File.ReadAllText(GetRepositoryFile("Services", "Implementations", "LogService.cs"));
+        string directory = Path.GetDirectoryName(GetRepositoryFile("Services", "Implementations", "LogService.cs"))!;
+        string source = string.Join(
+            "\n",
+            Directory.GetFiles(directory, "LogService*.cs", SearchOption.TopDirectoryOnly)
+                .OrderBy(path => path, StringComparer.Ordinal)
+                .Select(File.ReadAllText));
 
         source.Should().NotContain("File.AppendAllText(",
             "запись журнала должна идти через буферизованный StreamWriter, а не открывать файл на каждую строку");

@@ -115,24 +115,16 @@ public sealed class TrackExtractorScript : AbstractScript
         _logService.Write("script.track_extractor.started", LogLevel.Debug, LogStatus.Running, $"Начато извлечение дорожек файла '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)));
 
         // 1. Выбор пользователя: дорожки и вложения (шрифты) для этого файла
-        (List<int>? selectedTrackIds, List<int>? selectedAttachmentIds) = ReadSelection(settings, filePath);
-        bool hasTracks = selectedTrackIds != null && selectedTrackIds.Count > 0;
-        bool hasAttachments = selectedAttachmentIds != null && selectedAttachmentIds.Count > 0;
-
-        if (!hasTracks && !hasAttachments)
+        var (selectionSkip, selectedTrackIds, selectedAttachmentIds, hasTracks, hasAttachments) = ResolveFileSelection(
+            settings, filePath, results, progressCallback, fileIndex, totalCount, context);
+        if (selectionSkip is not null)
         {
-            return BuildNoSelectionResult(filePath, results, progressCallback, fileIndex, totalCount, context);
+            return selectionSkip;
         }
 
         // 2. Структура метаданных исходного файла
         (MediaStructure? structure, ExecutionResult? probeFailure) = await ProbeStructureAsync(
-            filePath,
-            fileIndex,
-            totalCount,
-            progressCallback,
-            results,
-            context,
-            cancellationToken);
+            filePath, fileIndex, totalCount, progressCallback, results, context, cancellationToken);
 
         if (structure is null)
         {
@@ -141,11 +133,107 @@ public sealed class TrackExtractorScript : AbstractScript
         }
 
         // 3. Выходная директория: расчёт пути и создание папки
+        var (baseDir, nameFormat, overwrite, dirFailure) = PrepareExtractionOutput(
+            settings, filePath, outputPath, results, context);
+        if (dirFailure is not null)
+        {
+            return dirFailure;
+        }
+
+        // 4. Аргументы One-Pass извлечения дорожек
+        var (ffmpegArgs, filesToExtract, trackMetaByPath, skippedValid, skippedMessages, duplicateWarnings) = PlanTrackExtraction(
+            filePath, baseDir, settings, fileIndex, nameFormat, structure, selectedTrackIds, hasTracks, overwrite);
+
+        // 5. План извлечения шрифтов: заглушки удаляются, валидные пропускаются
+        var (fontsToExtract, fontMetaByPath, fontByPlannedPath) = PlanFontExtraction(
+            filePath, baseDir, structure, selectedAttachmentIds, hasAttachments, overwrite, skippedValid, skippedMessages, duplicateWarnings);
+
+        // 6. Если извлекать нечего — повторная обработка не требуется
+        int expectedCount = filesToExtract.Count + fontsToExtract.Count;
+        ExecutionResult? alreadyProcessed = BuildAlreadyProcessedResult(
+            expectedCount, skippedValid, skippedMessages, results, progressCallback, fileIndex, totalCount, context);
+
+        if (alreadyProcessed is not null)
+        {
+            return alreadyProcessed;
+        }
+
+        var extractResults = new List<string>();
+        var validTracks = new List<string>();
+        var validFonts = new List<string>();
+
+        // 7. Снепшот состояния артефактов дорожек до запуска FFmpeg для проверки свежести
+        // 8. Запуск FFmpeg для One-Pass извлечения дорожек
+        ExecutionResult? trackFailure = await RunTrackExtractionAsync(
+            filePath, ffmpegArgs, structure, filesToExtract, overwrite, trackMetaByPath,
+            duplicateWarnings, results, validTracks, extractResults, progressCallback,
+            fileIndex, totalCount, context, cancellationToken);
+        if (trackFailure is not null)
+        {
+            return trackFailure;
+        }
+
+        // 9. Последовательное извлечение отобранных шрифтов с проверкой артефакта
+        await ExtractFontsIfPlannedAsync(
+            filePath, structure, fontsToExtract, fontByPlannedPath, overwrite, hasAttachments,
+            selectedAttachmentIds, fileIndex, totalCount, progressCallback, validFonts, extractResults);
+
+        if (IsCancelled)
+        {
+            return BuildCancelledAfterFontsResult(filePath, validTracks, validFonts, results, context);
+        }
+
+        // 10. Итоговые сообщения строятся только по проверенным артефактам
+        return FinalizeExtraction(
+            filePath, expectedCount, filesToExtract, fontsToExtract, validTracks, validFonts,
+            trackMetaByPath, fontMetaByPath, extractResults, skippedMessages, duplicateWarnings,
+            results, progressCallback, fileIndex, totalCount, context);
+    }
+
+    /// <summary>
+    /// Читает выбор пользователя для файла и возвращает пропуск, если не выбрано ни дорожек, ни шрифтов.
+    /// </summary>
+    private (
+        ExecutionResult? SkipResult,
+        List<int>? TrackIds,
+        List<int>? AttachmentIds,
+        bool HasTracks,
+        bool HasAttachments) ResolveFileSelection(
+        Dictionary<string, object> settings,
+        string filePath,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
+        (List<int>? selectedTrackIds, List<int>? selectedAttachmentIds) = ReadSelection(settings, filePath);
+        bool hasTracks = selectedTrackIds != null && selectedTrackIds.Count > 0;
+        bool hasAttachments = selectedAttachmentIds != null && selectedAttachmentIds.Count > 0;
+
+        if (!hasTracks && !hasAttachments)
+        {
+            return (BuildNoSelectionResult(filePath, results, progressCallback, fileIndex, totalCount, context), selectedTrackIds, selectedAttachmentIds, hasTracks, hasAttachments);
+        }
+
+        return (null, selectedTrackIds, selectedAttachmentIds, hasTracks, hasAttachments);
+    }
+
+    /// <summary>
+    /// Вычисляет и создаёт выходную директорию, а также читает параметры именования и перезаписи.
+    /// </summary>
+    private (string BaseDir, string NameFormat, bool Overwrite, ExecutionResult? Failure) PrepareExtractionOutput(
+        Dictionary<string, object> settings,
+        string filePath,
+        string? outputPath,
+        List<string> results,
+        ExecutionContext context)
+    {
         string baseDir = ResolveOutputDirectory(settings, filePath, outputPath);
         ExecutionResult? dirFailure = EnsureOutputDirectory(baseDir, results, context);
         if (dirFailure is not null)
         {
-            return dirFailure;
+            return (baseDir, string.Empty, false, dirFailure);
         }
 
         string nameFormat = GetSettingValue(
@@ -158,20 +246,36 @@ public sealed class TrackExtractorScript : AbstractScript
             "OverwriteExisting",
             false);
 
+        return (baseDir, nameFormat, overwrite, null);
+    }
+
+    /// <summary>
+    /// Строит аргументы One-Pass извлечения дорожек и накапливает списки пропусков и предупреждений.
+    /// </summary>
+    private (
+        List<string> FfmpegArgs,
+        List<string> FilesToExtract,
+        Dictionary<string, (int TrackId, string FileName)> TrackMetaByPath,
+        List<string> SkippedValid,
+        List<string> SkippedMessages,
+        List<string> DuplicateWarnings) PlanTrackExtraction(
+        string filePath,
+        string baseDir,
+        Dictionary<string, object> settings,
+        int fileIndex,
+        string nameFormat,
+        MediaStructure structure,
+        List<int>? selectedTrackIds,
+        bool hasTracks,
+        bool overwrite)
+    {
         var filesToExtract = new List<string>();
         var trackMetaByPath = new Dictionary<string, (int TrackId, string FileName)>(StringComparer.OrdinalIgnoreCase);
-        var fontsToExtract = new List<string>();
-        var fontMetaByPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var fontByPlannedPath = new Dictionary<string, MediaAttachment>(StringComparer.OrdinalIgnoreCase);
         var skippedValid = new List<string>();
         var skippedMessages = new List<string>();
-        var extractResults = new List<string>();
-        var validTracks = new List<string>();
-        var validFonts = new List<string>();
         var ffmpegArgs = new List<string>();
         var duplicateWarnings = new List<string>();
 
-        // 4. Аргументы One-Pass извлечения дорожек
         if (hasTracks && selectedTrackIds != null)
         {
             AddTrackArguments(
@@ -191,7 +295,30 @@ public sealed class TrackExtractorScript : AbstractScript
                 duplicateWarnings);
         }
 
-        // 5. План извлечения шрифтов: заглушки удаляются, валидные пропускаются
+        return (ffmpegArgs, filesToExtract, trackMetaByPath, skippedValid, skippedMessages, duplicateWarnings);
+    }
+
+    /// <summary>
+    /// Планирует извлечение шрифтов: коллизии разводятся, заглушки удаляются, валидные пропускаются.
+    /// </summary>
+    private (
+        List<string> FontsToExtract,
+        Dictionary<string, string> FontMetaByPath,
+        Dictionary<string, MediaAttachment> FontByPlannedPath) PlanFontExtraction(
+        string filePath,
+        string baseDir,
+        MediaStructure structure,
+        List<int>? selectedAttachmentIds,
+        bool hasAttachments,
+        bool overwrite,
+        List<string> skippedValid,
+        List<string> skippedMessages,
+        List<string> duplicateWarnings)
+    {
+        var fontsToExtract = new List<string>();
+        var fontMetaByPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var fontByPlannedPath = new Dictionary<string, MediaAttachment>(StringComparer.OrdinalIgnoreCase);
+
         PlanFonts(
             filePath,
             baseDir,
@@ -206,27 +333,31 @@ public sealed class TrackExtractorScript : AbstractScript
             skippedMessages,
             duplicateWarnings);
 
-        // 6. Если извлекать нечего — повторная обработка не требуется
-        int expectedCount = filesToExtract.Count + fontsToExtract.Count;
-        ExecutionResult? alreadyProcessed = BuildAlreadyProcessedResult(
-            expectedCount,
-            skippedValid,
-            skippedMessages,
-            results,
-            progressCallback,
-            fileIndex,
-            totalCount,
-            context);
+        return (fontsToExtract, fontMetaByPath, fontByPlannedPath);
+    }
 
-        if (alreadyProcessed is not null)
-        {
-            return alreadyProcessed;
-        }
-
-        // 7. Снепшот состояния артефактов дорожек до запуска FFmpeg для проверки свежести
+    /// <summary>
+    /// Снимает снепшоты артефактов дорожек, запускает One-Pass извлечение FFmpeg и проверяет результат.
+    /// </summary>
+    private async Task<ExecutionResult?> RunTrackExtractionAsync(
+        string filePath,
+        List<string> ffmpegArgs,
+        MediaStructure structure,
+        List<string> filesToExtract,
+        bool overwrite,
+        Dictionary<string, (int TrackId, string FileName)> trackMetaByPath,
+        List<string> duplicateWarnings,
+        List<string> results,
+        List<string> validTracks,
+        List<string> extractResults,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context,
+        CancellationToken cancellationToken)
+    {
         Dictionary<string, (long Length, DateTime MtimeUtc)> trackSnapshots = CaptureTrackSnapshots(filesToExtract);
 
-        // 8. Запуск FFmpeg для One-Pass извлечения дорожек
         if (ffmpegArgs.Count > 0)
         {
             _logService.Write("script.track_extractor.ffmpeg_started", LogLevel.Debug, LogStatus.Running, $"Запущен FFmpeg для извлечения дорожек одним проходом из '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("Tool", "ffmpeg").With("InputName", LogProps.FileName(filePath)));
@@ -260,7 +391,26 @@ public sealed class TrackExtractorScript : AbstractScript
             CollectValidTracks(filesToExtract, trackSnapshots, overwrite, trackMetaByPath, validTracks, extractResults);
         }
 
-        // 9. Последовательное извлечение отобранных шрифтов с проверкой артефакта
+        return null;
+    }
+
+    /// <summary>
+    /// Извлекает отобранные шрифты, если они запланированы и выбраны пользователем.
+    /// </summary>
+    private async Task ExtractFontsIfPlannedAsync(
+        string filePath,
+        MediaStructure structure,
+        List<string> fontsToExtract,
+        Dictionary<string, MediaAttachment> fontByPlannedPath,
+        bool overwrite,
+        bool hasAttachments,
+        List<int>? selectedAttachmentIds,
+        int fileIndex,
+        int totalCount,
+        ScriptProgressCallback progressCallback,
+        List<string> validFonts,
+        List<string> extractResults)
+    {
         if (fontsToExtract.Count > 0 && hasAttachments && selectedAttachmentIds != null)
         {
             await ExtractFontsAsync(
@@ -275,15 +425,31 @@ public sealed class TrackExtractorScript : AbstractScript
                 validFonts,
                 extractResults);
         }
+    }
 
-        if (IsCancelled)
-        {
-            return BuildCancelledAfterFontsResult(filePath, validTracks, validFonts, results, context);
-        }
-
+    /// <summary>
+    /// Формирует итоговый результат извлечения по проверенным артефактам и перехватывает непойманные исключения.
+    /// </summary>
+    private ExecutionResult FinalizeExtraction(
+        string filePath,
+        int expectedCount,
+        List<string> filesToExtract,
+        List<string> fontsToExtract,
+        List<string> validTracks,
+        List<string> validFonts,
+        Dictionary<string, (int TrackId, string FileName)> trackMetaByPath,
+        Dictionary<string, string> fontMetaByPath,
+        List<string> extractResults,
+        List<string> skippedMessages,
+        List<string> duplicateWarnings,
+        List<string> results,
+        ScriptProgressCallback progressCallback,
+        int fileIndex,
+        int totalCount,
+        ExecutionContext context)
+    {
         try
         {
-            // 10. Итоговые сообщения строятся только по проверенным артефактам
             AppendExtractedMessages(validTracks, validFonts, trackMetaByPath, fontMetaByPath, extractResults);
 
             results.AddRange(skippedMessages);
