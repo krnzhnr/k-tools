@@ -89,6 +89,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\KTools.Core\KTools.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- Тестам нужен доступ к точке расширения Job Object (ActiveProcessTracker.JobObjectApi). -->
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
       <_Parameter1>KTools.App.Tests</_Parameter1>

@@ -3,6 +3,7 @@ using FluentAssertions;
 
 using KTools_App.Core;
 using KTools_App.Tests.TestHelpers;
+using KTools_App.UI;
 
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -13,10 +14,10 @@ namespace KTools_App.Tests.Core;
 /// Юнит-тесты элемента очереди файлов FileQueueItem.
 /// Проверяют конструктор (FileSizeStr для файлов/URL/несуществующих/null),
 /// INPC-уведомления всех изменяемых свойств, синхронность HasCropBadge
-/// и соответствие State визуальным свойствам для всех 6 состояний
+/// и соответствие State визуальным функциям FileStatusVisuals для всех состояний
 /// FileProcessingState.
-/// Ограничение: StatusIconBrush использует статические SolidColorBrush (WinRT),
-/// что требует XAML-среды, — поэтому проверяется только managed-логика иконок.
+/// Ограничение: FileStatusVisuals.StatusIconBrush создаёт SolidColorBrush (WinRT),
+/// что требует XAML-среды, — поэтому проверяются только видимость и иконки.
 /// Свойство ShowSubtitlesSelector читает статический App.Services (null вне приложения) — не тестируется.
 /// Все комментарии выполнены на русском языке.
 /// </summary>
@@ -310,18 +311,18 @@ public class FileQueueItemTests
         // Act
         item.State = FileProcessingState.Processing;
 
-        // Assert
-        recorder.GetEventsFor(nameof(FileQueueItem.State)).Should().HaveCount(1);
-        recorder.GetEventsFor(nameof(FileQueueItem.ProgressRingVisibility)).Should().HaveCount(1);
-        recorder.GetEventsFor(nameof(FileQueueItem.StatusIconVisibility)).Should().HaveCount(1);
-        recorder.GetEventsFor(nameof(FileQueueItem.IsProgressIndeterminate)).Should().HaveCount(1);
-        recorder.GetEventsFor(nameof(FileQueueItem.StatusIcon)).Should().HaveCount(1);
-        recorder.GetEventsFor(nameof(FileQueueItem.IsDeleteEnabled)).Should().HaveCount(1);
+        // Assert — визуальные свойства вынесены в FileStatusVisuals и x:Bind-функции,
+        // пересчитываются по уведомлению State; собственных уведомлений у них нет.
+        recorder.AllEvents.Select(e => e.PropertyName).Should().Equal(
+            nameof(FileQueueItem.State),
+            nameof(FileQueueItem.IsProgressIndeterminate),
+            nameof(FileQueueItem.IsDeleteEnabled),
+            nameof(FileQueueItem.IsRetryVisible));
         recorder.Detach();
     }
 
     /// <summary>
-    /// Проверяет соответствие State визуальным managed-свойствам
+    /// Проверяет соответствие State визуальным функциям FileStatusVisuals
     /// для ВСЕХ 6 состояний FileProcessingState (критично для UI-синхронизации).
     /// </summary>
     [TestMethod]
@@ -345,11 +346,11 @@ public class FileQueueItemTests
             item.State = pair.Key;
 
             // Assert
-            item.ProgressRingVisibility.Should().Be(pair.Value.Ring,
+            FileStatusVisuals.ProgressRingVisibility(pair.Key).Should().Be(pair.Value.Ring,
                 $"ProgressRingVisibility для {pair.Key}");
-            item.StatusIconVisibility.Should().Be(pair.Value.Icon,
+            FileStatusVisuals.StatusIconVisibility(pair.Key).Should().Be(pair.Value.Icon,
                 $"StatusIconVisibility для {pair.Key}");
-            item.StatusIcon.Should().Be(pair.Value.Glyph,
+            FileStatusVisuals.StatusIcon(pair.Key).Should().Be(pair.Value.Glyph,
                 $"StatusIcon для {pair.Key}");
         }
     }

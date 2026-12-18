@@ -80,6 +80,9 @@ public class XamlContractTests
 
     private static Assembly AppAssembly => typeof(KTools_App.App).Assembly;
 
+    /// <summary>Сборка KTools.Core: после разделения на проекты типы моделей живут в ней.</summary>
+    private static Assembly CoreAssembly => typeof(KTools_App.Core.AbstractScript).Assembly;
+
     // ====================================================================
     // 1. x:Class → реальный тип
     // ====================================================================
@@ -182,12 +185,20 @@ public class XamlContractTests
 
         // Пробуем Outer.Inner (вложенный класс) и потом Outer
         string fullName = $"{ns}.{typeName}";
-        Type? type = AppAssembly.GetType(fullName);
+        Type? type = FindProductionType(fullName);
         if (type == null && typeName.Contains('.'))
         {
-            type = AppAssembly.GetType($"{ns}.{typeName.Split('.')[0]}");
+            type = FindProductionType($"{ns}.{typeName.Split('.')[0]}");
         }
         return type;
+    }
+
+    /// <summary>
+    /// Ищет тип по полному имени в сборках production-кода: KTools.App и KTools.Core.
+    /// </summary>
+    private static Type? FindProductionType(string fullName)
+    {
+        return AppAssembly.GetType(fullName) ?? CoreAssembly.GetType(fullName);
     }
 
     [TestMethod]
@@ -313,7 +324,7 @@ public class XamlContractTests
                 Type? resolved = ResolveXamlTypeReference(typeRef, content);
                 if (resolved == null)
                 {
-                    violations.Add($"{Path.GetFileName(path)}: x:DataType '{typeRef}' не резолвится в тип KTools.App");
+                    violations.Add($"{Path.GetFileName(path)}: x:DataType '{typeRef}' не резолвится в тип KTools.App или KTools.Core");
                 }
             }
         }

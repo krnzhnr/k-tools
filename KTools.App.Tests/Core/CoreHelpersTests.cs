@@ -6,6 +6,7 @@ using System.Diagnostics;
 using FluentAssertions;
 
 using KTools_App.Core;
+using KTools_App.UI;
 
 namespace KTools_App.Tests.Core;
 
@@ -497,7 +498,7 @@ public class CoreHelpersTests
     }
 
     /// <summary>
-    /// Проверяет, что CategoryBgColor корректно распознаёт категории
+    /// Проверяет, что ScriptCategoryVisuals.CategoryBackground корректно распознаёт категории
     /// и возвращает Default-кисть для пустой категории.
     /// ВНИМАНИЕ: SolidColorBrush требует XAML-среды, поэтому тест проверяет
     /// только исключение (или отсутствие) при обращении — в headless-режиме
@@ -512,8 +513,8 @@ public class CoreHelpersTests
         var unknown = new ScriptInfo { Category = "Несуществующая" };
 
         // Act
-        var videoBg = video.CategoryBgColor;
-        var defaultBg = unknown.CategoryBgColor;
+        var videoBg = ScriptCategoryVisuals.CategoryBackground(video.Category);
+        var defaultBg = ScriptCategoryVisuals.CategoryBackground(unknown.Category);
 
         // Assert
         videoBg.Should().NotBeNull();

@@ -6,11 +6,6 @@ using System.Runtime.CompilerServices;
 using KTools_App.Models;
 using KTools_App.Services.Contracts;
 
-using Microsoft.UI.Dispatching;
-using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Media;
-
 namespace KTools_App.Core;
 
 /// <summary>
@@ -45,7 +40,7 @@ public enum FileProcessingState
 /// </summary>
 public sealed class FileQueueItem : INotifyPropertyChanged
 {
-    private readonly DispatcherQueue? _dispatcherQueue;
+    private readonly SynchronizationContext? _syncContext;
     private double _progress;
     private string _status = "Ожидание";
     private FileProcessingState _state = FileProcessingState.Pending;
@@ -58,15 +53,7 @@ public sealed class FileQueueItem : INotifyPropertyChanged
 
     public FileQueueItem(string filePath, ISettingsManager? settingsManager = null)
     {
-        try
-        {
-            _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
-        }
-        catch
-        {
-            // Игнорируем ошибку при вызове в юнит-тестах вне WinUI потока
-            _dispatcherQueue = null;
-        }
+        _syncContext = SynchronizationContext.Current;
         FilePath = filePath;
         FileName = Diagnostics.LogProps.FileName(filePath);
         _settingsManager = settingsManager;
@@ -324,11 +311,7 @@ public sealed class FileQueueItem : INotifyPropertyChanged
             {
                 _state = value;
                 OnPropertyChanged();
-                OnPropertyChanged(nameof(ProgressRingVisibility));
-                OnPropertyChanged(nameof(StatusIconVisibility));
                 OnPropertyChanged(nameof(IsProgressIndeterminate));
-                OnPropertyChanged(nameof(StatusIcon));
-                OnPropertyChanged(nameof(StatusIconBrush));
                 OnPropertyChanged(nameof(IsDeleteEnabled));
                 OnPropertyChanged(nameof(IsRetryVisible));
             }
@@ -371,31 +354,6 @@ public sealed class FileQueueItem : INotifyPropertyChanged
     }
 
     public string ProgressText => $"{Progress:F0}%";
-
-    /// <summary>
-    /// Видимость кольцевого прогресс-бара. Показывается только в состоянии Processing.
-    /// </summary>
-    public Visibility ProgressRingVisibility
-    {
-        get
-        {
-            return State == FileProcessingState.Processing ? Visibility.Visible : Visibility.Collapsed;
-        }
-    }
-
-    /// <summary>
-    /// Видимость иконки статуса обработки файла. Скрывает иконку во время выполнения активной обработки файла,
-    /// чтобы вместо нее отображался кольцевой индикатор прогресса (ProgressRing).
-    /// </summary>
-    public Visibility StatusIconVisibility
-    {
-        get
-        {
-            return ProgressRingVisibility == Visibility.Visible
-                ? Visibility.Collapsed
-                : Visibility.Visible;
-        }
-    }
 
     /// <summary>
     /// Указывает, является ли прогресс неопределенным (когда обработка только началась и прогресс равен 0).
@@ -495,67 +453,6 @@ public sealed class FileQueueItem : INotifyPropertyChanged
         };
     }
 
-    /// <summary>
-    /// Иконка статуса обработки файла.
-    /// </summary>
-    public Symbol StatusIcon
-    {
-        get
-        {
-            switch (State)
-            {
-                case FileProcessingState.Completed:
-                case FileProcessingState.Skipped:
-                case FileProcessingState.PartiallySucceeded:
-                    return Symbol.Accept;
-                case FileProcessingState.Failed:
-                case FileProcessingState.Cancelled:
-                    return Symbol.Cancel;
-                default:
-                    return Symbol.Clock;
-            }
-        }
-    }
-
-    private static readonly SolidColorBrush CompletedBrush = new(Microsoft.UI.ColorHelper.FromArgb(255, 34, 180, 115)); // Зеленый
-    private static readonly SolidColorBrush FailedBrush = new(Microsoft.UI.ColorHelper.FromArgb(255, 232, 17, 35));     // Красный
-    private static readonly SolidColorBrush CancelledBrush = new(Microsoft.UI.ColorHelper.FromArgb(255, 128, 128, 128)); // Серый
-    private static readonly SolidColorBrush SecondaryFallbackBrush = new(Microsoft.UI.ColorHelper.FromArgb(255, 150, 150, 150)); // Нейтральный вторичный
-
-    /// <summary>
-    /// Цвет иконки статуса.
-    /// </summary>
-    public Brush StatusIconBrush
-    {
-        get
-        {
-            switch (State)
-            {
-                case FileProcessingState.Completed:
-                case FileProcessingState.Skipped:
-                    return CompletedBrush;
-                case FileProcessingState.Failed:
-                    return FailedBrush;
-                case FileProcessingState.Cancelled:
-                    if (Application.Current != null &&
-                        Application.Current.Resources.TryGetValue("TextFillColorTertiaryBrush", out var tertObj) &&
-                        tertObj is Brush tertBrush)
-                    {
-                        return tertBrush;
-                    }
-                    return CancelledBrush;
-                default:
-                    if (Application.Current != null &&
-                        Application.Current.Resources.TryGetValue("TextFillColorSecondaryBrush", out var secObj) &&
-                        secObj is Brush secBrush)
-                    {
-                        return secBrush;
-                    }
-                    return SecondaryFallbackBrush;
-            }
-        }
-    }
-
     private DownloadFormatItem? _selectedFormat;
     private DownloadSubtitleItem? _selectedSubtitle;
     private string _displayName = string.Empty;
@@ -583,18 +480,6 @@ public sealed class FileQueueItem : INotifyPropertyChanged
     /// Флаг наличия результатов анализа битрейта для активизации иконки графика.
     /// </summary>
     public bool HasBitrateData => BitrateData != null;
-
-    /// <summary>
-    /// Открыть окно GPU-графика битрейта Win2D для данного файла.
-    /// </summary>
-    public void OpenBitrateGraph()
-    {
-        if (BitrateData != null)
-        {
-            var win = new UI.BitrateViewerWindow(BitrateData);
-            win.Activate();
-        }
-    }
 
     public System.Collections.ObjectModel.ObservableCollection<DownloadFormatItem> AvailableFormats { get; } = new();
     public System.Collections.ObjectModel.ObservableCollection<DownloadSubtitleItem> AvailableSubtitles { get; } = new();
@@ -781,9 +666,9 @@ public sealed class FileQueueItem : INotifyPropertyChanged
         var handler = PropertyChanged;
         if (handler != null)
         {
-            if (_dispatcherQueue != null && !_dispatcherQueue.HasThreadAccess)
+            if (_syncContext != null && _syncContext != SynchronizationContext.Current)
             {
-                _dispatcherQueue.TryEnqueue(() => handler.Invoke(this, new PropertyChangedEventArgs(prop)));
+                _syncContext.Post(_ => handler.Invoke(this, new PropertyChangedEventArgs(prop)), null);
             }
             else
             {

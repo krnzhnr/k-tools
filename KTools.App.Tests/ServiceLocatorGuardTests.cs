@@ -3,6 +3,8 @@ using System.Text.RegularExpressions;
 
 using FluentAssertions;
 
+using KTools_App.Tests.TestHelpers;
+
 namespace KTools_App.Tests;
 
 /// <summary>
@@ -18,8 +20,6 @@ namespace KTools_App.Tests;
 [TestClass]
 public class ServiceLocatorGuardTests
 {
-    private static string AppSourceDirectory { get; } = ResolveAppSourceDirectory();
-
     private static readonly Regex LocatorPattern = new(
         @"(?:App\s*\.\s*Services|_serviceProvider|provider)\s*\.\s*Get(?:Required)?Service\s*<",
         RegexOptions.CultureInvariant);
@@ -83,7 +83,7 @@ public class ServiceLocatorGuardTests
     public void ServiceLocator_DebugBuild_ValidatesScopes()
     {
         // Arrange
-        string appXaml = Path.Combine(AppSourceDirectory, "App.xaml.cs");
+        string appXaml = ProductionSourceProjects.FindFile("App.xaml.cs");
         string text = File.ReadAllText(appXaml);
 
         // Act
@@ -123,39 +123,13 @@ public class ServiceLocatorGuardTests
 
     private static IEnumerable<string> FindProductionSources()
     {
-        return Directory.EnumerateFiles(AppSourceDirectory, "*.cs", SearchOption.AllDirectories)
-            .Where(path => !path.Contains(
-                $"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}",
-                StringComparison.OrdinalIgnoreCase))
-            .Where(path => !path.Contains(
-                $"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}",
-                StringComparison.OrdinalIgnoreCase))
-            .OrderBy(path => path, StringComparer.Ordinal);
+        // Скан охватывает оба проекта production-кода: KTools.App и KTools.Core.
+        return ProductionSourceProjects.EnumerateSourceFiles()
+            .Select(entry => entry.Path);
     }
 
     private static string Relative(string path)
     {
-        string root = Path.GetFullPath(AppSourceDirectory + Path.DirectorySeparatorChar);
-        string full = Path.GetFullPath(path);
-        return full.StartsWith(root, StringComparison.OrdinalIgnoreCase)
-            ? full.Substring(root.Length)
-            : Path.GetFileName(full);
-    }
-
-    private static string ResolveAppSourceDirectory()
-    {
-        var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        while (directory is not null)
-        {
-            string candidate = Path.Combine(directory.FullName, "KTools.App");
-            if (Directory.Exists(candidate) && File.Exists(Path.Combine(candidate, "KTools.App.csproj")))
-            {
-                return candidate;
-            }
-
-            directory = directory.Parent;
-        }
-
-        throw new DirectoryNotFoundException("Каталог KTools.App не найден");
+        return ProductionSourceProjects.Relative(path);
     }
 }

@@ -3,6 +3,8 @@ using System.Text.RegularExpressions;
 
 using FluentAssertions;
 
+using KTools_App.Tests.TestHelpers;
+
 namespace KTools_App.Tests.Diagnostics;
 
 /// <summary>
@@ -37,11 +39,14 @@ public sealed class SourceReplacementWordingTests
         "VideoEncodingScript.cs"
     };
 
-    /// <summary>Корень проекта KTools.App (три уровня вверх от тестовой bin-папки исходников).</summary>
-    private static readonly string AppRoot = FindAppRoot();
+    /// <summary>Скрипты production-кода: каталог Scripts каждого проекта, где он есть.</summary>
+    private static string[] FindProductionScripts() =>
+        ProductionSourceProjects
+            .EnumerateDirectory("Scripts", "*.cs", SearchOption.TopDirectoryOnly)
+            .ToArray();
 
     private static string ReadScript(string script) =>
-        File.ReadAllText(Path.Combine(AppRoot, "Scripts", script));
+        File.ReadAllText(ProductionSourceProjects.FindFile(Path.Combine("Scripts", script)));
 
     /// <summary>
     /// Опасные формулировки не должны появляться ни в одном production-скрипте:
@@ -51,7 +56,7 @@ public sealed class SourceReplacementWordingTests
     public void SourceReplacement_ProductionScripts_ContainNoDangerousWording()
     {
         // Arrange
-        string[] productionScripts = Directory.GetFiles(Path.Combine(AppRoot, "Scripts"), "*.cs");
+        string[] productionScripts = FindProductionScripts();
 
         // Act
         var offenders = productionScripts
@@ -138,39 +143,15 @@ public sealed class SourceReplacementWordingTests
         HashSet<string> replacing = new(ReplacingScripts, StringComparer.OrdinalIgnoreCase);
 
         // Act
-        string[] offenders = Directory.GetFiles(Path.Combine(AppRoot, "Scripts"), "*.cs")
-            .Select(Path.GetFileName)
-            .Where(name => name is not null && !replacing.Contains(name!))
-            .Where(name => DangerousPhrases.Any(phrase => File
-                .ReadAllText(Path.Combine(AppRoot, "Scripts", name!))
-                .Contains(phrase, StringComparison.OrdinalIgnoreCase)))
-            .ToArray()!;
+        string[] offenders = FindProductionScripts()
+            .Select(file => new { Name = Path.GetFileName(file), Text = File.ReadAllText(file) })
+            .Where(entry => entry.Name is not null && !replacing.Contains(entry.Name!))
+            .Where(entry => DangerousPhrases.Any(phrase =>
+                entry.Text.Contains(phrase, StringComparison.OrdinalIgnoreCase)))
+            .Select(entry => entry.Name!)
+            .ToArray();
 
         // Assert
         offenders.Should().BeEmpty("опасная формулировка замены оригинала недопустима в любом скрипте");
-    }
-
-    private static string FindAppRoot()
-    {
-        string dir = AppContext.BaseDirectory;
-        for (int i = 0; i < 8; i++)
-        {
-            string candidate = Path.Combine(dir, "KTools.App", "MainPage.xaml");
-            if (File.Exists(candidate))
-            {
-                return Path.Combine(dir, "KTools.App");
-            }
-
-            string? parent = Path.GetDirectoryName(dir);
-            if (parent is null)
-            {
-                break;
-            }
-
-            dir = parent;
-        }
-
-        throw new InvalidOperationException(
-            "Не удалось найти корень проекта KTools.App от " + AppContext.BaseDirectory);
     }
 }

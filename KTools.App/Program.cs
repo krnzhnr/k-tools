@@ -1,4 +1,5 @@
-﻿using KTools_App.Services.Contracts;
+﻿using KTools_App.Core;
+using KTools_App.Services.Contracts;
 
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -26,7 +27,7 @@ public static class Program
     /// новая копия ждёт освобождения single-instance ключа и занимает место первичного экземпляра.
     /// Парсером аргументов игнорируется (не является существующим путём).
     /// </summary>
-    public const string TakeoverArgument = "--takeover";
+    public const string TakeoverArgument = BuildInfo.TakeoverArgument;
 
     private static readonly TimeSpan TakeoverWaitTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan TakeoverPollInterval = TimeSpan.FromMilliseconds(250);
