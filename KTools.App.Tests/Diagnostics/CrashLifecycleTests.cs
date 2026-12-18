@@ -1352,18 +1352,7 @@ public sealed class CrashLifecycleTests
 
     private static string FindAppFile(string fileName)
     {
-        string? directory = AppContext.BaseDirectory;
-        for (int index = 0; index < 8 && directory is not null; index++)
-        {
-            string candidate = Path.Combine(directory, "KTools.App", fileName);
-            if (File.Exists(candidate))
-            {
-                return candidate;
-            }
-
-            directory = Path.GetDirectoryName(directory);
-        }
-
-        throw new FileNotFoundException(fileName);
+        // Файл ищется в обоих проектах production-кода: часть файлов переехала в KTools.Core.
+        return ProductionSourceProjects.FindFile(fileName);
     }
 }

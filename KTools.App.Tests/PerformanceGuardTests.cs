@@ -406,7 +406,7 @@ public class PerformanceGuardTests
     [TestMethod]
     public void ExtractAttachmentAsync_UsesNullOutputSoFfmpegReturnsSuccess()
     {
-        string source = File.ReadAllText(GetRepositoryFile("KTools.App", "Infrastructure", "FFmpegRunner.cs"));
+        string source = File.ReadAllText(GetRepositoryFile("Infrastructure", "FFmpegRunner.cs"));
 
         int index = source.IndexOf("public async Task<ProcessResult> ExtractAttachmentAsync", StringComparison.Ordinal);
         index.Should().BeGreaterThan(0);
@@ -496,8 +496,8 @@ public class PerformanceGuardTests
     [TestMethod]
     public void SourceGuard_ScriptsAndInfrastructure_ContainNoBlockingWaits()
     {
-        var files = GetSourceFiles("KTools.App", "Scripts")
-            .Concat(GetSourceFiles("KTools.App", "Infrastructure"))
+        var files = GetSourceFiles("Scripts")
+            .Concat(GetSourceFiles("Infrastructure"))
             .ToList();
 
         if (files.Count == 0)
@@ -545,7 +545,7 @@ public class PerformanceGuardTests
         typeof(IDependencyManager).GetMethod("RemoveDependencyAsync").Should().NotBeNull();
 
         // В исходнике реализации не должно быть блокирующих ожиданий.
-        string source = File.ReadAllText(GetRepositoryFile("KTools.App", "Core", "DependencyManager.cs"));
+        string source = File.ReadAllText(GetRepositoryFile("Core", "DependencyManager.cs"));
         source.Should().NotContain("GetAwaiter().GetResult",
             "в DependencyManager нельзя синхронно ждать async-код: это вешает UI-поток");
         source.Should().NotContain("Thread.Sleep",
@@ -559,7 +559,7 @@ public class PerformanceGuardTests
     [TestMethod]
     public void SourceGuard_LogService_DoesNotWriteEachLineSynchronously()
     {
-        string source = File.ReadAllText(GetRepositoryFile("KTools.App", "Services", "Implementations", "LogService.cs"));
+        string source = File.ReadAllText(GetRepositoryFile("Services", "Implementations", "LogService.cs"));
 
         source.Should().NotContain("File.AppendAllText(",
             "запись журнала должна идти через буферизованный StreamWriter, а не открывать файл на каждую строку");
@@ -572,7 +572,7 @@ public class PerformanceGuardTests
     [TestMethod]
     public void SourceGuard_WorkPanelViewModel_KeepsProgressThrottle()
     {
-        string source = File.ReadAllText(GetRepositoryFile("KTools.App", "ViewModels", "WorkPanelViewModel.cs"));
+        string source = File.ReadAllText(GetRepositoryFile("ViewModels", "WorkPanelViewModel.cs"));
 
         source.Should().Contain("ShouldEmitProgress");
         source.Should().Contain("LastProgressEmit");
@@ -585,7 +585,7 @@ public class PerformanceGuardTests
     [TestMethod]
     public void SourceGuard_ScriptSettingsControl_KeepsLazyBuild()
     {
-        string source = File.ReadAllText(GetRepositoryFile("KTools.App", "UI", "Controls", "ScriptSettingsControl.xaml.cs"));
+        string source = File.ReadAllText(GetRepositoryFile("UI", "Controls", "ScriptSettingsControl.xaml.cs"));
 
         source.Should().Contain("EnsureSettingsUI");
         source.Should().Contain("GenerateSettingsUIIfPending");
@@ -616,38 +616,48 @@ public class PerformanceGuardTests
         return null;
     }
 
+    /// <summary>
+    /// Находит файл production-кода по пути относительно корня проекта среди
+    /// KTools.App и KTools.Core; недоступность файла пропускает тест.
+    /// </summary>
     private static string GetRepositoryFile(params string[] relativeParts)
     {
-        string? root = TryGetRepositoryRoot();
-        if (root == null)
+        string? found = null;
+        foreach (string root in ProductionSourceProjects.Roots)
+        {
+            string candidate = Path.Combine(new[] { root }.Concat(relativeParts).ToArray());
+            if (File.Exists(candidate))
+            {
+                found = candidate;
+                break;
+            }
+        }
+
+        if (found == null)
         {
             Assert.Inconclusive(
-                "Корень репозитория недоступен: тест сканирования исходников пропускается.");
+                $"Файл не найден: {string.Join(Path.DirectorySeparatorChar, relativeParts)}");
         }
 
-        string path = Path.Combine(new[] { root! }.Concat(relativeParts).ToArray());
-        if (!File.Exists(path))
-        {
-            Assert.Inconclusive($"Файл не найден: {path}");
-        }
-
-        return path;
+        return found!;
     }
 
+    /// <summary>
+    /// Перечисляет .cs-файлы каталога относительно корня проекта в обоих проектах
+    /// production-кода (KTools.App и KTools.Core): область сканирования не сужается.
+    /// </summary>
     private static IEnumerable<string> GetSourceFiles(params string[] relativeParts)
     {
-        string? root = TryGetRepositoryRoot();
-        if (root == null)
+        List<string> files = new();
+        foreach (string root in ProductionSourceProjects.Roots)
         {
-            return Array.Empty<string>();
+            string dir = Path.Combine(new[] { root }.Concat(relativeParts).ToArray());
+            if (Directory.Exists(dir))
+            {
+                files.AddRange(Directory.GetFiles(dir, "*.cs", SearchOption.TopDirectoryOnly));
+            }
         }
 
-        string dir = Path.Combine(new[] { root }.Concat(relativeParts).ToArray());
-        if (!Directory.Exists(dir))
-        {
-            return Array.Empty<string>();
-        }
-
-        return Directory.GetFiles(dir, "*.cs", SearchOption.TopDirectoryOnly);
+        return files;
     }
 }

@@ -1082,9 +1082,10 @@ public sealed partial class FileListControl : UserControl
 
     private void OpenBitrateGraphButton_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is Button btn && btn.DataContext is FileQueueItem item)
+        if (sender is Button btn && btn.DataContext is FileQueueItem item && item.BitrateData is { } bitrateData)
         {
-            item.OpenBitrateGraph();
+            var win = new BitrateViewerWindow(bitrateData);
+            win.Activate();
         }
     }
 

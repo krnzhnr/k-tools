@@ -44,7 +44,7 @@ public sealed class InstallLocationService : IInstallLocationService
     {
         // Диагностические сборки проверку пропускают: запуск из bin-каталога
         // никогда не должен считаться неосновной копией.
-        if (App.IsDiagnosticBuild)
+        if (KTools_App.Core.BuildInfo.IsDiagnosticBuild)
         {
             return null;
         }
@@ -129,7 +129,7 @@ public sealed class InstallLocationService : IInstallLocationService
             Process.Start(new ProcessStartInfo
             {
                 FileName = info.RegisteredExecutablePath,
-                Arguments = Program.TakeoverArgument,
+                Arguments = KTools_App.Core.BuildInfo.TakeoverArgument,
                 UseShellExecute = true
             });
 

@@ -72,12 +72,7 @@ public partial class App : Application
     /// <summary>
     /// Признак диагностической сборки, в которой по умолчанию включается уровень Debug.
     /// </summary>
-    internal static bool IsDiagnosticBuild =>
-#if DEBUG
-        true;
-#else
-        false;
-#endif
+    internal static bool IsDiagnosticBuild => BuildInfo.IsDiagnosticBuild;
 
     /// <summary>
     /// Определяет минимальный уровень журналирования при запуске.
