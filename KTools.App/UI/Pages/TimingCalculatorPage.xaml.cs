@@ -8,6 +8,7 @@ using KTools_App.Services.Contracts;
 
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
@@ -61,6 +62,9 @@ public sealed class TimingHistoryEntry
 public sealed partial class TimingCalculatorPage
 {
     private const string SourceName = nameof(TimingCalculatorPage);
+
+    // AutomationId кнопки удаления записи из шаблона карточки истории (XAML).
+    private const string DeleteHistoryEntryAutomationId = "DeleteHistoryEntryButton";
     private readonly ILogService _logService;
     private readonly ISettingsManager _settingsManager;
     private bool _isUpdatingText = false;
@@ -997,5 +1001,169 @@ public sealed partial class TimingCalculatorPage
             "История расчётов сдвига очищена",
             source: SourceName,
             properties: LogProps.Create("Count", 0));
+    }
+
+    /// <summary>
+    /// Смоук-хук (tools/smoke.py, шаг timing-calculator): вводит пару времён тем же
+    /// путём, что вставка из буфера обмена, — нормализует текст маски
+    /// (<see cref="NormalizeTimeText"/>) и пересчитывает результат
+    /// (<see cref="UpdateCalculation"/>). Нераспознанное значение заменяется
+    /// исходной маской, как при потере фокуса.
+    /// </summary>
+    /// <param name="before">Исходное время («до»).</param>
+    /// <param name="after">Целевое время («после»).</param>
+    internal void EnterTimePairForSelfTest(string before, string after)
+    {
+        _isUpdatingText = true;
+        try
+        {
+            TimeBeforeBox.Text = NormalizeTimeText(before) ?? DefaultTime;
+            TimeAfterBox.Text = NormalizeTimeText(after) ?? DefaultTime;
+        }
+        finally
+        {
+            _isUpdatingText = false;
+        }
+
+        UpdateCalculation();
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг negative): записывает в поля времени произвольный текст в обход
+    /// маски и поднимает штатный обработчик потери фокуса (<see cref="TimeBox_LostFocus"/>)
+    /// для каждого поля, как будто пользователь набрал значение и ушёл с поля.
+    /// </summary>
+    /// <param name="before">Текст поля исходного времени.</param>
+    /// <param name="after">Текст поля целевого времени.</param>
+    internal void EnterRawTimeTextForSelfTest(string before, string after)
+    {
+        _isUpdatingText = true;
+        try
+        {
+            TimeBeforeBox.Text = before;
+            TimeAfterBox.Text = after;
+        }
+        finally
+        {
+            _isUpdatingText = false;
+        }
+
+        TimeBox_LostFocus(TimeBeforeBox, new RoutedEventArgs());
+        TimeBox_LostFocus(TimeAfterBox, new RoutedEventArgs());
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг timing-calculator): фиксирует текущую пару полей в истории
+    /// тем же вызовом <see cref="RecordHistory"/>, что и копирование результата
+    /// (без обращения к буферу обмена).
+    /// </summary>
+    internal void RecordHistoryForSelfTest()
+    {
+        RecordHistory(TimeBeforeBox.Text, TimeAfterBox.Text);
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг timing-calculator): перечитывает историю из настроек
+    /// штатным путём страницы (<see cref="RestoreHistory"/>) — для сверки
+    /// исходного состояния списка и возврата снимка истории.
+    /// </summary>
+    internal void ReloadHistoryForSelfTest() => RestoreHistory();
+
+    /// <summary>
+    /// Смоук-хук (шаг timing-calculator): кнопка-карточка записи истории по индексу
+    /// (новейшие первыми). Кнопки удаления и копирования внутри карточки
+    /// пропускаются по их AutomationId из шаблона XAML.
+    /// </summary>
+    /// <param name="index">Индекс записи в <see cref="HistoryItems"/>.</param>
+    /// <returns>Кнопка карточки или null, если запись ещё не построена в дереве.</returns>
+    internal Button? HistoryCardButtonForSelfTest(int index)
+    {
+        List<Button> buttons = CollectHistoryButtonsForSelfTest(null);
+        return index >= 0 && index < buttons.Count ? buttons[index] : null;
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг timing-calculator): кнопка удаления записи истории по индексу
+    /// (AutomationId кнопки удаления из шаблона карточки).
+    /// </summary>
+    /// <param name="index">Индекс записи в <see cref="HistoryItems"/>.</param>
+    /// <returns>Кнопка удаления или null, если запись ещё не построена в дереве.</returns>
+    internal Button? HistoryDeleteButtonForSelfTest(int index)
+    {
+        List<Button> buttons = CollectHistoryButtonsForSelfTest(DeleteHistoryEntryAutomationId);
+        return index >= 0 && index < buttons.Count ? buttons[index] : null;
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг timing-calculator): кнопка страницы по имени элемента XAML.
+    /// </summary>
+    /// <param name="name">Имя элемента x:Name.</param>
+    /// <returns>Кнопка или null, если имя не относится к проверяемым кнопкам.</returns>
+    internal Button? FindButtonForSelfTest(string name) => name switch
+    {
+        nameof(ResetButton) => ResetButton,
+        nameof(ClearHistoryButton) => ClearHistoryButton,
+        _ => null
+    };
+
+    /// <summary>Смоук-хук (шаг timing-calculator): текст поля исходного времени.</summary>
+    internal string TimeBeforeTextForSelfTest => TimeBeforeBox.Text;
+
+    /// <summary>Смоук-хук (шаг timing-calculator): текст поля целевого времени.</summary>
+    internal string TimeAfterTextForSelfTest => TimeAfterBox.Text;
+
+    /// <summary>Смоук-хук (шаг timing-calculator): текст сдвига для Aegisub.</summary>
+    internal string ResultTimeTextForSelfTest => ResultTimeBlock.Text;
+
+    /// <summary>Смоук-хук (шаг timing-calculator): текст сдвига в миллисекундах.</summary>
+    internal string ResultMsTextForSelfTest => ResultMsBlock.Text;
+
+    /// <summary>Смоук-хук (шаг timing-calculator): текст направления сдвига.</summary>
+    internal string DirectionTextForSelfTest => DirectionTextBlock.Text;
+
+    /// <summary>Смоук-хук (шаг timing-calculator): число элементов списка истории.</summary>
+    internal int HistoryListCountForSelfTest => HistoryList.Items.Count;
+
+    /// <summary>Смоук-хук (шаг timing-calculator): видимость списка истории.</summary>
+    internal bool HistoryListVisibleForSelfTest => HistoryList.Visibility == Visibility.Visible;
+
+    /// <summary>Смоук-хук (шаг timing-calculator): видимость заглушки пустой истории.</summary>
+    internal bool EmptyHistoryTextVisibleForSelfTest => EmptyHistoryText.Visibility == Visibility.Visible;
+
+    /// <summary>Смоук-хук (шаг timing-calculator): доступность кнопки очистки истории.</summary>
+    internal bool ClearHistoryEnabledForSelfTest => ClearHistoryButton.IsEnabled;
+
+    /// <summary>
+    /// Собирает кнопки шаблона карточки истории в порядке списка: при пустом
+    /// фильтре — кнопки-карточки (без AutomationId), иначе — кнопки с заданным
+    /// AutomationId (например, удаление записи).
+    /// </summary>
+    private List<Button> CollectHistoryButtonsForSelfTest(string? automationId)
+    {
+        var buttons = new List<Button>();
+        CollectHistoryButtons(HistoryList, automationId, buttons);
+        return buttons;
+    }
+
+    private static void CollectHistoryButtons(DependencyObject root, string? automationId, List<Button> buttons)
+    {
+        if (root is Button button && MatchesHistoryAutomationId(button, automationId))
+        {
+            buttons.Add(button);
+        }
+
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            CollectHistoryButtons(VisualTreeHelper.GetChild(root, i), automationId, buttons);
+        }
+    }
+
+    private static bool MatchesHistoryAutomationId(Button button, string? automationId)
+    {
+        string actual = AutomationProperties.GetAutomationId(button);
+        return automationId is null
+            ? string.IsNullOrEmpty(actual)
+            : string.Equals(actual, automationId, StringComparison.Ordinal);
     }
 }

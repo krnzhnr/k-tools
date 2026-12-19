@@ -375,4 +375,22 @@ public sealed partial class LogPage
         var selected = System.Linq.Enumerable.ToList(System.Linq.Enumerable.OfType<LogItem>(LogListView.SelectedItems));
         ViewModel.CopySelectedLogs(selected);
     }
+
+    /// <summary>
+    /// Смоук-хук (tools/smoke.py, шаг log-page): число строк, которые список
+    /// вывода журнала получил от коллекции модели представления.
+    /// </summary>
+    internal int LogListItemsCountForSelfTest => LogListView.Items.Count;
+
+    /// <summary>
+    /// Смоук-хук (tools/smoke.py, шаг log-page): кнопка очистки окна журнала,
+    /// привязанная к команде ClearLogsCommand.
+    /// </summary>
+    internal Button ClearLogButtonForSelfTest => ClearLogButton;
+
+    /// <summary>
+    /// Смоук-хук (tools/smoke.py, шаг log-page): сервис журнала, к которому
+    /// страница подключилась при навигации; null до входа на страницу.
+    /// </summary>
+    internal ILogService? LogServiceForSelfTest => _logService;
 }

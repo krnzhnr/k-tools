@@ -3,6 +3,8 @@ using System.Runtime.InteropServices;
 
 using KTools_App.Core;
 using KTools_App.Diagnostics;
+using KTools_App.Infrastructure;
+using KTools_App.Models;
 using KTools_App.Services.Contracts;
 using KTools_App.ViewModels;
 
@@ -53,6 +55,27 @@ public sealed class SubtitlePreviewWindow : Window
         IntPtr lParam);
 
     private readonly SubclassProc? _subclassProcDelegate;
+
+    /// <summary>
+    /// Смоук-хук (шаг subtitle-preview): создаёт модель представления предпросмотра
+    /// с теми же зависимостями из корня композиции, что и рабочая панель перед
+    /// открытием окна. Живёт в UI-слое, где прямое обращение к локатору допустимо.
+    /// </summary>
+    /// <param name="filterState">Состояние фильтрации скрипта субтитров.</param>
+    /// <param name="settingsGroupName">Группа настроек скрипта.</param>
+    /// <param name="settingsManager">Менеджер настроек приложения.</param>
+    /// <returns>Новая модель представления окна предпросмотра.</returns>
+    internal static SubtitlePreviewViewModel CreateViewModelForSelfTest(
+        SubtitleFilterState filterState,
+        string settingsGroupName,
+        ISettingsManager settingsManager)
+        => new(
+            filterState,
+            settingsGroupName,
+            App.Services.GetRequiredService<IAssParser>(),
+            settingsManager,
+            App.Services.GetRequiredService<ILogService>());
+
     /// <summary>
     /// Инициализирует новый экземпляр класса SubtitlePreviewWindow.
     /// </summary>

@@ -20,6 +20,9 @@ namespace KTools_App.UI.Pages;
 /// </summary>
 public sealed partial class SubtitlePreviewPage : Page
 {
+    // Глиф кнопки удаления паттерна из шаблона XAML (Content="&#xE74D;").
+    private const string PatternDeleteGlyph = "\uE74D";
+
     // Курсор «рука»: InputSystemCursor живёт всё время работы страницы,
     // поэтому создаётся один раз, а не на каждое наведение указателя.
     private static readonly Microsoft.UI.Input.InputSystemCursor HandCursor =
@@ -509,6 +512,249 @@ public sealed partial class SubtitlePreviewPage : Page
         {
             typeof(UIElement).GetProperty("ProtectedCursor", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)
                 ?.SetValue(element, HandCursor);
+        }
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг subtitle-preview): выбирает пункт бокового меню по тегу
+    /// так же, как пользователь, — присваиванием SelectedItem у NavigationView.
+    /// </summary>
+    /// <param name="tag">Тег пункта меню (preview, actors, styles, effects, patterns).</param>
+    /// <returns>Признак того, что пункт с таким тегом найден и выбран.</returns>
+    internal bool SelectSectionForSelfTest(string tag)
+    {
+        NavigationViewItem? item = MainNavigation.MenuItems
+            .OfType<NavigationViewItem>()
+            .FirstOrDefault(candidate => string.Equals(candidate.Tag?.ToString(), tag, StringComparison.Ordinal));
+        if (item is null)
+        {
+            return false;
+        }
+
+        MainNavigation.SelectedItem = item;
+        return true;
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг subtitle-preview): видимость контентной панели раздела.
+    /// </summary>
+    /// <param name="tag">Тег раздела (preview, actors, styles, effects, patterns).</param>
+    /// <returns>Признак того, что соответствующая панель видима (Visibility.Visible).</returns>
+    internal bool SectionVisibleForSelfTest(string tag)
+    {
+        Grid? grid = tag switch
+        {
+            "preview" => PreviewGrid,
+            "actors" => ActorsGrid,
+            "styles" => StylesGrid,
+            "effects" => EffectsGrid,
+            "patterns" => PatternsGrid,
+            _ => null
+        };
+        return grid is not null && grid.Visibility == Visibility.Visible;
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг subtitle-preview): видимость детального экрана со списком строк.
+    /// </summary>
+    internal bool DetailVisibleForSelfTest => LinesDetailGrid.Visibility == Visibility.Visible;
+
+    /// <summary>
+    /// Смоук-хук (шаг subtitle-preview): открывает детальный экран «Все файлы»
+    /// тем же обработчиком карточки, что и клик пользователя по SettingsCard.
+    /// </summary>
+    internal void OpenAllFilesDetailForSelfTest()
+        => AllFilesCard_Click(AllFilesCard, new RoutedEventArgs());
+
+    /// <summary>
+    /// Смоук-хук (шаг subtitle-preview): текст блока статистики над списком реплик.
+    /// </summary>
+    internal string StatsTextForSelfTest => StatsTextBlock.Text;
+
+    /// <summary>
+    /// Смоук-хук (шаг subtitle-preview): число элементов списка предпросмотра реплик.
+    /// </summary>
+    internal int PreviewItemsCountForSelfTest => PreviewListView.Items.Count;
+
+    /// <summary>
+    /// Смоук-хук (шаг subtitle-preview): число построенных чекбоксов фильтров категории.
+    /// </summary>
+    /// <param name="category">Категория фильтров (actors, styles, effects).</param>
+    /// <returns>Число чекбоксов в визуальном дереве списка категории.</returns>
+    internal int FilterCheckBoxCountForSelfTest(string category)
+    {
+        ListView? list = ResolveFilterListForSelfTest(category);
+        if (list is null)
+        {
+            return 0;
+        }
+
+        list.UpdateLayout();
+        return CollectFilterCheckBoxesForSelfTest(list).Count;
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг subtitle-preview): состояние чекбокса фильтра по имени элемента.
+    /// </summary>
+    /// <param name="category">Категория фильтров (actors, styles, effects).</param>
+    /// <param name="name">Имя актёра, стиля или эффекта.</param>
+    /// <returns>Состояние IsChecked или null, если чекбокс ещё не построен.</returns>
+    internal bool? FilterCheckBoxStateForSelfTest(string category, string name)
+        => FindFilterCheckBoxForSelfTest(category, name)?.IsChecked;
+
+    /// <summary>
+    /// Смоук-хук (шаг subtitle-preview): переключает чекбокс фильтра тем же
+    /// обработчиком FilterCheckBox_Click, что и клик пользователя.
+    /// </summary>
+    /// <param name="category">Категория фильтров (actors, styles, effects).</param>
+    /// <param name="name">Имя актёра, стиля или эффекта.</param>
+    /// <returns>Признак того, что чекбокс найден и переключён.</returns>
+    internal bool ToggleFilterCheckBoxForSelfTest(string category, string name)
+    {
+        CheckBox? checkBox = FindFilterCheckBoxForSelfTest(category, name);
+        if (checkBox is null)
+        {
+            return false;
+        }
+
+        checkBox.IsChecked = !(checkBox.IsChecked ?? false);
+        FilterCheckBox_Click(checkBox, new RoutedEventArgs());
+        return true;
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг subtitle-preview): кнопка «Выбрать все» или «Снять все»
+    /// в панели категории фильтров.
+    /// </summary>
+    /// <param name="category">Категория фильтров (actors, styles, effects).</param>
+    /// <param name="selectAll">True — «Выбрать все», false — «Снять все».</param>
+    /// <returns>Кнопка или null, если не найдена.</returns>
+    internal Button? FilterBatchButtonForSelfTest(string category, bool selectAll)
+    {
+        Grid? grid = category switch
+        {
+            "actors" => ActorsGrid,
+            "styles" => StylesGrid,
+            "effects" => EffectsGrid,
+            _ => null
+        };
+        if (grid is null)
+        {
+            return null;
+        }
+
+        string expectedContent = selectAll ? "Выбрать все" : "Снять все";
+        var buttons = new List<Button>();
+        CollectButtonsForSelfTest(grid, buttons);
+        return buttons.FirstOrDefault(button =>
+            string.Equals(button.Tag?.ToString(), category, StringComparison.Ordinal)
+            && string.Equals(button.Content?.ToString(), expectedContent, StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг subtitle-preview): вводит текст в поле поиска (x:Bind Text → SearchText).
+    /// </summary>
+    /// <param name="text">Текст поискового запроса.</param>
+    internal void SetSearchTextForSelfTest(string text)
+        => SearchBox.Text = text;
+
+    /// <summary>
+    /// Смоук-хук (шаг subtitle-preview): фактический текст поля поиска.
+    /// </summary>
+    internal string SearchTextForSelfTest => SearchBox.Text;
+
+    /// <summary>
+    /// Смоук-хук (шаг subtitle-preview): находит кнопку страницы по имени элемента XAML.
+    /// </summary>
+    /// <param name="name">Имя элемента x:Name.</param>
+    /// <returns>Кнопка или null, если имя не относится к проверяемым кнопкам.</returns>
+    internal Button? FindButtonForSelfTest(string name) => name switch
+    {
+        nameof(AddPatternButton) => AddPatternButton,
+        nameof(DoneButton) => DoneButton,
+        _ => null
+    };
+
+    /// <summary>
+    /// Смоук-хук (шаг subtitle-preview): число элементов списка паттернов.
+    /// </summary>
+    internal int PatternsListCountForSelfTest => PatternsListView.Items.Count;
+
+    /// <summary>
+    /// Смоук-хук (шаг subtitle-preview): кнопка удаления паттерна по индексу модели.
+    /// </summary>
+    /// <param name="index">Индекс паттерна в ViewModel.Patterns.</param>
+    /// <returns>Кнопка удаления или null, если элемент ещё не построен в дереве.</returns>
+    internal Button? PatternDeleteButtonForSelfTest(int index)
+    {
+        if (index < 0 || index >= ViewModel.Patterns.Count)
+        {
+            return null;
+        }
+
+        PatternsListView.UpdateLayout();
+        PatternItemViewModel target = ViewModel.Patterns[index];
+        var buttons = new List<Button>();
+        CollectButtonsForSelfTest(PatternsListView, buttons);
+        return buttons.FirstOrDefault(button =>
+            ReferenceEquals(button.DataContext, target)
+            && string.Equals(button.Content?.ToString(), PatternDeleteGlyph, StringComparison.Ordinal));
+    }
+
+    private ListView? ResolveFilterListForSelfTest(string category) => category switch
+    {
+        "actors" => ActorsListView,
+        "styles" => StylesListView,
+        "effects" => EffectsListView,
+        _ => null
+    };
+
+    private CheckBox? FindFilterCheckBoxForSelfTest(string category, string name)
+    {
+        ListView? list = ResolveFilterListForSelfTest(category);
+        if (list is null)
+        {
+            return null;
+        }
+
+        list.UpdateLayout();
+        return CollectFilterCheckBoxesForSelfTest(list)
+            .FirstOrDefault(checkBox => checkBox.DataContext is FilterItemViewModel item
+                && string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static List<CheckBox> CollectFilterCheckBoxesForSelfTest(DependencyObject root)
+    {
+        var checkBoxes = new List<CheckBox>();
+        CollectFilterCheckBoxes(root, checkBoxes);
+        return checkBoxes;
+    }
+
+    private static void CollectFilterCheckBoxes(DependencyObject root, List<CheckBox> checkBoxes)
+    {
+        if (root is CheckBox checkBox && checkBox.DataContext is FilterItemViewModel)
+        {
+            checkBoxes.Add(checkBox);
+        }
+
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            CollectFilterCheckBoxes(VisualTreeHelper.GetChild(root, i), checkBoxes);
+        }
+    }
+
+    private static void CollectButtonsForSelfTest(DependencyObject root, List<Button> buttons)
+    {
+        if (root is Button button)
+        {
+            buttons.Add(button);
+        }
+
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            CollectButtonsForSelfTest(VisualTreeHelper.GetChild(root, i), buttons);
         }
     }
 }

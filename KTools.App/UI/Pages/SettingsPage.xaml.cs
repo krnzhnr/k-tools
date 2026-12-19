@@ -497,4 +497,148 @@ public partial class SettingsPage : Page
 
         return mainStack;
     }
+
+    /// <summary>
+    /// Смоук-хук (tools/smoke.py, шаг settings-page): находит тумблер страницы
+    /// по имени элемента из XAML, чтобы прогон мог переключить его как пользователь.
+    /// </summary>
+    /// <param name="name">Имя элемента x:Name.</param>
+    /// <returns>Тумблер или null, если имя не относится к проверяемым контролам.</returns>
+    internal ToggleSwitch? FindToggleSwitchForSelfTest(string name) => name switch
+    {
+        nameof(OverwriteToggle) => OverwriteToggle,
+        nameof(ClearListToggle) => ClearListToggle,
+        nameof(RememberOutputPathsToggle) => RememberOutputPathsToggle,
+        nameof(ContextMenuToggle) => ContextMenuToggle,
+        nameof(EnableParallelToggle) => EnableParallelToggle,
+        nameof(EnableParallelDemuxToggle) => EnableParallelDemuxToggle,
+        nameof(AutoSubfolderToggle) => AutoSubfolderToggle,
+        nameof(RenameRegexToggle) => RenameRegexToggle,
+        nameof(RenameUseRegexToggle) => RenameUseRegexToggle,
+        nameof(ShowFrameRateBadgeToggle) => ShowFrameRateBadgeToggle,
+        nameof(ShowFrameModeBadgeToggle) => ShowFrameModeBadgeToggle,
+        nameof(ShowLogsTabToggle) => ShowLogsTabToggle,
+        nameof(AutoCheckUpdatesToggle) => AutoCheckUpdatesToggle,
+        nameof(IncludePreReleasesToggle) => IncludePreReleasesToggle,
+        nameof(ShowWhatsNewToggle) => ShowWhatsNewToggle,
+        _ => null
+    };
+
+    /// <summary>
+    /// Смоук-хук (tools/smoke.py, шаг settings-page): находит слайдер страницы
+    /// по имени элемента из XAML, чтобы прогон мог изменить его значение как пользователь.
+    /// </summary>
+    /// <param name="name">Имя элемента x:Name.</param>
+    /// <returns>Слайдер или null, если имя не относится к проверяемым контролам.</returns>
+    internal Slider? FindSliderForSelfTest(string name) => name switch
+    {
+        nameof(ParallelSlider) => ParallelSlider,
+        nameof(ParallelDemuxSlider) => ParallelDemuxSlider,
+        _ => null
+    };
+
+    /// <summary>
+    /// Смоук-хук (шаг settings-fields): находит текстовое поле страницы
+    /// по имени элемента из XAML, чтобы прогон мог ввести значение как пользователь.
+    /// </summary>
+    /// <param name="name">Имя элемента x:Name.</param>
+    /// <returns>Поле ввода или null, если имя не относится к проверяемым полям.</returns>
+    internal TextBox? FindTextBoxForSelfTest(string name) => name switch
+    {
+        nameof(SubfolderNameTextBox) => SubfolderNameTextBox,
+        nameof(RenameRegexSearchTextBox) => RenameRegexSearchTextBox,
+        nameof(RenameRegexReplaceTextBox) => RenameRegexReplaceTextBox,
+        _ => null
+    };
+
+    /// <summary>
+    /// Смоук-хук (шаг settings-fields): находит кнопку страницы по имени элемента
+    /// из XAML, чтобы прогон мог нажать её штатным путём автоматизации.
+    /// </summary>
+    /// <param name="name">Имя элемента x:Name.</param>
+    /// <returns>Кнопка или null, если имя не относится к проверяемым кнопкам.</returns>
+    internal Button? FindButtonForSelfTest(string name) => name switch
+    {
+        nameof(AddSearchTemplateButton) => AddSearchTemplateButton,
+        nameof(AddReplaceTemplateButton) => AddReplaceTemplateButton,
+        _ => null
+    };
+
+    /// <summary>
+    /// Смоук-хук (шаг settings-fields): контейнер строк шаблонов поиска или замены.
+    /// </summary>
+    /// <param name="isSearch">Шаблоны поиска (true) или шаблоны замены (false).</param>
+    /// <returns>Панель строк шаблонов.</returns>
+    internal StackPanel FindTemplateContainerForSelfTest(bool isSearch)
+        => isSearch ? SearchTemplatesContainer : ReplaceTemplatesContainer;
+
+    /// <summary>
+    /// Смоук-хук (шаг settings-fields): проверяет, что строки обоих списков
+    /// шаблонов уже построены отложенным LoadTemplatesUI и совпадают по числу
+    /// с рабочими списками страницы и списками в настройках. До этой готовности
+    /// кнопки добавления могли бы перезаписать настройку усечённым списком.
+    /// </summary>
+    /// <returns>Признак готовности обоих списков шаблонов.</returns>
+    internal bool AreTemplatesReadyForSelfTest()
+    {
+        ISettingsManager settings = _settingsManager;
+        return SearchTemplatesContainer.Children.Count == _searchTemplates.Count
+            && _searchTemplates.Count == settings.SearchTemplates.Count
+            && ReplaceTemplatesContainer.Children.Count == _replaceTemplates.Count
+            && _replaceTemplates.Count == settings.ReplaceTemplates.Count;
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг settings-fields): перестраивает строки шаблонов из настроек.
+    /// Вызывается после восстановления содержимого списков в менеджере напрямую,
+    /// чтобы локальные списки страницы соответствовали восстановленным настройкам.
+    /// </summary>
+    internal void ReloadTemplatesForSelfTest()
+    {
+        LoadTemplatesUI();
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг settings-fields): ставит фокус в поле ввода страницы.
+    /// </summary>
+    /// <param name="name">Имя элемента x:Name.</param>
+    /// <returns>Признак того, что поле найдено и приняло фокус.</returns>
+    internal bool FocusSettingTextBoxForSelfTest(string name)
+    {
+        TextBox? textBox = FindTextBoxForSelfTest(name);
+        return textBox is not null && textBox.Focus(FocusState.Programmatic);
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг settings-fields): уводит фокус с поля ввода на саму страницу,
+    /// поднимая настоящее событие потери фокуса с фиксацией значения привязкой.
+    /// </summary>
+    /// <returns>Признак того, что фокус принят.</returns>
+    internal bool BlurSettingTextBoxForSelfTest()
+    {
+        IsTabStop = true;
+        return Focus(FocusState.Programmatic);
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг settings-fields): фиксирует текст поля тем же изменением
+    /// свойства модели представления, что и двусторонняя привязка. Запасной путь,
+    /// если окно прогона не принимает фокус.
+    /// </summary>
+    /// <param name="name">Имя элемента x:Name.</param>
+    internal void CommitSettingTextBoxForSelfTest(string name)
+    {
+        switch (name)
+        {
+            case nameof(SubfolderNameTextBox):
+                ViewModel.DefaultOutputSubfolder = SubfolderNameTextBox.Text;
+                break;
+            case nameof(RenameRegexSearchTextBox):
+                ViewModel.RenameRegexSearch = RenameRegexSearchTextBox.Text;
+                break;
+            case nameof(RenameRegexReplaceTextBox):
+                ViewModel.RenameRegexReplace = RenameRegexReplaceTextBox.Text;
+                break;
+        }
+    }
 }
