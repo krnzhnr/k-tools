@@ -116,6 +116,72 @@ public sealed partial class WorkPanel : Page
     }
 
     /// <summary>
+    /// Смоук-проба (tools/smoke.py, шаг workpanel-controls): единая кнопка действия
+    /// «Выполнить/Остановить» для нажатия штатным путём автоматизации.
+    /// </summary>
+    internal Button ActionButtonForSelfTest => ActionButton;
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): текстовый блок статуса в нижней панели.
+    /// </summary>
+    internal TextBlock StatusTextBlockForSelfTest => StatusTextBlock;
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): баннер недостающих зависимостей.
+    /// </summary>
+    internal InfoBar DependencyWarningBarForSelfTest => DependencyWarningBar;
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): кнопка «Установить» в баннере зависимостей.
+    /// </summary>
+    internal Button? InstallDependenciesButtonForSelfTest => DependencyWarningBar.ActionButton as Button;
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): вызывает обработчик кнопки «Установить»,
+    /// когда баннер скрыт (все зависимости установлены и кнопка пользователю не видна).
+    /// </summary>
+    internal void InvokeInstallDependenciesForSelfTest()
+        => InstallDependencies_Click(this, new RoutedEventArgs());
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): кнопка предпросмотра субтитров.
+    /// </summary>
+    internal Button PreviewButtonForSelfTest => PreviewButton;
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): вызывает обработчик кнопки предпросмотра
+    /// (для скрипта не-субтитров обязан сработать ранний выход по типу скрипта).
+    /// </summary>
+    internal void InvokePreviewButtonForSelfTest()
+        => PreviewButton_Click(PreviewButton, new RoutedEventArgs());
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): фрейм контента левой области вкладок.
+    /// </summary>
+    internal Frame ContentFrameForSelfTest => contentFrame;
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): правый фрейм закреплённых настроек.
+    /// </summary>
+    internal Frame RightSettingsFrameForSelfTest => rightSettingsFrame;
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): видима ли правая область закреплённых настроек.
+    /// </summary>
+    internal bool RightSettingsAreaVisibleForSelfTest => RightAreaGrid.Visibility == Visibility.Visible;
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): есть ли вкладка «Настройки» в меню вкладок.
+    /// </summary>
+    internal bool SettingsTabAvailableForSelfTest => nvSample.MenuItems.Contains(SamplePage2Item);
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): тег выбранной вкладки меню панели.
+    /// </summary>
+    internal string SelectedTabTagForSelfTest
+        => (nvSample.SelectedItem as NavigationViewItem)?.Tag?.ToString() ?? string.Empty;
+
+    /// <summary>
     /// Инициализирует новый экземпляр WorkPanel, разрешая зависимости через DI.
     /// </summary>
     public WorkPanel()

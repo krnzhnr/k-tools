@@ -1,6 +1,7 @@
 ﻿// -*- coding: utf-8 -*-
 using KTools_App.Services.Contracts;
 
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Graphics.Canvas.UI.Xaml;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
@@ -53,6 +54,38 @@ public sealed partial class AudioSyncWindow : Window
     /// Подтвердил ли пользователь выбор в диалоговом окне.
     /// </summary>
     public bool IsConfirmed { get; private set; } = false;
+
+    /// <summary>
+    /// Признак того, что обе осциллограммы загружены и содержат пики:
+    /// используется смоук-шагом windows-dialogs (без доступа к приватным полям).
+    /// </summary>
+    internal bool HasWaveformsForSelfTest =>
+        _destWaveform is { Peaks1000Hz.Length: > 0 }
+        && _sourceWaveform is { Peaks1000Hz.Length: > 0 };
+
+    /// <summary>
+    /// Идёт ли ещё загрузка осциллограмм (активен индикатор LoadingRing):
+    /// используется смоук-шагом windows-dialogs для ожидания готовности окна.
+    /// </summary>
+    internal bool IsWaveformLoadingForSelfTest => LoadingRing.IsActive;
+
+    /// <summary>
+    /// Создаёт окно синхронизации для смоук-шага windows-dialogs: сервис
+    /// осциллограмм разрешается из корня композиции здесь, в UI-слое, потому что
+    /// сам шаг лежит вне UI и сторож локатора (ServiceLocatorGuardTests)
+    /// запрещает ему прямое обращение к App.Services.
+    /// </summary>
+    internal static AudioSyncWindow CreateForSelfTest(
+        string destFilePath,
+        int destAudioIndex,
+        string sourceFilePath,
+        int sourceAudioIndex)
+        => new AudioSyncWindow(
+            App.Services.GetRequiredService<IAudioWaveformService>(),
+            destFilePath,
+            destAudioIndex,
+            sourceFilePath,
+            sourceAudioIndex);
 
     public AudioSyncWindow(
         IAudioWaveformService waveformService,

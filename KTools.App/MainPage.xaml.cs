@@ -700,6 +700,65 @@ public sealed partial class MainPage : Page
     }
 
     /// <summary>
+    /// Смоук-проба (tools/smoke.py, шаг home-nav): выбирает пункт бокового меню по тегу
+    /// так же, как клик пользователя, — через штатное выделение NavigationView,
+    /// которое поднимает NavView_SelectionChanged.
+    /// </summary>
+    /// <param name="tag">Тег пункта: home, logs, dependencies, tool:timing_calculator или script:&lt;имя&gt;.</param>
+    /// <returns>True — пункт найден и выделен.</returns>
+    internal bool SelectNavItemForSelfTest(string tag)
+    {
+        if (string.IsNullOrEmpty(tag))
+        {
+            return false;
+        }
+
+        NavigationViewItem? item = FindNavItemByTag(NavView.MenuItems, tag)
+            ?? FindNavItemByTag(NavView.FooterMenuItems, tag);
+        if (item is null)
+        {
+            return false;
+        }
+
+        NavigationViewItem? parentItem = FindParentItemForChildTag(NavView.MenuItems, tag);
+        if (parentItem is not null && NavView.IsPaneOpen)
+        {
+            parentItem.IsExpanded = true;
+        }
+
+        NavView.SelectedItem = item;
+        return true;
+    }
+
+    /// <summary>
+    /// Смоук-проба (шаг home-nav): фактический текст видимого заголовка шапки.
+    /// </summary>
+    internal string HeaderTitleTextForSelfTest => HeaderTitle.Text;
+
+    /// <summary>
+    /// Смоук-проба (шаг home-nav): имя типа страницы, открытой в области содержимого.
+    /// </summary>
+    internal string ContentPageNameForSelfTest =>
+        ContentFrame.Content?.GetType().Name ?? "нет страницы";
+
+    /// <summary>
+    /// Смоук-хук (tools/smoke.py, шаг settings-page): выбирает встроенный пункт
+    /// «Настройки» в NavigationView тем же путём, что и пользователь, — выделением,
+    /// которое поднимает NavView_SelectionChanged с признаком выбора настроек.
+    /// </summary>
+    /// <returns>True — пункт настроек найден и выделен.</returns>
+    internal bool SelectSettingsForSelfTest()
+    {
+        if (NavView.SettingsItem is not NavigationViewItem)
+        {
+            return false;
+        }
+
+        NavView.SelectedItem = NavView.SettingsItem;
+        return true;
+    }
+
+    /// <summary>
     /// Публичный метод для внешней навигации к домашней странице (для совместимости).
     /// </summary>
     public void NavigateToHomeExternally()

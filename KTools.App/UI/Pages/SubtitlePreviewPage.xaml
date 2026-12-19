@@ -79,6 +79,7 @@
                             <StackPanel Spacing="8" Padding="0,0,16,16">
                                 <!-- Карточка: Все файлы сразу -->
                                 <community:SettingsCard
+                                    x:Name="AllFilesCard"
                                     Header="Все файлы"
                                     Description="{x:Bind ViewModel.AllFilesDescriptionText, Mode=OneWay}"
                                     IsClickEnabled="True"

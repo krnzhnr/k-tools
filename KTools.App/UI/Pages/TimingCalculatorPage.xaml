@@ -94,7 +94,8 @@
                 </StackPanel>
 
                 <!-- Кнопка очистки по центру -->
-                <Button Content="Сбросить поля" 
+                <Button x:Name="ResetButton"
+                        Content="Сбросить поля" 
                         Click="ResetButton_Click" 
                         Style="{ThemeResource DefaultButtonStyle}"
                         HorizontalAlignment="Center" />
