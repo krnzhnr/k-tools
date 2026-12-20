@@ -26,6 +26,13 @@ internal static partial class SelfTestRunner
     /// </summary>
     public const string FullFlag = "--selftest-full";
 
+    /// <summary>
+    /// Флаг режима микрозамеров реальных операций интерфейса (отчёт с медианами
+    /// вместо проверок поведения). Взаимоисключающий с обычным смоуком: при
+    /// наличии этого флага прогон идёт только по замерам.
+    /// </summary>
+    public const string PerfFlag = "--selftest-perf";
+
     private const string OutputArgumentPrefix = "--selftest-out=";
     private const string DefaultOutputFileName = "ktools-selftest.json";
 
@@ -72,7 +79,15 @@ internal static partial class SelfTestRunner
             .Any(argument => argument.Equals(FullFlag, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
-    /// Планирует прогон на UI-потоке после старта окна. Вне режима смоука ничего не делает.
+    /// Признак того, что текущий процесс запущен в режиме микрозамеров.
+    /// </summary>
+    public static bool IsPerfRequested =>
+        Environment.GetCommandLineArgs()
+            .Any(argument => argument.Equals(PerfFlag, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Планирует прогон на UI-потоке после старта окна. Вне режимов смоука и
+    /// микрозамеров ничего не делает.
     /// </summary>
     /// <param name="window">Главное окно приложения.</param>
     /// <param name="registry">Реестр скриптов из корня композиции.</param>
@@ -80,6 +95,17 @@ internal static partial class SelfTestRunner
     /// <param name="settingsManager">Менеджер настроек из корня композиции.</param>
     public static void TryStart(Window window, IScriptRegistry registry, INavigationService navigation, ISettingsManager settingsManager)
     {
+        if (IsPerfRequested)
+        {
+            // Режим замеров важнее смоука: отчёт с медианами требует чистого
+            // прохода по сценариям без проверок поведения.
+            string perfOutputPath = ResolveOutputPath();
+            window.DispatcherQueue.TryEnqueue(
+                DispatcherQueuePriority.Low,
+                () => _ = RunPerfAsync(window, registry, navigation, settingsManager, perfOutputPath));
+            return;
+        }
+
         if (!IsRequested)
         {
             return;

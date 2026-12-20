@@ -23,6 +23,35 @@ namespace KTools_App.UI.Controls;
 public sealed partial class ScriptSettingsControl : UserControl
 {
     private readonly List<(SettingField Field, FrameworkElement Element)> _generatedElements = new();
+
+    /// <summary>
+    /// Индекс сгенерированных элементов по ключу поля: заменяет линейный поиск по
+    /// _generatedElements на каждом обновлении видимости. При дублях ключей сохраняется
+    /// первый добавленный элемент — как возвращал FirstOrDefault.
+    /// </summary>
+    private readonly Dictionary<string, (SettingField Field, FrameworkElement Element)> _elementsByKey = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Кэш найденных дочерних контролов динамического поля по контейнеру.
+    /// Обход визуального дерева создаёт COM-обёртки WinRT, поэтому для каждого
+    /// контейнера он выполняется один раз до пересборки дерева настроек.
+    /// </summary>
+    private readonly Dictionary<FrameworkElement, DynamicFieldTargets> _dynamicFieldTargetsCache = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>
+    /// Дочерние контролы динамического поля, найденные обходом контейнера.
+    /// Каждый вид контрола разрешается один раз и только тогда, когда он реально нужен.
+    /// </summary>
+    private sealed class DynamicFieldTargets
+    {
+        public TextBlock? Comment { get; set; }
+        public ComboBox? Combo { get; set; }
+        public NumberBox? NumberBox { get; set; }
+        public bool Resolved { get; set; }
+        public bool ComboResolved { get; set; }
+        public bool NumberBoxResolved { get; set; }
+    }
+
     private readonly Dictionary<string, string> _childFieldToParentExpanderKey = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, FrameworkElement> _groupContainers = new();
     private AbstractScript? _activeScript;
@@ -816,6 +845,8 @@ public sealed partial class ScriptSettingsControl : UserControl
         _whisperActionControls.Clear();
         SettingsContainer.Children.Clear();
         _generatedElements.Clear();
+        _elementsByKey.Clear();
+        _dynamicFieldTargetsCache.Clear();
         _childFieldToParentExpanderKey.Clear();
         _groups.Clear();
         _groupContainers.Clear();
@@ -963,6 +994,10 @@ public sealed partial class ScriptSettingsControl : UserControl
             }
         }
 
+        // Индекс ключей строится до первого обновления видимости: всё обновление
+        // опирается на него вместо линейного поиска по списку сгенерированных элементов.
+        RebuildElementsIndex();
+
         UpdateVisibility(settingsGroup);
 
         if (_settingsManager.GetSetting(settingsGroup, "lossless", false))
@@ -971,6 +1006,43 @@ public sealed partial class ScriptSettingsControl : UserControl
         }
 
         _builtScript = script;
+    }
+
+    /// <summary>
+    /// Перестраивает индекс сгенерированных элементов по ключу поля.
+    /// При дублях ключей сохраняется первый элемент — как возвращал FirstOrDefault.
+    /// </summary>
+    private void RebuildElementsIndex()
+    {
+        _elementsByKey.Clear();
+        foreach ((SettingField field, FrameworkElement element) in _generatedElements)
+        {
+            _elementsByKey.TryAdd(field.Key, (field, element));
+        }
+    }
+
+    /// <summary>
+    /// Возвращает элемент по ключу поля или значение по умолчанию (Field = null, Element = null),
+    /// если ключ не сгенерирован, — та же семантика, что у прежнего FirstOrDefault.
+    /// </summary>
+    /// <param name="key">Ключ поля схемы.</param>
+    private (SettingField Field, FrameworkElement Element) FindElementByKey(string key)
+    {
+        return _elementsByKey.TryGetValue(key, out (SettingField Field, FrameworkElement Element) item)
+            ? item
+            : default;
+    }
+
+    /// <summary>
+    /// Возвращает значение по умолчанию поля схемы по ключу без линейного поиска.
+    /// Отсутствующий ключ даёт null — как у прежнего FirstOrDefault по умолчанию.
+    /// </summary>
+    /// <param name="key">Ключ поля схемы.</param>
+    private object? GetFieldDefaultValueByKey(string key)
+    {
+        return _elementsByKey.TryGetValue(key, out (SettingField Field, FrameworkElement Element) item)
+            ? item.Field?.DefaultValue
+            : null;
     }
 
     /// <summary>
@@ -1700,7 +1772,7 @@ public sealed partial class ScriptSettingsControl : UserControl
             && dynamicSchema != null
             && !SettingsSchemaComparer.HasSameKeys(
                 dynamicSchema,
-                _generatedElements.Select(item => item.Field.Key)))
+                _elementsByKey.Keys))
         {
             _isSchemaRebuilding = true;
             try
@@ -1716,10 +1788,19 @@ public sealed partial class ScriptSettingsControl : UserControl
 
         if (dynamicSchema != null)
         {
+            // Индекс динамической схемы строится один раз на проход: сравнение с ключом
+            // каждого поля раньше было линейным поиском FirstOrDefault. При дублях ключей
+            // сохраняется первый элемент — как возвращал FirstOrDefault.
+            var dynamicFieldsByKey = new Dictionary<string, SettingField>(StringComparer.Ordinal);
+            foreach (var dynamicField in dynamicSchema)
+            {
+                dynamicFieldsByKey.TryAdd(dynamicField.Key, dynamicField);
+            }
+
             foreach (var item in _generatedElements)
             {
-                var dynamicField = dynamicSchema.FirstOrDefault(f => f.Key == item.Field.Key);
-                if (dynamicField != null && item.Element is FrameworkElement container)
+                if (dynamicFieldsByKey.TryGetValue(item.Field.Key, out SettingField? dynamicField)
+                    && item.Element is FrameworkElement container)
                 {
                     UpdateDynamicFieldVisuals(container, dynamicField, settingsGroup);
                 }
@@ -1737,8 +1818,10 @@ public sealed partial class ScriptSettingsControl : UserControl
     /// <param name="settingsGroup">Группа настроек скрипта.</param>
     private void UpdateDynamicFieldVisuals(FrameworkElement container, SettingField dynamicField, string settingsGroup)
     {
+        DynamicFieldTargets targets = GetDynamicFieldTargets(container);
+
         // А. Динамическое обновление текста подсказки (Comment)
-        var commentBlock = FindChildElement<TextBlock>(container, tb => (string)tb.Tag == "FieldComment");
+        TextBlock? commentBlock = targets.Comment;
         if (commentBlock != null)
         {
             commentBlock.Text = dynamicField.Comment ?? string.Empty;
@@ -1758,7 +1841,7 @@ public sealed partial class ScriptSettingsControl : UserControl
         // Б. Динамическое обновление вариантов ComboBox
         if (dynamicField.Type == SettingType.Combo && dynamicField.Options != null && dynamicField.Options.Count > 0)
         {
-            var combo = FindChildElement<ComboBox>(container);
+            ComboBox? combo = GetDynamicCombo(container, targets);
             if (combo != null)
             {
                 UpdateDynamicComboOptions(combo, dynamicField, settingsGroup);
@@ -1767,13 +1850,67 @@ public sealed partial class ScriptSettingsControl : UserControl
         // В. Динамическое обновление диапазонов NumberBox (Minimum / Maximum)
         else if (dynamicField.Type == SettingType.Int || dynamicField.Type == SettingType.Float)
         {
-            var numberBox = FindChildElement<NumberBox>(container);
+            NumberBox? numberBox = GetDynamicNumberBox(container, targets);
             if (numberBox != null)
             {
                 if (dynamicField.Minimum.HasValue) numberBox.Minimum = dynamicField.Minimum.Value;
                 if (dynamicField.Maximum.HasValue) numberBox.Maximum = dynamicField.Maximum.Value;
             }
         }
+    }
+
+    /// <summary>
+    /// Возвращает кэш дочерних контролов контейнера, при первом обращении находя подсказку
+    /// тем же обходом визуального дерева, что и раньше. Обходы создают COM-обёртки WinRT,
+    /// поэтому повторно для того же контейнера они не выполняются до пересборки дерева.
+    /// </summary>
+    /// <param name="container">Контейнер контрола поля.</param>
+    private DynamicFieldTargets GetDynamicFieldTargets(FrameworkElement container)
+    {
+        if (_dynamicFieldTargetsCache.TryGetValue(container, out DynamicFieldTargets? cached) && cached.Resolved)
+        {
+            return cached;
+        }
+
+        var targets = new DynamicFieldTargets
+        {
+            Comment = FindChildElement<TextBlock>(container, static tb => (string)tb.Tag == "FieldComment"),
+            Resolved = true
+        };
+        _dynamicFieldTargetsCache[container] = targets;
+        return targets;
+    }
+
+    /// <summary>
+    /// Возвращает ComboBox контейнера, выполняя обход дерева только при первом обращении.
+    /// </summary>
+    /// <param name="container">Контейнер контрола поля.</param>
+    /// <param name="targets">Кэш дочерних контролов контейнера.</param>
+    private static ComboBox? GetDynamicCombo(FrameworkElement container, DynamicFieldTargets targets)
+    {
+        if (!targets.ComboResolved)
+        {
+            targets.Combo = FindChildElement<ComboBox>(container);
+            targets.ComboResolved = true;
+        }
+
+        return targets.Combo;
+    }
+
+    /// <summary>
+    /// Возвращает NumberBox контейнера, выполняя обход дерева только при первом обращении.
+    /// </summary>
+    /// <param name="container">Контейнер контрола поля.</param>
+    /// <param name="targets">Кэш дочерних контролов контейнера.</param>
+    private static NumberBox? GetDynamicNumberBox(FrameworkElement container, DynamicFieldTargets targets)
+    {
+        if (!targets.NumberBoxResolved)
+        {
+            targets.NumberBox = FindChildElement<NumberBox>(container);
+            targets.NumberBoxResolved = true;
+        }
+
+        return targets.NumberBox;
     }
 
     /// <summary>
@@ -1784,8 +1921,26 @@ public sealed partial class ScriptSettingsControl : UserControl
     /// <param name="settingsGroup">Группа настроек скрипта.</param>
     private void UpdateDynamicComboOptions(ComboBox combo, SettingField dynamicField, string settingsGroup)
     {
-        var currentItems = combo.Items.Cast<object>().Select(o => o.ToString() ?? "").ToList();
-        if (!currentItems.SequenceEqual(dynamicField.Options))
+        // Сверяем текущие варианты с динамическими без промежуточных LINQ-списков:
+        // обновление выполняется на каждое изменение настроек для каждого поля-списка.
+        bool sameOptions = combo.Items.Count == dynamicField.Options.Count;
+        if (sameOptions)
+        {
+            int index = 0;
+            foreach (object item in combo.Items)
+            {
+                string currentText = item?.ToString() ?? string.Empty;
+                if (!string.Equals(currentText, dynamicField.Options[index], StringComparison.Ordinal))
+                {
+                    sameOptions = false;
+                    break;
+                }
+
+                index++;
+            }
+        }
+
+        if (!sameOptions)
         {
             string currSelected = combo.SelectedItem?.ToString() ?? "";
             string savedValue = _settingsManager.GetSetting(settingsGroup, dynamicField.Key, currSelected);
@@ -1840,7 +1995,7 @@ public sealed partial class ScriptSettingsControl : UserControl
             bool isCondVisible = true;
             foreach (var cond in field.VisibilityConditions)
             {
-                object? targetDefVal = _generatedElements.FirstOrDefault(x => x.Field.Key == cond.Key).Field?.DefaultValue;
+                object? targetDefVal = GetFieldDefaultValueByKey(cond.Key);
                 string condValue = _settingsManager.GetSetting(
                     settingsGroup,
                     cond.Key,
@@ -1875,7 +2030,7 @@ public sealed partial class ScriptSettingsControl : UserControl
             return true;
         }
 
-        object? visibleIfDefVal = _generatedElements.FirstOrDefault(x => x.Field.Key == field.VisibleIfKey).Field?.DefaultValue;
+        object? visibleIfDefVal = GetFieldDefaultValueByKey(field.VisibleIfKey);
         string controlValue = _settingsManager.GetSetting(
             settingsGroup,
             field.VisibleIfKey,
@@ -1900,12 +2055,30 @@ public sealed partial class ScriptSettingsControl : UserControl
     /// <param name="settingsGroup">Группа настроек скрипта.</param>
     private void ApplyElementEnabledState(string settingsGroup)
     {
+        // Условия отключения читают значение и видимость управляющего поля по ключу:
+        // индекс делает это за O(1), без линейного поиска по списку элементов на каждое поле.
+        string GetCondValue(string key)
+        {
+            object? targetDefVal = GetFieldDefaultValueByKey(key);
+            return _settingsManager.GetSetting(
+                settingsGroup,
+                key,
+                targetDefVal?.ToString() ?? string.Empty);
+        }
+
+        bool IsControllerVisible(string key)
+        {
+            (SettingField Field, FrameworkElement Element) controller = FindElementByKey(key);
+            // Неизвестный ключ трактуем как видимый, сохраняя прежнее поведение оценки по значению.
+            return controller.Element == null || controller.Element.Visibility == Visibility.Visible;
+        }
+
         foreach (var item in _generatedElements)
         {
             bool isParentExpanderOn = true;
             if (_childFieldToParentExpanderKey.TryGetValue(item.Field.Key, out string? parentExpanderKey))
             {
-                object? parentDefVal = _generatedElements.FirstOrDefault(x => x.Field.Key == parentExpanderKey).Field?.DefaultValue;
+                object? parentDefVal = GetFieldDefaultValueByKey(parentExpanderKey);
                 isParentExpanderOn = _settingsManager.GetSetting(
                     settingsGroup,
                     parentExpanderKey,
@@ -1916,22 +2089,6 @@ public sealed partial class ScriptSettingsControl : UserControl
             {
                 // Универсальная оценка через SettingConditionEvaluator: условия, ссылающиеся
                 // на скрытый управляющий параметр (настройка невыбранного энкодера), игнорируются.
-                string GetCondValue(string key)
-                {
-                    object? targetDefVal = _generatedElements.FirstOrDefault(x => x.Field.Key == key).Field?.DefaultValue;
-                    return _settingsManager.GetSetting(
-                        settingsGroup,
-                        key,
-                        targetDefVal?.ToString() ?? string.Empty);
-                }
-
-                bool IsControllerVisible(string key)
-                {
-                    var controller = _generatedElements.FirstOrDefault(x => x.Field.Key == key);
-                    // Неизвестный ключ трактуем как видимый, сохраняя прежнее поведение оценки по значению.
-                    return controller.Element == null || controller.Element.Visibility == Visibility.Visible;
-                }
-
                 bool isDisabled = SettingConditionEvaluator.IsDisabled(item.Field, GetCondValue, IsControllerVisible);
 
                 ApplyEnabledState(item.Element, !isDisabled && isParentExpanderOn);
@@ -1959,11 +2116,15 @@ public sealed partial class ScriptSettingsControl : UserControl
         }
         else if (element is Grid grid)
         {
-            foreach (var child in grid.Children.OfType<Control>())
+            foreach (var child in grid.Children)
             {
-                child.IsEnabled = enabled;
-                child.Opacity = 1.0;
+                if (child is Control childControl)
+                {
+                    childControl.IsEnabled = enabled;
+                    childControl.Opacity = 1.0;
+                }
             }
+
             grid.Opacity = enabled ? 1.0 : 0.5;
         }
         element.IsHitTestVisible = enabled;
@@ -2509,7 +2670,7 @@ public sealed partial class ScriptSettingsControl : UserControl
         foreach (var (key, fastest) in presetsToSync)
         {
             bool uiSynced = false;
-            var targetItem = _generatedElements.FirstOrDefault(x => x.Field.Key == key);
+            (SettingField Field, FrameworkElement Element) targetItem = FindElementByKey(key);
             if (targetItem.Element != null)
             {
                 ComboBox? combo = FindChildElement<ComboBox>(targetItem.Element);
@@ -2549,7 +2710,7 @@ public sealed partial class ScriptSettingsControl : UserControl
         }
 
         ViewModel.CommitSetting("lossless", false);
-        var losslessItem = _generatedElements.FirstOrDefault(x => x.Field.Key == "lossless");
+        var losslessItem = FindElementByKey("lossless");
         if (losslessItem.Element == null)
         {
             return;
@@ -2579,7 +2740,7 @@ public sealed partial class ScriptSettingsControl : UserControl
     {
         ViewModel.CommitSetting(key, value);
 
-        var targetItem = _generatedElements.FirstOrDefault(x => x.Field.Key == key);
+        var targetItem = FindElementByKey(key);
         if (targetItem.Element != null)
         {
             NumberBox? numBox = targetItem.Element as NumberBox;

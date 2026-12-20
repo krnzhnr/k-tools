@@ -116,6 +116,13 @@ public sealed partial class WorkPanel : Page
     }
 
     /// <summary>
+    /// Перф-проба (tools/perf/Measure-Ui.py, шаг queue.add200): число элементов,
+    /// реально привязанных к списку файлов (ItemsSource живого ListView панели).
+    /// </summary>
+    internal int FileListItemsCountForSelfTest
+        => FileList is null ? 0 : FileList.ItemsSourceCountForSelfTest;
+
+    /// <summary>
     /// Смоук-проба (tools/smoke.py, шаг workpanel-controls): единая кнопка действия
     /// «Выполнить/Остановить» для нажатия штатным путём автоматизации.
     /// </summary>

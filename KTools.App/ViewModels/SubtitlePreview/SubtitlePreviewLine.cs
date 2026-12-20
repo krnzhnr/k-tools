@@ -110,7 +110,8 @@ public sealed class SubtitlePreviewLine : ObservableObject
         AssDialogue dialogue,
         string filePath,
         SubtitleFilterState filterState,
-        IAssParser assParser)
+        IAssParser assParser,
+        List<(System.Text.RegularExpressions.Regex Regex, bool OnlyPart)>? compiledPatterns = null)
     {
         _assParser = assParser ?? throw new ArgumentNullException(nameof(assParser));
         Index = index;
@@ -127,7 +128,7 @@ public sealed class SubtitlePreviewLine : ObservableObject
         CleanText = _assParser.StripTags(OriginalText);
         IsOriginallyEmpty = string.IsNullOrWhiteSpace(CleanText);
 
-        UpdateState(false);
+        UpdateState(false, compiledPatterns);
     }
 
     /// <summary>
