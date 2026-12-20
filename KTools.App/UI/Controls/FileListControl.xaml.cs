@@ -739,6 +739,13 @@ public sealed partial class FileListControl : UserControl
     }
 
     /// <summary>
+    /// Перф-проба (tools/perf/Measure-Ui.py): число элементов, привязанных к
+    /// списку файлов, — читается из ItemsSource живого ListView, а не из модели.
+    /// </summary>
+    internal int ItemsSourceCountForSelfTest
+        => FilesListView?.ItemsSource is System.Collections.ICollection collection ? collection.Count : 0;
+
+    /// <summary>
     /// Добавить файлы в очередь с валидацией допустимых расширений скрипта.
     /// </summary>
     /// <param name="filePaths">Пути добавляемых файлов.</param>

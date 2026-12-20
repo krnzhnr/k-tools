@@ -26,6 +26,11 @@ internal static partial class SelfTestRunner
     // при неудаче значение сразу фиксируется запасным изменением модели.
     private static readonly TimeSpan SettingsBlurCommitTimeout = TimeSpan.FromSeconds(1);
 
+    // Короткая пауза возврата слайдера, исходная настройка которого вне диапазона
+    // контрола: за это время привязка x:Bind успевает либо принять значение модели
+    // представления, либо перетереть его прижатым к границе значением контрола.
+    private static readonly TimeSpan SettingsOutOfRangeBindSettleDelay = TimeSpan.FromMilliseconds(300);
+
     /// <summary>
     /// Шаг settings-page: открывает страницу настроек выбором встроенного пункта
     /// «Настройки» в NavigationView и по очереди переключает тумблеры и слайдеры
@@ -136,7 +141,9 @@ internal static partial class SelfTestRunner
             page,
             "ParallelSlider",
             () => settingsManager.MaxParallelTasks,
-            viewModel => viewModel.MaxParallelTasks);
+            viewModel => viewModel.MaxParallelTasks,
+            static (viewModel, value) => viewModel.MaxParallelTasks = value,
+            value => settingsManager.MaxParallelTasks = value);
         if (error is not null)
         {
             return error;
@@ -156,7 +163,9 @@ internal static partial class SelfTestRunner
             page,
             "ParallelDemuxSlider",
             () => settingsManager.MaxParallelDemuxTasks,
-            viewModel => viewModel.MaxParallelDemuxTasks);
+            viewModel => viewModel.MaxParallelDemuxTasks,
+            static (viewModel, value) => viewModel.MaxParallelDemuxTasks = value,
+            value => settingsManager.MaxParallelDemuxTasks = value);
         if (error is not null)
         {
             return error;
@@ -241,13 +250,18 @@ internal static partial class SelfTestRunner
     /// <summary>
     /// Сдвигает слайдер на соседнее допустимое значение, дожидается нового значения
     /// в менеджере настроек и совпадения со свойством модели представления, затем
-    /// возвращает исходное значение даже при ошибке проверки.
+    /// возвращает исходное значение даже при ошибке проверки. Если исходная настройка
+    /// лежит вне диапазона слайдера (значение контрола прижато к границе), настройка
+    /// и модель представления возвращаются к исходному значению настройки, а не к
+    /// значению контрола: иначе пользовательская настройка была бы испорчена.
     /// </summary>
     private static async Task<string?> CheckSettingsSliderAsync(
         SettingsPage page,
         string controlName,
         Func<int> readManager,
-        Func<SettingsViewModel, int> readViewModel)
+        Func<SettingsViewModel, int> readViewModel,
+        Action<SettingsViewModel, int> writeViewModel,
+        Action<int> writeManager)
     {
         Slider? slider = page.FindSliderForSelfTest(controlName);
         if (slider is null)
@@ -265,6 +279,11 @@ internal static partial class SelfTestRunner
             return $"слайдер «{controlName}»: нет соседнего допустимого значения " +
                 $"в диапазоне [{slider.Minimum}; {slider.Maximum}] при текущем {originalValue}";
         }
+
+        // Исходная настройка вне диапазона контрола (например, 32 при Maximum 16):
+        // контрол прижат к границе, поэтому возврат только по контролю записал бы
+        // в настройку граничное значение вместо исходного значения настройки.
+        bool managerOutsideControlRange = originalManager < slider.Minimum || originalManager > slider.Maximum;
 
         int target = neighbor.Value;
         string? error = null;
@@ -287,11 +306,45 @@ internal static partial class SelfTestRunner
         finally
         {
             slider.Value = originalControl;
-            bool restored = await WaitUntilAsync(
-                () => SliderValueMatches(slider, originalValue)
-                    && readViewModel(viewModel) == originalValue
-                    && readManager() == originalManager,
-                SettingsFieldTimeout);
+            bool restored;
+            if (managerOutsideControlRange)
+            {
+                // Вне диапазона контрол получает исходное (прижатое к границе) значение,
+                // а настройка и модель представления возвращаются штатным путём модели
+                // к исходному значению настройки.
+                writeViewModel(viewModel, originalManager);
+                restored = await WaitUntilAsync(
+                    () => SliderValueMatches(slider, originalValue)
+                        && readViewModel(viewModel) == originalManager
+                        && readManager() == originalManager,
+                    SettingsOutOfRangeBindSettleDelay);
+                if (!restored)
+                {
+                    // Привязка x:Bind могла перетереть модель и менеджер обратно к
+                    // значению контрола: установку модели не зацикливаем, а после
+                    // короткой паузы удерживаем настройку напрямую в менеджере.
+                    await Task.Delay(SettingsOutOfRangeBindSettleDelay);
+                    if (readManager() != originalManager)
+                    {
+                        writeManager(originalManager);
+                    }
+
+                    restored = await WaitUntilAsync(
+                        () => SliderValueMatches(slider, originalValue)
+                            && readViewModel(viewModel) == originalManager
+                            && readManager() == originalManager,
+                        SettingsFieldTimeout);
+                }
+            }
+            else
+            {
+                restored = await WaitUntilAsync(
+                    () => SliderValueMatches(slider, originalValue)
+                        && readViewModel(viewModel) == originalValue
+                        && readManager() == originalManager,
+                    SettingsFieldTimeout);
+            }
+
             if (!restored)
             {
                 string restoreError = $"слайдер «{controlName}»: исходное значение не вернулось; " +

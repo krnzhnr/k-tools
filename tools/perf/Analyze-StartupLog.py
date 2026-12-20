@@ -2,23 +2,25 @@
 """Разбор сессионного лога KTools: фазы старта и шторм дочерних процессов.
 
 Читает как JSON Lines, так и текстовый формат (LogFileFormat.Text).
-Печатает таблицу фаз (время от первого события) и сводку process.started
-по утилитам + суммарные durationMs из process.exit.
+Печатает таблицу фаз (смещение от первого события и дельта от предыдущей фазы)
+и сводку process.started по утилитам + суммарные durationMs из process.exit.
 
 Использование:
-    py -3 tools/perf/Analyze-StartupLog.py %LOCALAPPDATA%\\KTools\\logs\\ktools_....log
-    py -3 tools/perf/Analyze-StartupLog.py <файл> --markers app.started system.snapshot.completed
+    python tools/perf/Analyze-StartupLog.py %LOCALAPPDATA%\\KTools\\logs\\ktools_....log
+    python tools/perf/Analyze-StartupLog.py <файл> --markers app.started,system.snapshot.completed
+    python tools/perf/Analyze-StartupLog.py <файл> --markers app.started system.snapshot.completed
 """
 
 import argparse
 import json
+import os
 import re
 import sys
 from collections import Counter
 from datetime import datetime, timezone
 
 TEXT_RE = re.compile(
-    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\s+\|\s+.*?\|\s+.*?\|\s+(\d+)\s+\|\s+([A-Za-z0-9._-]+)"
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\s+\|\s+([^|]*?)\s+\|\s+([^|]*?)\s+\|\s+(\d+)\s+\|\s+([A-Za-z0-9._-]+)\s+\|\s+([^|]*?)\s+\|\s+(.*)$"
 )
 LEGACY_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+\|\s+(\w+)\s+\|\s+(.*?)\s+\|\s+(.*)$"
@@ -28,6 +30,7 @@ TOOL_RE = re.compile(r"tool=([A-Za-z0-9_.+-]+)")
 
 DEFAULT_MARKERS = [
     # Актуальный формат: eventId.
+    "settings.load.completed",
     "app.started",
     "system.snapshot.completed",
     "system.os.detected",
@@ -58,10 +61,14 @@ def parse_ts(raw):
     return None
 
 
+def fmt_ts(ts):
+    return ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{ts.microsecond // 1000:03d}Z"
+
+
 def iter_events(path):
     with open(path, encoding="utf-8", errors="replace") as handle:
         for line in handle:
-            line = line.lstrip(chr(0xFEFF)).rstrip("\n")
+            line = line.lstrip(chr(0xFEFF)).rstrip("\r\n")
             if not line.strip():
                 continue
             try:
@@ -97,38 +104,87 @@ def iter_events(path):
             tool = TOOL_RE.search(line)
             yield {
                 "ts": ts,
-                "event": match.group(3),
-                "message": line,
+                "event": match.group(5),
+                "message": match.group(7),
                 "duration": float(dur.group(1)) if dur else None,
                 "tool": tool.group(1) if tool else None,
             }
 
 
+def match_phase(event, markers):
+    """Имя фазы для события или None.
+
+    Одна строка лога даёт не больше одной записи: сначала проверяется EventId,
+    иначе строка матчится по legacy-тексту и получает EventId (если он есть) или
+    совпавший legacy-ярлык.
+    """
+    event_id = event["event"]
+    message = event["message"]
+    if event_id:
+        for marker in markers:
+            if marker in event_id:
+                return event_id
+    for marker in markers:
+        if marker in message:
+            return event_id or marker
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description="Фазы старта и процессы из лога KTools.")
     parser.add_argument("log", help="Путь к сессионному ktools_*.log")
-    parser.add_argument("--markers", nargs="*", default=DEFAULT_MARKERS,
-                        help="Маркеры фаз (eventId или подстроки).")
+    parser.add_argument("--markers", nargs="*", default=None,
+                        help="Маркеры фаз через запятую или пробел (eventId или подстроки).")
     args = parser.parse_args()
 
-    events = list(iter_events(args.log))
+    if not os.path.isfile(args.log):
+        print(f"Файл лога не найден: {args.log}", file=sys.stderr)
+        return 1
+
+    markers = []
+    for chunk in args.markers or []:
+        for marker in chunk.split(","):
+            marker = marker.strip()
+            if marker:
+                markers.append(marker)
+    if not markers:
+        markers = DEFAULT_MARKERS
+
+    try:
+        events = list(iter_events(args.log))
+    except OSError as exc:
+        print(f"Не удалось прочитать файл лога: {args.log} ({exc})", file=sys.stderr)
+        return 1
     if not events:
-        print("События не распознаны: неизвестный формат файла.")
+        print("События не распознаны: неизвестный формат файла.", file=sys.stderr)
         return 1
     events.sort(key=lambda e: e["ts"])
     t0 = events[0]["ts"]
-    print(f"Событий: {len(events)}, сессия: {t0.isoformat()} .. {events[-1]['ts'].isoformat()}")
+    span = (events[-1]["ts"] - t0).total_seconds()
+    print(f"Событий: {len(events)}, диапазон: {fmt_ts(t0)} .. {fmt_ts(events[-1]['ts'])} ({span:.2f} с)")
 
-    print("\nФазы (время от первого события):")
-    seen = set()
+    phases = []
+    prev = None
     for event in events:
-        for marker in args.markers:
-            if marker in seen:
-                continue
-            if marker in event["event"] or marker in event["message"]:
-                delta = (event["ts"] - t0).total_seconds()
-                print(f"  +{delta:8.2f} с  {event['event']}")
-                seen.add(marker)
+        name = match_phase(event, markers)
+        if name is None:
+            continue
+        offset = (event["ts"] - t0).total_seconds()
+        delta = offset if prev is None else (event["ts"] - prev).total_seconds()
+        phases.append((offset, delta, name))
+        prev = event["ts"]
+
+    head_offset = "смещение от первого"
+    head_delta = "дельта от предыдущей"
+    head_phase = "фаза"
+    width_offset = max([len(head_offset)] + [len(f"+{offset:.2f} с") for offset, _, _ in phases])
+    width_delta = max([len(head_delta)] + [len(f"+{delta:.2f}") for _, delta, _ in phases])
+    print("\nФазы (таблица: смещение от первого события и дельта от предыдущей фазы):")
+    print(f"  {head_offset:<{width_offset}}  {head_delta:<{width_delta}}  {head_phase}")
+    for offset, delta, name in phases:
+        print(f"  {('+' + format(offset, '.2f') + ' с'):<{width_offset}}  {('+' + format(delta, '.2f')):<{width_delta}}  {name}")
+    if not phases:
+        print("  (ни один маркер не совпал ни с одной строкой лога)")
 
     started = Counter()
     durations: dict = {}

@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     ETW-трейс старта KTools через WPR: запуски процессов и файловый ввод-вывод.

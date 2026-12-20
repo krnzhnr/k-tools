@@ -327,9 +327,11 @@ public sealed partial class SubtitlePreviewViewModel : ThreadSafeViewModel
 
         await Task.Run(() =>
         {
+            // Компилируем активные паттерны один раз на загрузку, а не на каждую реплику.
+            var compiledPatterns = CompileActivePatterns();
             foreach (var path in filePaths)
             {
-                ParseSubtitleFile(path, tempLines, uniqueActors, uniqueStyles, uniqueEffects);
+                ParseSubtitleFile(path, tempLines, uniqueActors, uniqueStyles, uniqueEffects, compiledPatterns);
             }
         });
 
@@ -341,7 +343,8 @@ public sealed partial class SubtitlePreviewViewModel : ThreadSafeViewModel
         List<SubtitlePreviewLine> tempLines,
         HashSet<string> uniqueActors,
         HashSet<string> uniqueStyles,
-        HashSet<string> uniqueEffects)
+        HashSet<string> uniqueEffects,
+        List<(System.Text.RegularExpressions.Regex Regex, bool OnlyPart)> compiledPatterns)
     {
         if (!File.Exists(path)) return;
         try
@@ -350,7 +353,7 @@ public sealed partial class SubtitlePreviewViewModel : ThreadSafeViewModel
             for (int i = 0; i < assData.Dialogues.Count; i++)
             {
                 var dialogue = assData.Dialogues[i];
-                var line = new SubtitlePreviewLine(i, dialogue, path, _filterState, _assParser);
+                var line = new SubtitlePreviewLine(i, dialogue, path, _filterState, _assParser, compiledPatterns);
                 tempLines.Add(line);
 
                 if (!string.IsNullOrEmpty(dialogue.Actor)) uniqueActors.Add(dialogue.Actor);
@@ -646,6 +649,32 @@ public sealed partial class SubtitlePreviewViewModel : ThreadSafeViewModel
     }
 
     /// <summary>
+    /// Скомпилировать активные текстовые паттерны фильтрации один раз для пакетного применения к репликам.
+    /// </summary>
+    private List<(System.Text.RegularExpressions.Regex Regex, bool OnlyPart)> CompileActivePatterns()
+    {
+        var compiledPatterns = new List<(System.Text.RegularExpressions.Regex Regex, bool OnlyPart)>();
+        foreach (var patternDict in _filterState.TextPatterns)
+        {
+            if (patternDict.TryGetValue("active", out var act) && SafeGetBool(act) &&
+                patternDict.TryGetValue("word", out var p) && p?.ToString() is string pattern && !string.IsNullOrEmpty(pattern))
+            {
+                bool onlyPart = patternDict.TryGetValue("only_part", out var op) && SafeGetBool(op);
+                try
+                {
+                    compiledPatterns.Add((new System.Text.RegularExpressions.Regex(pattern), onlyPart));
+                }
+                catch
+                {
+                    // Игнорируем некорректные regex в превью
+                }
+            }
+        }
+
+        return compiledPatterns;
+    }
+
+    /// <summary>
     /// Применить глобальные фильтры к репликам.
     /// </summary>
     public void ApplyFilters()
@@ -656,23 +685,7 @@ public sealed partial class SubtitlePreviewViewModel : ThreadSafeViewModel
             _filterState.StripFormatting = StripFormatting;
             _filterState.StripCaps = StripCaps;
 
-            var compiledPatterns = new List<(System.Text.RegularExpressions.Regex Regex, bool OnlyPart)>();
-            foreach (var patternDict in _filterState.TextPatterns)
-            {
-                if (patternDict.TryGetValue("active", out var act) && SafeGetBool(act) &&
-                    patternDict.TryGetValue("word", out var p) && p?.ToString() is string pattern && !string.IsNullOrEmpty(pattern))
-                {
-                    bool onlyPart = patternDict.TryGetValue("only_part", out var op) && SafeGetBool(op);
-                    try
-                    {
-                        compiledPatterns.Add((new System.Text.RegularExpressions.Regex(pattern), onlyPart));
-                    }
-                    catch
-                    {
-                        // Игнорируем некорректные regex в превью
-                    }
-                }
-            }
+            var compiledPatterns = CompileActivePatterns();
 
             foreach (var line in SubtitleLines)
             {
