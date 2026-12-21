@@ -1,8 +1,4 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -23,9 +19,6 @@ public sealed class LogFilenameOnlyPolicyTests
 {
     private const string PathMarker = "SENTINEL-USER-42";
     private const string FileName = "movie.mkv";
-
-    /// <summary>Корень проекта KTools.App (три уровня вверх от тестовой bin-папки исходников).</summary>
-    private static readonly string AppRoot = FindAppRoot();
 
     private static LogService CreateService(TempDirectoryScope scope)
     {
@@ -160,7 +153,8 @@ public sealed class LogFilenameOnlyPolicyTests
         string[] allowlistedPathKeys = { "FileName", "InputName", "OutputName" };
         List<string> violations = new();
 
-        foreach (string file in Directory.GetFiles(AppRoot, "*.cs", SearchOption.AllDirectories))
+        // Скан охватывает оба проекта production-кода: KTools.App и KTools.Core.
+        foreach (var (file, _) in ProductionSourceProjects.EnumerateSourceFiles())
         {
             if (file.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar)
                 || file.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar)
@@ -202,29 +196,5 @@ public sealed class LogFilenameOnlyPolicyTests
 
         // Assert
         violations.Should().BeEmpty("allowlisted path-свойства журнала обязаны получать только имя файла (W-03)");
-    }
-
-    private static string FindAppRoot()
-    {
-        string dir = AppContext.BaseDirectory;
-        for (int i = 0; i < 8; i++)
-        {
-            string candidate = Path.Combine(dir, "KTools.App", "MainPage.xaml");
-            if (File.Exists(candidate))
-            {
-                return Path.Combine(dir, "KTools.App");
-            }
-
-            string? parent = Path.GetDirectoryName(dir);
-            if (parent is null)
-            {
-                break;
-            }
-
-            dir = parent;
-        }
-
-        throw new InvalidOperationException(
-            "Не удалось найти корень проекта KTools.App от " + AppContext.BaseDirectory);
     }
 }

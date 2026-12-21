@@ -1,6 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-
+﻿// -*- coding: utf-8 -*-
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using CommunityToolkit.Mvvm.Messaging;
@@ -10,112 +8,6 @@ using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
 
 namespace KTools_App.ViewModels;
-
-/// <summary>
-/// Сообщение для уведомления о том, что видимость вкладки логов была изменена.
-/// </summary>
-public sealed class LogsTabVisibilityChangedMessage
-{
-    /// <summary>Указывает, должна ли быть видима вкладка логов.</summary>
-    public bool IsVisible { get; }
-
-    /// <summary>
-    /// Инициализирует новый экземпляр сообщения.
-    /// </summary>
-    public LogsTabVisibilityChangedMessage(bool isVisible)
-    {
-        IsVisible = isVisible;
-    }
-}
-
-/// <summary>
-/// Сообщение для уведомления об изменении темы оформления приложения.
-/// </summary>
-public sealed class ThemeChangedMessage
-{
-    /// <summary>Новая выбранная тема ("Light" или "Dark").</summary>
-    public string NewTheme { get; }
-
-    /// <summary>
-    /// Инициализирует новый экземпляр сообщения.
-    /// </summary>
-    public ThemeChangedMessage(string newTheme)
-    {
-        NewTheme = newTheme;
-    }
-}
-
-/// <summary>
-/// Сообщение для уведомления об изменении типа фона (Mica/Acrylic/None) приложения.
-/// </summary>
-public sealed class BackdropChangedMessage
-{
-    /// <summary>Новый выбранный тип фона ("Mica", "Acrylic" или "None").</summary>
-    public string NewBackdrop { get; }
-
-    /// <summary>
-    /// Инициализирует новый экземпляр сообщения.
-    /// </summary>
-    public BackdropChangedMessage(string newBackdrop)
-    {
-        NewBackdrop = newBackdrop;
-    }
-}
-
-/// <summary>
-/// Сообщение для уведомления об изменении видимости пилюль очереди (FPS, CFR/VFR).
-/// Открытые списки файлов обновляют бейджики без перезахода на вкладку.
-/// </summary>
-public sealed class QueueBadgeVisibilityChangedMessage
-{
-}
-
-/// <summary>
-/// Сообщение об изменении переключателя «Запоминать выходные пути».
-/// Открытая панель работы сразу сбрасывает путь при выключении, чтобы
-/// результаты пошли в папки исходных файлов, а не в ранее запомненную.
-/// </summary>
-public sealed class OutputPathRememberingChangedMessage
-{
-    /// <summary>Новое состояние переключателя.</summary>
-    public bool IsEnabled { get; }
-
-    /// <summary>
-    /// Инициализирует новый экземпляр сообщения.
-    /// </summary>
-    public OutputPathRememberingChangedMessage(bool isEnabled)
-    {
-        IsEnabled = isEnabled;
-    }
-}
-
-/// <summary>
-/// Пункт контекстного меню Проводника с отдельным переключателем (ишью #18).
-/// Top-level тип для компилируемых привязок x:Bind в шаблонах.
-/// Выбор пользователя хранится в группе Shell и применяется при регистрации.
-/// </summary>
-public sealed partial class ContextMenuScriptItem : ObservableObject
-{
-    /// <summary>Отображаемое имя скрипта.</summary>
-    public string Name { get; }
-
-    /// <summary>Код подпункта меню в реестре.</summary>
-    public string Code { get; }
-
-    /// <summary>Включён ли пункт в контекстное меню.</summary>
-    [ObservableProperty]
-    public partial bool IsEnabled { get; set; }
-
-    /// <summary>
-    /// Инициализирует пункт меню.
-    /// </summary>
-    public ContextMenuScriptItem(string name, string code, bool isEnabled)
-    {
-        Name = name;
-        Code = code;
-        IsEnabled = isEnabled;
-    }
-}
 
 /// <summary>
 /// Модель представления страницы настроек приложения.
@@ -530,8 +422,8 @@ public partial class SettingsViewModel : ThreadSafeViewModel
 
         CommitSetting("General", "RememberOutputPaths", value, "Запоминание выходного пути");
 
-        // Открытая панель работы сбрасывает текущий путь сразу после выключения
-        // запоминания: иначе до перезапуска файлы уйдут в старую папку.
+        // Уведомляем открытую панель: включение запоминает текущий путь,
+        // выключение лишь прекращает запись на диск — путь в поле остаётся.
         WeakReferenceMessenger.Default.Send(new OutputPathRememberingChangedMessage(value));
     }
 

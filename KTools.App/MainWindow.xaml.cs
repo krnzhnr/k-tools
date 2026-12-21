@@ -1,6 +1,4 @@
-using System;
-using System.Collections.Generic;
-using System.ComponentModel;
+﻿using System.ComponentModel;
 using System.Runtime.InteropServices;
 
 using CommunityToolkit.Mvvm.Messaging;
@@ -58,6 +56,7 @@ public sealed partial class MainWindow : Window
         uint uIdSubclass,
         IntPtr dwRefData);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport(
         "comctl32.dll",
         CharSet = CharSet.Auto,
@@ -69,6 +68,7 @@ public sealed partial class MainWindow : Window
         uint uIdSubclass,
         IntPtr dwRefData);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport(
         "comctl32.dll",
         CharSet = CharSet.Auto,
@@ -80,9 +80,11 @@ public sealed partial class MainWindow : Window
         IntPtr wParam,
         IntPtr lParam);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern uint PrivateExtractIcons(
         string lpszFile,
@@ -94,6 +96,7 @@ public sealed partial class MainWindow : Window
         uint nIcons,
         uint flags);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint GetDpiForWindow(IntPtr hwnd);
 
@@ -101,7 +104,7 @@ public sealed partial class MainWindow : Window
     private const int ICON_SMALL = 0;
     private const int ICON_BIG = 1;
 
-    private SubclassProc? _subclassProcDelegate;
+    private readonly SubclassProc? _subclassProcDelegate;
     private readonly ILogService _logService;
     private readonly ISettingsManager _settingsManager;
     private readonly IDependencyManager _dependencyManager;
@@ -526,11 +529,6 @@ public sealed partial class MainWindow : Window
         bool watcherStopped)
     {
         return EvaluateShutdown(settings, processes, flushSucceeded, watcherStopped).Succeeded;
-    }
-
-    private void CloseAndShutdown()
-    {
-        _ = CloseAndShutdownAsync();
     }
 
     private async Task CloseAndShutdownAsync()

@@ -1,9 +1,5 @@
 // -*- coding: utf-8 -*-
-using System;
 using System.Diagnostics;
-using System.Threading.Tasks;
-
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace KTools_App.Tests.TestHelpers;
 

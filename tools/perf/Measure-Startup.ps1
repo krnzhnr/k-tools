@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Замер теплого старта KTools: время до первого окна, маркер готовности в логе, пик памяти.
@@ -65,21 +65,60 @@ function Find-SessionLog {
     return $null
 }
 
-function Test-LogContains {
+function ConvertFrom-LogTimestamp {
+    param([string]$Line)
+    # Момент маркера берется из метки времени самой строки лога: опрос файла лишь
+    # обнаруживает строку и не добавляет к времени маркера задержку опроса.
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $utcMatch = [regex]::Match($Line, "\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z")
+    if ($utcMatch.Success) {
+        $parsed = [datetime]::MinValue
+        $styles = [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal
+        if ([datetime]::TryParseExact($utcMatch.Value, "yyyy-MM-ddTHH:mm:ss.fffZ", $culture, $styles, [ref]$parsed)) {
+            return $parsed.ToLocalTime()
+        }
+    }
+    $localMatch = [regex]::Match($Line, "\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+    if ($localMatch.Success) {
+        $parsed = [datetime]::MinValue
+        if ([datetime]::TryParseExact($localMatch.Value, "yyyy-MM-dd HH:mm:ss", $culture, [Globalization.DateTimeStyles]::AssumeLocal, [ref]$parsed)) {
+            return $parsed
+        }
+    }
+    return $null
+}
+
+function Find-LogMarker {
     param([string]$Path, [string[]]$Markers)
     $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
     try {
         $stream = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
         try {
             $reader = New-Object IO.StreamReader($stream)
-            while ($null -ne ($line = $reader.ReadLine())) {
-                foreach ($marker in $Markers) {
-                    if ($marker -ne "" -and $line -like ("*" + $marker + "*")) { return $true }
+            try {
+                while ($null -ne ($line = $reader.ReadLine())) {
+                    $matched = $false
+                    foreach ($marker in $Markers) {
+                        if ($marker -ne "" -and $line -like ("*" + $marker + "*")) { $matched = $true; break }
+                    }
+                    if (-not $matched) { continue }
+                    $at = ConvertFrom-LogTimestamp -Line $line
+                    if ($null -eq $at) { $at = Get-Date }
+                    return @{ At = $at }
                 }
-            }
-        } finally { $reader.Dispose(); $stream.Dispose() }
+            } finally { $reader.Dispose() }
+        } finally { $stream.Dispose() }
     } catch { }
-    return $false
+    return $null
+}
+
+function Find-ReadyMarker {
+    param([string[]]$LogDirs, [datetime]$Since, [string[]]$Markers)
+    $logPath = Find-SessionLog -LogDirs $LogDirs -Since $Since
+    if ($null -eq $logPath) { return $null }
+    $hit = Find-LogMarker -Path $logPath -Markers $Markers
+    if ($null -eq $hit) { return $null }
+    return @{ At = $hit.At; DetectedAt = (Get-Date); Log = $logPath }
 }
 
 function Stop-AppInstance {
@@ -100,36 +139,42 @@ function Stop-AppInstance {
     Start-Sleep -Seconds 2
 }
 
-function Wait-MainWindow {
-    param([int]$PidToWatch, [int]$TimeoutSec)
+function Wait-StartupWindow {
+    param([int]$PidToWatch, [int]$TimeoutSec, [string[]]$LogDirs, [datetime]$Since, [string[]]$Markers)
+    # Окно и маркер готовности отслеживаются параллельно с момента старта процесса.
+    $handleAt = $null
+    $markerHit = $null
+    $markerNextPoll = Get-Date
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     while ((Get-Date) -lt $deadline) {
         $proc = Get-Process -Id $PidToWatch -ErrorAction SilentlyContinue
-        if ($null -eq $proc) { return $null }
+        if ($null -eq $proc) { break }
         try {
-            if ($proc.MainWindowHandle -ne 0) { return (Get-Date) }
+            if ($null -eq $handleAt -and $proc.MainWindowHandle -ne 0) { $handleAt = Get-Date }
         } catch { }
+        if ($null -eq $markerHit -and (Get-Date) -ge $markerNextPoll) {
+            $markerHit = Find-ReadyMarker -LogDirs $LogDirs -Since $Since -Markers $Markers
+            $markerNextPoll = (Get-Date).AddMilliseconds(250)
+        }
+        if ($null -ne $handleAt) { break }
         Start-Sleep -Milliseconds 200
     }
-    return $null
+    return @{ HandleAt = $handleAt; MarkerHit = $markerHit; MarkerNextPoll = $markerNextPoll }
 }
 
 function Wait-LogMarker {
     param([string[]]$LogDirs, [datetime]$Since, [string[]]$Markers, [int]$BudgetSec = 30)
     $deadline = (Get-Date).AddSeconds($BudgetSec)
     while ((Get-Date) -lt $deadline) {
-        $logPath = Find-SessionLog -LogDirs $LogDirs -Since $Since
-        if ($null -ne $logPath -and (Test-LogContains -Path $logPath -Markers $Markers)) {
-            return @{ At = (Get-Date); Log = $logPath }
-        }
+        $hit = Find-ReadyMarker -LogDirs $LogDirs -Since $Since -Markers $Markers
+        if ($null -ne $hit) { return $hit }
         Start-Sleep -Milliseconds 300
     }
-    $logPath = Find-SessionLog -LogDirs $LogDirs -Since $Since
-    if ($null -ne $logPath) { return @{ At = $null; Log = $logPath } }
     return $null
 }
 
 $exe = Resolve-AppExe -Hint $ExePath
+$markers = @($ReadyMarker -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
 $logDirs = Resolve-LogDir -AppExe $exe
 if ($OutDir -eq "") { $OutDir = Join-Path $PSScriptRoot "results" }
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
@@ -141,7 +186,10 @@ for ($i = 1; $i -le $Runs; $i++) {
     Stop-AppInstance
     $t0 = Get-Date
     $proc = Start-Process -FilePath $exe -PassThru
-    $handleAt = Wait-MainWindow -PidToWatch $proc.Id -TimeoutSec $TimeoutSec
+    $startup = Wait-StartupWindow -PidToWatch $proc.Id -TimeoutSec $TimeoutSec -LogDirs $logDirs -Since $t0 -Markers $markers
+    $handleAt = $startup.HandleAt
+    $markerHit = $startup.MarkerHit
+    $markerNextPoll = $startup.MarkerNextPoll
     if ($null -eq $handleAt) {
         Write-Warning "Прогон ${i}: окно не появилось за $TimeoutSec с"
         Stop-AppInstance
@@ -149,6 +197,7 @@ for ($i = 1; $i -le $Runs; $i++) {
     }
     $tHandle = ($handleAt - $t0).TotalSeconds
 
+    # Цикл SettleSec нужен только для замера пика памяти; маркер ищется параллельно.
     $peakMb = 0
     $settleEnd = (Get-Date).AddSeconds($SettleSec)
     while ((Get-Date) -lt $settleEnd) {
@@ -159,15 +208,28 @@ for ($i = 1; $i -le $Runs; $i++) {
                 if ($mb -gt $peakMb) { $peakMb = $mb }
             } catch { }
         }
+        if ($null -eq $markerHit -and (Get-Date) -ge $markerNextPoll) {
+            $markerHit = Find-ReadyMarker -LogDirs $logDirs -Since $t0 -Markers $markers
+            $markerNextPoll = (Get-Date).AddMilliseconds(250)
+        }
         Start-Sleep -Milliseconds 250
     }
 
-    $marker = Wait-LogMarker -LogDirs $logDirs -Since $t0 -Markers ($ReadyMarker -split ",")
+    if ($null -eq $markerHit) {
+        $markerHit = Wait-LogMarker -LogDirs $logDirs -Since $t0 -Markers $markers
+    }
+
     $tMarker = $null
     $sessionLog = ""
-    if ($null -ne $marker) {
-        if ($null -ne $marker.At) { $tMarker = ($marker.At - $t0).TotalSeconds }
-        $sessionLog = $marker.Log
+    if ($null -ne $markerHit) {
+        $sessionLog = $markerHit.Log
+        $diff = ($markerHit.At - $t0).TotalSeconds
+        if ($diff -lt 0) { $diff = ($markerHit.DetectedAt - $t0).TotalSeconds }
+        if ($diff -lt 0) { $diff = 0 }
+        $tMarker = $diff
+    } else {
+        $logPath = Find-SessionLog -LogDirs $logDirs -Since $t0
+        if ($null -ne $logPath) { $sessionLog = $logPath }
     }
 
     Stop-AppInstance

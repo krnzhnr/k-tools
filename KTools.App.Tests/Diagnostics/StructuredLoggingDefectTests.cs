@@ -1,12 +1,5 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Text;
 using System.Text.RegularExpressions;
-using System.Threading;
-using System.Threading.Tasks;
 
 using FluentAssertions;
 
@@ -14,10 +7,7 @@ using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Infrastructure;
 using KTools_App.Models;
-using KTools_App.Services.Contracts;
 using KTools_App.Tests.TestHelpers;
-
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace KTools_App.Tests.Diagnostics;
 
@@ -30,8 +20,6 @@ namespace KTools_App.Tests.Diagnostics;
 [TestClass]
 public sealed class StructuredLoggingDefectTests
 {
-    private static string AppSourceDirectory { get; } = ResolveAppSourceDirectory();
-
     /// <summary>Верхняя граница числа событий при ожидании первого переполнения очереди.</summary>
     private const int OverflowProbeLimit = 10_000;
 
@@ -49,7 +37,7 @@ public sealed class StructuredLoggingDefectTests
     public void LogService_ProcessBatch_IsolatesPerItemFailureAndAlwaysDrains()
     {
         // Arrange
-        string source = File.ReadAllText(Path.Combine(AppSourceDirectory, "Services", "Implementations", "LogService.cs"));
+        string source = ReadLogServiceSource();
 
         // Act
         string body = ExtractMethodBody(source, "private void ProcessBatch(");
@@ -184,7 +172,8 @@ public sealed class StructuredLoggingDefectTests
         var offenders = new List<string>();
 
         // Act
-        foreach (string file in Directory.EnumerateFiles(AppSourceDirectory, "*.cs", SearchOption.AllDirectories))
+        // Скан охватывает оба проекта production-кода: KTools.App и KTools.Core.
+        foreach (var (file, _) in ProductionSourceProjects.EnumerateSourceFiles())
         {
             if (file.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar)
                 || file.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar))
@@ -338,7 +327,7 @@ public sealed class StructuredLoggingDefectTests
     public void ReadableMachineValue_SamePageField_UsesOneBehaviourInProduction()
     {
         // Arrange
-        string source = File.ReadAllText(Path.Combine(AppSourceDirectory, "MainPage.xaml.cs"));
+        string source = File.ReadAllText(FindSourceFile("MainPage.xaml.cs"));
 
         // Act
         var pageAssignments = Regex.Matches(source, "\"Page\",\\s*LogRedactor\\.(?<fn>\\w+)\\(")
@@ -614,8 +603,8 @@ public sealed class StructuredLoggingDefectTests
     public void ProcessResult_ExitWithoutExitCode_UsesCompletedEventWithMarker()
     {
         // Arrange
-        string abstractRunner = File.ReadAllText(Path.Combine(AppSourceDirectory, "Infrastructure", "AbstractProcessRunner.cs"));
-        string directRunner = File.ReadAllText(Path.Combine(AppSourceDirectory, "Infrastructure", "DirectProcessRunner.cs"));
+        string abstractRunner = File.ReadAllText(FindSourceFile("Infrastructure", "AbstractProcessRunner.cs"));
+        string directRunner = File.ReadAllText(FindSourceFile("Infrastructure", "DirectProcessRunner.cs"));
 
         // Assert
         abstractRunner.Should().Contain("osPid > 0 && outcome.ExitCode.HasValue ? ProcessEventIds.Exit : ProcessEventIds.Completed",
@@ -655,10 +644,11 @@ public sealed class StructuredLoggingDefectTests
     {
         // Arrange
         ProcessTerminationSummary summary = new(attempted: 2, succeeded: 2, failed: 0, alreadyExited: 0, results:
-        [
-            new ProcessTerminationResult("proc-1", 10, true, true, false, false, 0, []),
-            new ProcessTerminationResult("proc-2", 11, true, true, false, false, 0, [])
-        ]);
+        new[]
+        {
+            new ProcessTerminationResult("proc-1", 10, true, true, false, false, 0, Array.Empty<string>()),
+            new ProcessTerminationResult("proc-2", 11, true, true, false, false, 0, Array.Empty<string>())
+        });
 
         // Act
         Dictionary<string, object?> properties = summary.ToLogProperties();
@@ -685,10 +675,10 @@ public sealed class StructuredLoggingDefectTests
     public void ProductionCode_HasNoDeadApplyRetentionIfBudgetAged()
     {
         // Arrange
-        string source = File.ReadAllText(Path.Combine(AppSourceDirectory, "Services", "Implementations", "LogService.cs"));
+        string source = ReadLogServiceSource();
 
         // Arrange
-        var calls = Regex.Matches(source, @"ApplyRetentionIfBudgetAged\(").Count;
+        var calls = Regex.Count(source, @"ApplyRetentionIfBudgetAged\(");
 
         // Assert
         calls.Should().BeGreaterThan(1, "проверка бюджета каталога между ротациями обязана быть задействована, а не мертва");
@@ -700,8 +690,8 @@ public sealed class StructuredLoggingDefectTests
     public void ProductionCode_HasNoDeadProtectedPathsParameter()
     {
         // Arrange
-        string policy = File.ReadAllText(Path.Combine(AppSourceDirectory, "Diagnostics", "LogFilePolicy.cs"));
-        string service = File.ReadAllText(Path.Combine(AppSourceDirectory, "Services", "Implementations", "LogService.cs"));
+        string policy = File.ReadAllText(FindSourceFile("Diagnostics", "LogFilePolicy.cs"));
+        string service = ReadLogServiceSource();
 
         // Assert
         policy.Should().NotContain("protectedPaths",
@@ -713,7 +703,7 @@ public sealed class StructuredLoggingDefectTests
     public void ProductionCode_HasNoDeadNetworkSchemaBranch()
     {
         // Arrange
-        string source = File.ReadAllText(Path.Combine(AppSourceDirectory, "Services", "Implementations", "LogService.cs"));
+        string source = ReadLogServiceSource();
 
         // Assert
         source.Should().NotContain("\"network.\"",
@@ -724,7 +714,7 @@ public sealed class StructuredLoggingDefectTests
     public void ProductionCode_FlusherLoop_CountsScheduleFailures()
     {
         // Arrange
-        string source = File.ReadAllText(Path.Combine(AppSourceDirectory, "Services", "Implementations", "LogService.cs"));
+        string source = ReadLogServiceSource();
 
         // Act
         string body = ExtractMethodBody(source, "private void FlusherLoop()");
@@ -739,7 +729,7 @@ public sealed class StructuredLoggingDefectTests
     public void ProductionCode_HasNoDeadMarkerBytesCheck()
     {
         // Arrange
-        string source = File.ReadAllText(Path.Combine(AppSourceDirectory, "Services", "Implementations", "LogService.cs"));
+        string source = ReadLogServiceSource();
 
         // Assert
         ExtractMethodBody(source, "private void AppendOversizedMarkerNoLock()")
@@ -802,10 +792,8 @@ public sealed class StructuredLoggingDefectTests
     }
 
     private static IEnumerable<string> EnumerateProductionSources() =>
-        Directory.EnumerateFiles(AppSourceDirectory, "*.cs", SearchOption.AllDirectories)
-            .Where(path => !path.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar))
-            .Where(path => !path.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar))
-            .OrderBy(path => path, StringComparer.Ordinal);
+        ProductionSourceProjects.EnumerateSourceFiles()
+            .Select(entry => entry.Path);
 
     /// <summary>
     /// Сайты записи в журнал: прямой <c>ILogService.Write(...)</c> и private-forwarder
@@ -887,51 +875,6 @@ public sealed class StructuredLoggingDefectTests
         }
 
         return found;
-    }
-    private static string ExtractBalancedBody(string text, int bodyStart)
-    {
-        int depth = 0;
-        int i = bodyStart;
-        while (i < text.Length)
-        {
-            char c = text[i];
-            if (c == '"' || c == '\'')
-            {
-                char quote = c;
-                i++;
-                while (i < text.Length)
-                {
-                    if (text[i] == '\\')
-                    {
-                        i += 2;
-                        continue;
-                    }
-
-                    if (text[i] == quote)
-                    {
-                        break;
-                    }
-
-                    i++;
-                }
-            }
-            else if (c == '{')
-            {
-                depth++;
-            }
-            else if (c == '}')
-            {
-                depth--;
-                if (depth == 0)
-                {
-                    return text[bodyStart..i];
-                }
-            }
-
-            i++;
-        }
-
-        return text[bodyStart..];
     }
 
     /// <summary>
@@ -1160,35 +1103,32 @@ public sealed class StructuredLoggingDefectTests
         return source[bodyStart..];
     }
 
-    private static string FirstLine(string statement)
-    {
-        string line = statement.Split('\n')[0].Trim();
-        return line.Length > 160 ? line[..160] : line;
-    }
-
     private static string Relative(string path)
     {
-        string root = Path.GetFullPath(AppSourceDirectory + Path.DirectorySeparatorChar);
-        string full = Path.GetFullPath(path);
-        return full.StartsWith(root, StringComparison.OrdinalIgnoreCase)
-            ? full.Substring(root.Length)
-            : Path.GetFileName(full);
+        return ProductionSourceProjects.Relative(path);
     }
 
-    private static string ResolveAppSourceDirectory()
+    /// <summary>
+    /// Находит файл production-кода по пути относительно корня проекта среди
+    /// KTools.App и KTools.Core.
+    /// </summary>
+    private static string FindSourceFile(params string[] relativeParts)
     {
-        DirectoryInfo? directory = new(AppContext.BaseDirectory);
-        while (directory is not null)
-        {
-            string candidate = Path.Combine(directory.FullName, "KTools.App");
-            if (Directory.Exists(candidate) && File.Exists(Path.Combine(candidate, "KTools.App.csproj")))
-            {
-                return candidate;
-            }
+        return ProductionSourceProjects.FindFile(Path.Combine(relativeParts));
+    }
 
-            directory = directory.Parent;
-        }
-
-        throw new DirectoryNotFoundException("Каталог KTools.App не найден");
+    /// <summary>
+    /// Читает исходник LogService целиком: основной файл и все partial-файлы
+    /// (LogService.*.cs) того же каталога, чтобы проверки по тексту охватывали класс
+    /// независимо от разбиения на файлы.
+    /// </summary>
+    private static string ReadLogServiceSource()
+    {
+        string directory = Path.GetDirectoryName(
+            FindSourceFile("Services", "Implementations", "LogService.cs"))!;
+        IEnumerable<string> files = Directory
+            .GetFiles(directory, "LogService*.cs", SearchOption.TopDirectoryOnly)
+            .OrderBy(path => path, StringComparer.Ordinal);
+        return string.Join("\n", files.Select(File.ReadAllText));
     }
 }

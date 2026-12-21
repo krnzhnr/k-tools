@@ -1,9 +1,9 @@
-using System.Collections.Generic;
 using FluentAssertions;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
-using Moq;
+
 using KTools_App.Encoders;
 using KTools_App.Services.Contracts;
+
+using Moq;
 
 namespace KTools_App.Tests;
 

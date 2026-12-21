@@ -1,12 +1,8 @@
-using System;
-using System.Collections.Generic;
 using System.Diagnostics;
-using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
+
 using FluentAssertions;
+
 using KTools_App.Core;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace KTools_App.Tests.Diagnostics;
 

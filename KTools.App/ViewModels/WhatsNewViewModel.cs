@@ -1,5 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
+﻿// -*- coding: utf-8 -*-
 using System.Collections.ObjectModel;
 
 using CommunityToolkit.Mvvm.ComponentModel;

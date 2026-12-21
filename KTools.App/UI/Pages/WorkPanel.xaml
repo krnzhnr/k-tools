@@ -225,7 +225,7 @@
                     <!-- Текстовое поле ввода пути -->
                     <TextBox x:Name="OutputPathTextBox" 
                              Grid.Column="0"
-                             Text="{x:Bind ViewModel.OutputPath, Mode=TwoWay}"
+                             Text="{x:Bind ViewModel.OutputPath, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                              IsEnabled="{x:Bind ViewModel.IsProcessing, Mode=OneWay, Converter={StaticResource InverseBoolConverter}}"
                              PlaceholderText="{x:Bind ViewModel.OutputPathPlaceholder, Mode=OneWay}" 
                              IsSpellCheckEnabled="False"

@@ -1,9 +1,5 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
+﻿// -*- coding: utf-8 -*-
 using System.ComponentModel;
-using System.IO;
-using System.Linq;
 
 using KTools_App.Core;
 using KTools_App.Diagnostics;
@@ -20,10 +16,6 @@ using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Navigation;
-
-using Windows.Storage.Pickers;
-
-using WinRT.Interop;
 
 namespace KTools_App.UI.Pages;
 
@@ -74,6 +66,127 @@ public sealed partial class WorkPanel : Page
     /// Предоставляет доступ к модели представления рабочей панели.
     /// </summary>
     public WorkPanelViewModel ViewModel { get; }
+
+    /// <summary>
+    /// Смоук-проба (tools/smoke.py): готов ли список файлов панели к добавлению.
+    /// </summary>
+    internal bool IsFileListReadyForSelfTest => FileList is not null;
+
+    /// <summary>
+    /// Смоук-проба: добавляет файлы тем же путём, что и дроп, — через FileListControl.AddFiles.
+    /// </summary>
+    /// <param name="paths">Пути добавляемых файлов.</param>
+    /// <returns>Признак того, что список файлов уже создан и принял пути.</returns>
+    internal bool TryAddFilesForSelfTest(IReadOnlyList<string> paths)
+    {
+        if (FileList is null)
+        {
+            return false;
+        }
+
+        FileList.AddFiles(paths);
+        return true;
+    }
+
+    /// <summary>
+    /// Смоук-проба (tools/smoke.py, шаг settings-roundtrip): доступ к контролу настроек
+    /// для проверки живого пути изменения значений и восстановления снапшота.
+    /// </summary>
+    internal ScriptSettingsControl SettingsControlForSelfTest => _settingsControl;
+
+    /// <summary>
+    /// Смоук-проба (tools/smoke.py, шаг output-dir-persist): поле ввода выходной
+    /// директории. Прогон печатает в него тем же путём, что и пользователь, —
+    /// через текстовое поле, а не свойство модели.
+    /// </summary>
+    internal TextBox? OutputPathBoxForSelfTest => OutputPathTextBox;
+
+    /// <summary>
+    /// Смоук-проба: очищает очередь тем же путём, что и кнопка очистки списка, —
+    /// через FileListControl.Clear.
+    /// </summary>
+    internal void ClearFilesForSelfTest()
+    {
+        if (FileList is null)
+        {
+            return;
+        }
+
+        FileList.Clear();
+    }
+
+    /// <summary>
+    /// Перф-проба (tools/perf/Measure-Ui.py, шаг queue.add200): число элементов,
+    /// реально привязанных к списку файлов (ItemsSource живого ListView панели).
+    /// </summary>
+    internal int FileListItemsCountForSelfTest
+        => FileList is null ? 0 : FileList.ItemsSourceCountForSelfTest;
+
+    /// <summary>
+    /// Смоук-проба (tools/smoke.py, шаг workpanel-controls): единая кнопка действия
+    /// «Выполнить/Остановить» для нажатия штатным путём автоматизации.
+    /// </summary>
+    internal Button ActionButtonForSelfTest => ActionButton;
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): текстовый блок статуса в нижней панели.
+    /// </summary>
+    internal TextBlock StatusTextBlockForSelfTest => StatusTextBlock;
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): баннер недостающих зависимостей.
+    /// </summary>
+    internal InfoBar DependencyWarningBarForSelfTest => DependencyWarningBar;
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): кнопка «Установить» в баннере зависимостей.
+    /// </summary>
+    internal Button? InstallDependenciesButtonForSelfTest => DependencyWarningBar.ActionButton as Button;
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): вызывает обработчик кнопки «Установить»,
+    /// когда баннер скрыт (все зависимости установлены и кнопка пользователю не видна).
+    /// </summary>
+    internal void InvokeInstallDependenciesForSelfTest()
+        => InstallDependencies_Click(this, new RoutedEventArgs());
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): кнопка предпросмотра субтитров.
+    /// </summary>
+    internal Button PreviewButtonForSelfTest => PreviewButton;
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): вызывает обработчик кнопки предпросмотра
+    /// (для скрипта не-субтитров обязан сработать ранний выход по типу скрипта).
+    /// </summary>
+    internal void InvokePreviewButtonForSelfTest()
+        => PreviewButton_Click(PreviewButton, new RoutedEventArgs());
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): фрейм контента левой области вкладок.
+    /// </summary>
+    internal Frame ContentFrameForSelfTest => contentFrame;
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): правый фрейм закреплённых настроек.
+    /// </summary>
+    internal Frame RightSettingsFrameForSelfTest => rightSettingsFrame;
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): видима ли правая область закреплённых настроек.
+    /// </summary>
+    internal bool RightSettingsAreaVisibleForSelfTest => RightAreaGrid.Visibility == Visibility.Visible;
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): есть ли вкладка «Настройки» в меню вкладок.
+    /// </summary>
+    internal bool SettingsTabAvailableForSelfTest => nvSample.MenuItems.Contains(SamplePage2Item);
+
+    /// <summary>
+    /// Смоук-проба (шаг workpanel-controls): тег выбранной вкладки меню панели.
+    /// </summary>
+    internal string SelectedTabTagForSelfTest
+        => (nvSample.SelectedItem as NavigationViewItem)?.Tag?.ToString() ?? string.Empty;
 
     /// <summary>
     /// Инициализирует новый экземпляр WorkPanel, разрешая зависимости через DI.
@@ -840,14 +953,18 @@ public sealed partial class WorkPanel : Page
     {
         try
         {
-            var picker = new FolderPicker();
+            var window = App.CurrentMainWindow;
+            if (window == null)
+            {
+                return;
+            }
 
-            // Настройка сопоставления с главным окном в WinUI 3
-            var hwnd = WindowNative.GetWindowHandle(App.CurrentMainWindow);
-            InitializeWithWindow.Initialize(picker, hwnd);
-
-            picker.SuggestedStartLocation = PickerLocationId.ComputerFolder;
-            picker.FileTypeFilter.Add("*");
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
+            var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
+            var picker = new Microsoft.Windows.Storage.Pickers.FolderPicker(windowId)
+            {
+                SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.ComputerFolder
+            };
 
             var folder = await picker.PickSingleFolderAsync();
             if (folder != null)
@@ -954,6 +1071,15 @@ public sealed partial class WorkPanel : Page
         // текст журнала и прокручивать его здесь не нужно: актуальный текст уже
         // отображен, а ViewModel переподпишется и обновит его при следующем входе.
         FlushPendingRightPanelWidth();
+
+        // Привязка поля выходного пути коммитит по потере фокуса: набранный текст
+        // мог не дойти до модели, если фокус не уходил из поля до навигации.
+        // Сбрасываем текст в модель здесь, иначе уход на другой скрипт сохранит
+        // пустое значение, а поздний коммит при демонтаже ляжет на чужой скрипт.
+        if (OutputPathTextBox is not null && !string.Equals(ViewModel.OutputPath, OutputPathTextBox.Text, StringComparison.Ordinal))
+        {
+            ViewModel.OutputPath = OutputPathTextBox.Text;
+        }
 
         ViewModel.SaveState();
     }

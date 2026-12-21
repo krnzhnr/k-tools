@@ -1,6 +1,4 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
-
 using KTools_App.Services.Contracts;
 
 using Microsoft.UI.Xaml;

@@ -1,8 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.Linq;
-
+﻿// -*- coding: utf-8 -*-
 using CommunityToolkit.WinUI.Controls;
 
 using KTools_App.Core;
@@ -60,7 +56,7 @@ public sealed class WhatsNewDialog : ContentDialog
     /// Скролл только списка карточек (шапка фиксирована).
     /// Высота подгоняется под окно, чтобы низ списка не резался.
     /// </summary>
-    private ScrollViewer _listScroll = null!;
+    private readonly ScrollViewer _listScroll = null!;
 
     /// <summary>Первый кадр уже показан (вуаль снята).</summary>
     private bool _artRevealed;

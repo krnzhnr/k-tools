@@ -1,12 +1,8 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
 using System.Reflection;
 using System.Text.RegularExpressions;
+
 using FluentAssertions;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace KTools_App.Tests.Integration;
 
@@ -83,6 +79,9 @@ public class XamlContractTests
     }
 
     private static Assembly AppAssembly => typeof(KTools_App.App).Assembly;
+
+    /// <summary>Сборка KTools.Core: после разделения на проекты типы моделей живут в ней.</summary>
+    private static Assembly CoreAssembly => typeof(KTools_App.Core.AbstractScript).Assembly;
 
     // ====================================================================
     // 1. x:Class → реальный тип
@@ -186,12 +185,20 @@ public class XamlContractTests
 
         // Пробуем Outer.Inner (вложенный класс) и потом Outer
         string fullName = $"{ns}.{typeName}";
-        Type? type = AppAssembly.GetType(fullName);
+        Type? type = FindProductionType(fullName);
         if (type == null && typeName.Contains('.'))
         {
-            type = AppAssembly.GetType($"{ns}.{typeName.Split('.')[0]}");
+            type = FindProductionType($"{ns}.{typeName.Split('.')[0]}");
         }
         return type;
+    }
+
+    /// <summary>
+    /// Ищет тип по полному имени в сборках production-кода: KTools.App и KTools.Core.
+    /// </summary>
+    private static Type? FindProductionType(string fullName)
+    {
+        return AppAssembly.GetType(fullName) ?? CoreAssembly.GetType(fullName);
     }
 
     [TestMethod]
@@ -317,7 +324,7 @@ public class XamlContractTests
                 Type? resolved = ResolveXamlTypeReference(typeRef, content);
                 if (resolved == null)
                 {
-                    violations.Add($"{Path.GetFileName(path)}: x:DataType '{typeRef}' не резолвится в тип KTools.App");
+                    violations.Add($"{Path.GetFileName(path)}: x:DataType '{typeRef}' не резолвится в тип KTools.App или KTools.Core");
                 }
             }
         }
@@ -536,7 +543,7 @@ public class XamlContractTests
             "без костылей лёгкой стилизации: состояния берутся из штатного стиля кнопки");
         mainWindowXaml.Should().NotContain("InfoBarSuccessSeverityBackgroundBrush",
             "без тонированного фона: нейтральный хром кнопки плюс зелёная иконка");
-        int solidSuccessUses = Regex.Matches(mainWindowXaml, "SystemFillColorSuccessBrush").Count;
+        int solidSuccessUses = Regex.Count(mainWindowXaml, "SystemFillColorSuccessBrush");
         solidSuccessUses.Should().Be(1,
             "зелёная кисть только у иконки пилюли, как у иконок истории расчётов");
 

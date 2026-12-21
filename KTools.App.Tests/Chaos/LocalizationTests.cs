@@ -1,17 +1,10 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Globalization;
-using System.IO;
-using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
+
 using FluentAssertions;
-using Moq;
+
 using KTools_App.Core;
-using KTools_App.Services.Contracts;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using KTools_App.Tests.TestHelpers;
 using KTools_App.ViewModels;
 

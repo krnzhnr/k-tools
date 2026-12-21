@@ -1,16 +1,14 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading.Tasks;
 using FluentAssertions;
-using Moq;
+
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
 using KTools_App.Tests.TestHelpers;
 using KTools_App.UI.Pages;
 using KTools_App.ViewModels;
+
+using Moq;
 
 namespace KTools_App.Tests.ViewModels;
 
@@ -45,7 +43,7 @@ public class DependencySetupViewModelTests
     /// <summary>
     /// Создаёт DependencyInfo с заданными параметрами.
     /// </summary>
-    private static DependencyInfo CreateDependency(string key, bool isRequired, DependencyStatus status)
+    private static DependencyInfo CreateDependency(string key, bool isRequired)
     {
         return new DependencyInfo
         {
@@ -307,9 +305,9 @@ public class DependencySetupViewModelTests
     {
         // Arrange
         SetupRegistry(
-            (CreateDependency("ffmpeg", isRequired: true, DependencyStatus.Installed), DependencyStatus.Installed),
-            (CreateDependency("mkvtoolnix", isRequired: true, DependencyStatus.NotInstalled), DependencyStatus.NotInstalled),
-            (CreateDependency("yt-dlp", isRequired: false, DependencyStatus.NotInstalled), DependencyStatus.NotInstalled));
+            (CreateDependency("ffmpeg", isRequired: true), DependencyStatus.Installed),
+            (CreateDependency("mkvtoolnix", isRequired: true), DependencyStatus.NotInstalled),
+            (CreateDependency("yt-dlp", isRequired: false), DependencyStatus.NotInstalled));
 
         // Act
         var vm = CreateViewModel();
@@ -331,7 +329,7 @@ public class DependencySetupViewModelTests
     public void ManagerEvents_RaisedInSequence_UpdateDependencyViewModel()
     {
         // Arrange
-        SetupRegistry((CreateDependency("ffmpeg", isRequired: true, DependencyStatus.Downloading), DependencyStatus.Downloading));
+        SetupRegistry((CreateDependency("ffmpeg", isRequired: true), DependencyStatus.Downloading));
         var vm = CreateViewModel();
         var dep = vm.RequiredDependencies[0];
 
@@ -356,7 +354,7 @@ public class DependencySetupViewModelTests
     public void OnInstallFinished_AllRequiredInstalled_DoesNotNavigateToHomePage()
     {
         // Arrange
-        SetupRegistry((CreateDependency("ffmpeg", isRequired: true, DependencyStatus.Installed), DependencyStatus.Installed));
+        SetupRegistry((CreateDependency("ffmpeg", isRequired: true), DependencyStatus.Installed));
         _dependencyManagerMock.Setup(d => d.AreRequiredDependenciesInstalled()).Returns(true);
         var vm = CreateViewModel();
 
@@ -376,9 +374,9 @@ public class DependencySetupViewModelTests
     {
         // Arrange
         SetupRegistry(
-            (CreateDependency("ffmpeg", isRequired: true, DependencyStatus.Installed), DependencyStatus.Installed),
-            (CreateDependency("mkvtoolnix", isRequired: true, DependencyStatus.NotInstalled), DependencyStatus.NotInstalled),
-            (CreateDependency("yt-dlp", isRequired: false, DependencyStatus.Error), DependencyStatus.Error));
+            (CreateDependency("ffmpeg", isRequired: true), DependencyStatus.Installed),
+            (CreateDependency("mkvtoolnix", isRequired: true), DependencyStatus.NotInstalled),
+            (CreateDependency("yt-dlp", isRequired: false), DependencyStatus.Error));
         var vm = CreateViewModel();
 
         // Act
@@ -402,8 +400,8 @@ public class DependencySetupViewModelTests
     {
         // Arrange
         SetupRegistry(
-            (CreateDependency("ffmpeg", isRequired: true, DependencyStatus.Installed), DependencyStatus.Installed),
-            (CreateDependency("yt-dlp", isRequired: false, DependencyStatus.NotInstalled), DependencyStatus.NotInstalled));
+            (CreateDependency("ffmpeg", isRequired: true), DependencyStatus.Installed),
+            (CreateDependency("yt-dlp", isRequired: false), DependencyStatus.NotInstalled));
         var vm = CreateViewModel();
 
         // Act
@@ -422,7 +420,7 @@ public class DependencySetupViewModelTests
     public async Task Commands_WithValidDependency_CallManagerWithCorrectKey()
     {
         // Arrange
-        SetupRegistry((CreateDependency("ffmpeg", isRequired: true, DependencyStatus.NotInstalled), DependencyStatus.NotInstalled));
+        SetupRegistry((CreateDependency("ffmpeg", isRequired: true), DependencyStatus.NotInstalled));
         var vm = CreateViewModel();
         var dep = vm.RequiredDependencies[0];
 

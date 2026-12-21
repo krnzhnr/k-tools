@@ -1,8 +1,5 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.ComponentModel;
-
+using KTools_App.Services.Contracts;
 using KTools_App.ViewModels;
 
 using Microsoft.Extensions.DependencyInjection;
@@ -168,4 +165,26 @@ public sealed partial class DependencySetupPage : Page
         }
         return list;
     }
+
+    /// <summary>
+    /// Смоук-хук (tools/smoke.py, шаг dependencies-page): список обязательных компонентов.
+    /// </summary>
+    internal ItemsControl RequiredItemsControlForSelfTest => RequiredItemsControl;
+
+    /// <summary>
+    /// Смоук-хук (tools/smoke.py, шаг dependencies-page): список дополнительных компонентов.
+    /// </summary>
+    internal ItemsControl OptionalItemsControlForSelfTest => OptionalItemsControl;
+
+    /// <summary>
+    /// Смоук-хук (tools/smoke.py, шаг dependencies-page): кнопка проверки обновлений.
+    /// </summary>
+    internal Button RefreshButtonForSelfTest => RefreshButton;
+
+    /// <summary>
+    /// Смоук-хук (tools/smoke.py, шаг dependencies-page): менеджер зависимостей
+    /// из корня композиции — через него шаг сверяет реестр зависимостей и статусы.
+    /// </summary>
+    internal IDependencyManager DependencyManagerForSelfTest
+        => App.Services.GetRequiredService<IDependencyManager>();
 }

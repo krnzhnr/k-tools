@@ -7,6 +7,7 @@
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     xmlns:local="using:KTools_App.UI.Controls"
     xmlns:core="using:KTools_App.Core"
+    xmlns:ui="using:KTools_App.UI"
     mc:Ignorable="d"
     d:DesignHeight="300"
     d:DesignWidth="400">
@@ -313,11 +314,11 @@
                                            Height="24"
                                            Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
                                            Background="{ThemeResource SystemControlBackgroundBaseLowBrush}"
-                                           Visibility="{x:Bind ProgressRingVisibility, Mode=OneWay}" />
+                                           Visibility="{x:Bind ui:FileStatusVisuals.ProgressRingVisibility(State), Mode=OneWay}" />
 
-                            <SymbolIcon Symbol="{x:Bind StatusIcon, Mode=OneWay}"
-                                         Foreground="{x:Bind StatusIconBrush, Mode=OneWay}"
-                                         Visibility="{x:Bind StatusIconVisibility, Mode=OneWay}"
+                            <SymbolIcon Symbol="{x:Bind ui:FileStatusVisuals.StatusIcon(State), Mode=OneWay}"
+                                         Foreground="{x:Bind ui:FileStatusVisuals.StatusIconBrush(State), Mode=OneWay}"
+                                         Visibility="{x:Bind ui:FileStatusVisuals.StatusIconVisibility(State), Mode=OneWay}"
                                          Width="24"
                                          Height="24"
                                          HorizontalAlignment="Center"
@@ -580,11 +581,11 @@
                                                           Height="20"
                                                           Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
                                                           Background="{ThemeResource SystemControlBackgroundBaseLowBrush}"
-                                                          Visibility="{x:Bind VideoFile.ProgressRingVisibility, Mode=OneWay, FallbackValue=Collapsed}" />
+                                                          Visibility="{x:Bind ui:FileStatusVisuals.ProgressRingVisibility(VideoFile.State), Mode=OneWay, FallbackValue=Collapsed}" />
 
-                                            <SymbolIcon Symbol="{x:Bind VideoFile.StatusIcon, Mode=OneWay, FallbackValue=Clock}"
-                                                        Foreground="{x:Bind VideoFile.StatusIconBrush, Mode=OneWay}"
-                                                        Visibility="{x:Bind VideoFile.StatusIconVisibility, Mode=OneWay, FallbackValue=Visible}"
+                                            <SymbolIcon Symbol="{x:Bind ui:FileStatusVisuals.StatusIcon(VideoFile.State), Mode=OneWay, FallbackValue=Clock}"
+                                                        Foreground="{x:Bind ui:FileStatusVisuals.StatusIconBrush(VideoFile.State), Mode=OneWay}"
+                                                        Visibility="{x:Bind ui:FileStatusVisuals.StatusIconVisibility(VideoFile.State), Mode=OneWay, FallbackValue=Visible}"
                                                         Width="20"
                                                         Height="20"
                                                         HorizontalAlignment="Center"
@@ -818,11 +819,11 @@
                                            Height="24"
                                            Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
                                            Background="{ThemeResource SystemControlBackgroundBaseLowBrush}"
-                                           Visibility="{x:Bind ProgressRingVisibility, Mode=OneWay}" />
+                                           Visibility="{x:Bind ui:FileStatusVisuals.ProgressRingVisibility(State), Mode=OneWay}" />
  
-                             <SymbolIcon Symbol="{x:Bind StatusIcon, Mode=OneWay}"
-                                         Foreground="{x:Bind StatusIconBrush, Mode=OneWay}"
-                                         Visibility="{x:Bind StatusIconVisibility, Mode=OneWay}"
+                             <SymbolIcon Symbol="{x:Bind ui:FileStatusVisuals.StatusIcon(State), Mode=OneWay}"
+                                         Foreground="{x:Bind ui:FileStatusVisuals.StatusIconBrush(State), Mode=OneWay}"
+                                         Visibility="{x:Bind ui:FileStatusVisuals.StatusIconVisibility(State), Mode=OneWay}"
                                          Width="24"
                                          Height="24"
                                          HorizontalAlignment="Center"

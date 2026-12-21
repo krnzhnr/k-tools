@@ -248,6 +248,7 @@
                     <community:SettingsExpander.Items>
                         <community:SettingsCard Header="Использовать регулярные выражения" Description="Включает поиск и замену с использованием регулярных выражений">
                             <ToggleSwitch
+                                x:Name="RenameUseRegexToggle"
                                 OffContent="Выкл"
                                 OnContent="Вкл"
                                 IsOn="{x:Bind ViewModel.RenameUseRegex, Mode=TwoWay}"
@@ -339,7 +340,11 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <Button Grid.Column="1" Style="{ThemeResource DefaultButtonStyle}" Click="AddSearchTemplate_Click">
+                                    <Button
+                                        x:Name="AddSearchTemplateButton"
+                                        Grid.Column="1"
+                                        Style="{ThemeResource DefaultButtonStyle}"
+                                        Click="AddSearchTemplate_Click">
                                         <StackPanel Orientation="Horizontal" Spacing="6">
                                             <FontIcon Glyph="&#xE710;" FontSize="12"/>
                                             <TextBlock Text="Добавить шаблон" FontSize="12"/>
@@ -362,7 +367,11 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <Button Grid.Column="1" Style="{ThemeResource DefaultButtonStyle}" Click="AddReplaceTemplate_Click">
+                                    <Button
+                                        x:Name="AddReplaceTemplateButton"
+                                        Grid.Column="1"
+                                        Style="{ThemeResource DefaultButtonStyle}"
+                                        Click="AddReplaceTemplate_Click">
                                         <StackPanel Orientation="Horizontal" Spacing="6">
                                             <FontIcon Glyph="&#xE710;" FontSize="12"/>
                                             <TextBlock Text="Добавить шаблон" FontSize="12"/>

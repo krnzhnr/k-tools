@@ -1,5 +1,4 @@
-using System;
-using Microsoft.UI.Windowing;
+﻿using Microsoft.UI.Windowing;
 
 namespace KTools_App.Core;
 

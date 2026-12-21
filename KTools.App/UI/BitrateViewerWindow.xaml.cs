@@ -1,9 +1,4 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
@@ -15,7 +10,6 @@ using Microsoft.Graphics.Canvas.UI.Xaml;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Input;
 
-using Windows.Storage.Pickers;
 using Windows.UI;
 using Windows.UI.ViewManagement;
 
@@ -45,6 +39,12 @@ public sealed partial class BitrateViewerWindow : Window
 
     private bool _isHighContrast;
     private readonly UISettings _uiSettings = new();
+
+    // Win2D-объекты отрисовки создаются один раз: new CanvasTextFormat и new CanvasStrokeStyle
+    // в цикле отрисовки давали лишние аллокации на каждом кадре.
+    private static readonly Microsoft.Graphics.Canvas.Text.CanvasTextFormat AxisTextFormat = new() { FontSize = 10 };
+    private static readonly CanvasStrokeStyle MeanDashStyle = new() { CustomDashStyle = new float[] { 4, 4 } };
+    private static readonly CanvasStrokeStyle KeyframeDashStyle = new() { CustomDashStyle = new float[] { 2, 3 } };
 
     /// <summary>
     /// Текущая палитра кадра графика: неоновая или системная (High Contrast).
@@ -220,17 +220,17 @@ public sealed partial class BitrateViewerWindow : Window
         DrawGridAndAxes(ds, width, height, plotHeight, paddingBottom, centerX, maxVal, palette);
 
         // 2. Отрисовка столбиков битрейта напрямую из PerSecondMbps
-        DrawBitrateBars(ds, width, plotHeight, paddingBottom, centerX, maxVal, palette);
+        DrawBitrateBars(ds, width, plotHeight, centerX, maxVal, palette);
 
         // 3. Отрисовка сглаженной контрастной огибающей скользящего среднего битрейта
-        DrawMovingAverageTrendLine(ds, width, plotHeight, paddingBottom, centerX, maxVal, palette);
+        DrawMovingAverageTrendLine(ds, width, plotHeight, centerX, maxVal, palette);
 
         // 4. Отрисовка линий ключевых I-кадров (с порогом плотности для исключения фризов при масштабном отдалении)
-        DrawKeyframeLines(ds, width, plotHeight, paddingBottom, centerX, palette);
+        DrawKeyframeLines(ds, width, plotHeight, centerX, palette);
 
         // 5. Отрисовка линии общего среднего битрейта файла
         float meanY = (float)(height - paddingBottom - (_data.MeanMbps / maxVal * plotHeight));
-        ds.DrawLine(0, meanY, width, meanY, palette.Mean, 1.5f, new CanvasStrokeStyle { CustomDashStyle = new float[] { 4, 4 } });
+        ds.DrawLine(0, meanY, width, meanY, palette.Mean, 1.5f, MeanDashStyle);
 
         // 6. Отрисовка инспекционного курсора при наведении
         if (_isHovering && _currentHoverPosition.X >= 0 && _currentHoverPosition.X <= width)
@@ -291,7 +291,7 @@ public sealed partial class BitrateViewerWindow : Window
             if (x < 0 || x > width) continue;
 
             ds.DrawLine(x, 0, x, height - paddingBottom, palette.GridMinor, 1.0f);
-            ds.DrawText(FormatTime(t), x + 3, height - paddingBottom + 4, palette.Text, new Microsoft.Graphics.Canvas.Text.CanvasTextFormat { FontSize = 10 });
+            ds.DrawText(FormatTime(t), x + 3, height - paddingBottom + 4, palette.Text, AxisTextFormat);
         }
 
         // Горизонтальная сетка значений Mbps
@@ -302,11 +302,11 @@ public sealed partial class BitrateViewerWindow : Window
             float y = height - paddingBottom - (float)((mbpsVal / maxVal) * plotHeight);
 
             ds.DrawLine(0, y, width, y, palette.GridMajor, 1.0f);
-            ds.DrawText($"{mbpsVal:F1} M", 6, y - 14, palette.ValueText, new Microsoft.Graphics.Canvas.Text.CanvasTextFormat { FontSize = 10 });
+            ds.DrawText($"{mbpsVal:F1} M", 6, y - 14, palette.ValueText, AxisTextFormat);
         }
     }
 
-    private void DrawBitrateBars(CanvasDrawingSession ds, float width, float plotHeight, float paddingBottom, float centerX, double maxVal, BitrateGraphPalette.GraphColors palette)
+    private void DrawBitrateBars(CanvasDrawingSession ds, float width, float plotHeight, float centerX, double maxVal, BitrateGraphPalette.GraphColors palette)
     {
         if (_data == null || _data.PerSecondMbps == null || _data.PerSecondMbps.Length == 0) return;
 
@@ -373,7 +373,7 @@ public sealed partial class BitrateViewerWindow : Window
         }
     }
 
-    private void DrawMovingAverageTrendLine(CanvasDrawingSession ds, float width, float plotHeight, float paddingBottom, float centerX, double maxVal, BitrateGraphPalette.GraphColors palette)
+    private void DrawMovingAverageTrendLine(CanvasDrawingSession ds, float width, float plotHeight, float centerX, double maxVal, BitrateGraphPalette.GraphColors palette)
     {
         if (_data == null || _data.FramePackets == null || _data.FramePackets.Length == 0) return;
 
@@ -445,7 +445,7 @@ public sealed partial class BitrateViewerWindow : Window
         ds.DrawGeometry(geometry, trendColor, 2.5f);
     }
 
-    private void DrawKeyframeLines(CanvasDrawingSession ds, float width, float plotHeight, float paddingBottom, float centerX, BitrateGraphPalette.GraphColors palette)
+    private void DrawKeyframeLines(CanvasDrawingSession ds, float width, float plotHeight, float centerX, BitrateGraphPalette.GraphColors palette)
     {
         if (_data == null || _data.KeyframeTimes.Length == 0) return;
 
@@ -468,7 +468,7 @@ public sealed partial class BitrateViewerWindow : Window
             float x = centerX + (float)((kTime - _viewOffsetSeconds) * _pixelsPerSecond);
             if (x < -5 || x > width + 5) continue;
 
-            ds.DrawLine(x, 0, x, plotHeight + 20.0f, kColor, 1.0f, new CanvasStrokeStyle { CustomDashStyle = new float[] { 2, 3 } });
+            ds.DrawLine(x, 0, x, plotHeight + 20.0f, kColor, 1.0f, KeyframeDashStyle);
         }
     }
 
@@ -580,7 +580,7 @@ public sealed partial class BitrateViewerWindow : Window
                     // Рендерим полноразмерный PNG в текущей палитре (включая High Contrast).
                     BitrateGraphPalette.GraphColors pngPalette = Palette;
                     ds.Clear(pngPalette.Background);
-                    DrawBitrateBars(ds, 1920, 1000, 40, 960, _data.MaxMbps * 1.15, pngPalette);
+                    DrawBitrateBars(ds, 1920, 1000, 960, _data.MaxMbps * 1.15, pngPalette);
                 }
                 await renderTarget.SaveAsync(stream, CanvasBitmapFileFormat.Png);
             }

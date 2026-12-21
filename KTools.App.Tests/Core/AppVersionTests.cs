@@ -1,5 +1,6 @@
 // -*- coding: utf-8 -*-
 using FluentAssertions;
+
 using KTools_App.Core;
 
 namespace KTools_App.Tests.Core;

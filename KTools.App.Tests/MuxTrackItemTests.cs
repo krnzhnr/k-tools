@@ -1,10 +1,9 @@
 // -*- coding: utf-8 -*-
-using System.Collections.Generic;
 using System.ComponentModel;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
+
 using FluentAssertions;
+
 using KTools_App.Core;
-using KTools_App.Models;
 using KTools_App.UI.Controls;
 
 namespace KTools_App.Tests;

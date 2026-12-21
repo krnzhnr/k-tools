@@ -1,10 +1,4 @@
-﻿using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Threading;
-
-using KTools_App.Diagnostics;
+﻿using KTools_App.Core;
 using KTools_App.Services.Contracts;
 
 using Microsoft.UI.Dispatching;
@@ -33,7 +27,7 @@ public static class Program
     /// новая копия ждёт освобождения single-instance ключа и занимает место первичного экземпляра.
     /// Парсером аргументов игнорируется (не является существующим путём).
     /// </summary>
-    public const string TakeoverArgument = "--takeover";
+    public const string TakeoverArgument = BuildInfo.TakeoverArgument;
 
     private static readonly TimeSpan TakeoverWaitTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan TakeoverPollInterval = TimeSpan.FromMilliseconds(250);
@@ -55,13 +49,16 @@ public static class Program
             if (instance.IsCurrent)
             {
                 instance.Activated += OnInstanceActivated;
-                Application.Start(p =>
-                {
-                    DispatcherQueueSynchronizationContext context = new(
-                        DispatcherQueue.GetForCurrentThread());
-                    SynchronizationContext.SetSynchronizationContext(context);
-                    _ = new App();
-                });
+                StartApplication();
+                return SuccessExitCode;
+            }
+
+            // Смоук-прогон (tools/smoke.py) не участвует в single-instance: иначе при
+            // запущенном KTools он молча передал бы аргументы основному экземпляру
+            // и завершился без отчёта.
+            if (SelfTest.SelfTestRunner.IsRequested)
+            {
+                StartApplication();
                 return SuccessExitCode;
             }
 
@@ -80,6 +77,20 @@ public static class Program
             ProgramDiagnostics.WriteFailure(SingleInstanceStage, ex, SingleInstanceFailedCode);
             return HandoffFailedExitCode;
         }
+    }
+
+    /// <summary>
+    /// Запускает цикл WinUI с контекстом синхронизации UI-диспетчера.
+    /// </summary>
+    private static void StartApplication()
+    {
+        Application.Start(p =>
+        {
+            DispatcherQueueSynchronizationContext context = new(
+                DispatcherQueue.GetForCurrentThread());
+            SynchronizationContext.SetSynchronizationContext(context);
+            _ = new App();
+        });
     }
 
     /// <summary>

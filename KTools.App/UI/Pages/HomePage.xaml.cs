@@ -1,7 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Linq;
-
+﻿// -*- coding: utf-8 -*-
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
@@ -257,6 +254,53 @@ public sealed partial class HomePage : Page
                     _highlightedCard = null;
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Смоук-проба (tools/smoke.py, шаг home-nav): карточки скриптов всех категорий
+    /// из визуального дерева вместе с именем группы. Нужны, чтобы нажать карточку
+    /// штатным путём пользователя — через AutomationPeer, а не вызовом команды.
+    /// </summary>
+    /// <returns>Карточки в порядке групп; у пустой группы элементов нет.</returns>
+    internal IReadOnlyList<(string Host, Button Button, ScriptInfo Info)> CategoryCardsForSelfTest()
+    {
+        UpdateLayout();
+
+        var cards = new List<(string Host, Button Button, ScriptInfo Info)>();
+        CollectCardsForSelfTest(VideoGridView, cards);
+        CollectCardsForSelfTest(AudioGridView, cards);
+        CollectCardsForSelfTest(ContainersGridView, cards);
+        CollectCardsForSelfTest(SubtitlesGridView, cards);
+        CollectCardsForSelfTest(NetworkGridView, cards);
+        CollectCardsForSelfTest(ToolsGridView, cards);
+        return cards;
+    }
+
+    /// <summary>
+    /// Обходит визуальное дерево группы карточек и собирает кнопки карточек скриптов.
+    /// </summary>
+    private static void CollectCardsForSelfTest(
+        ItemsControl host,
+        List<(string Host, Button Button, ScriptInfo Info)> cards)
+        => CollectCardButtons(host.Name, host, cards);
+
+    private static void CollectCardButtons(
+        string hostName,
+        DependencyObject root,
+        List<(string Host, Button Button, ScriptInfo Info)> cards)
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            DependencyObject child = VisualTreeHelper.GetChild(root, i);
+            if (child is Button { DataContext: ScriptInfo info } button)
+            {
+                cards.Add((hostName, button, info));
+                continue;
+            }
+
+            CollectCardButtons(hostName, child, cards);
         }
     }
 

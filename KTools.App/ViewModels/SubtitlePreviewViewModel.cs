@@ -1,12 +1,7 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
+﻿// -*- coding: utf-8 -*-
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
-using System.IO;
-using System.Linq;
-using System.Threading.Tasks;
 
 using CommunityToolkit.Mvvm.ComponentModel;
 
@@ -16,808 +11,7 @@ using KTools_App.Infrastructure;
 using KTools_App.Models;
 using KTools_App.Services.Contracts;
 
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Media;
-
-using Windows.UI;
-using Windows.UI.Text;
-
 namespace KTools_App.ViewModels;
-
-/// <summary>
-/// Представляет один элемент списка фильтрации (чекбокс) в боковом меню.
-/// </summary>
-public sealed class FilterItemViewModel : ObservableObject
-{
-    private bool _isChecked;
-
-    /// <summary>
-    /// Имя элемента (например, имя актера или название стиля).
-    /// </summary>
-    public string Name { get; }
-
-    /// <summary>
-    /// Состояние выбора (включен ли данный элемент в фильтр).
-    /// </summary>
-    public bool IsChecked
-    {
-        get => _isChecked;
-        set => SetProperty(ref _isChecked, value);
-    }
-
-    /// <summary>
-    /// Инициализирует новый экземпляр FilterItemViewModel.
-    /// </summary>
-    public FilterItemViewModel(string name, bool isChecked)
-    {
-        Name = name;
-        _isChecked = isChecked;
-    }
-}
-
-/// <summary>
-/// Представляет один паттерн регулярного выражения для фильтрации текста.
-/// </summary>
-public sealed class PatternItemViewModel : ObservableObject
-{
-    private string _word = string.Empty;
-    private bool _active = true;
-    private int _deleteModeIndex = 0; // 0 = Удалять совпадения (only_part = true), 1 = Удалять строки с совпадениями (only_part = false)
-    private string _sampleText = string.Empty;
-    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _sampleTextDebounceTimer;
-
-    public string Word
-    {
-        get => _word;
-        set
-        {
-            if (SetProperty(ref _word, value))
-            {
-                ScheduleUpdateSampleText();
-            }
-        }
-    }
-
-    public bool Active
-    {
-        get => _active;
-        set => SetProperty(ref _active, value);
-    }
-
-    public int DeleteModeIndex
-    {
-        get => _deleteModeIndex;
-        set
-        {
-            if (SetProperty(ref _deleteModeIndex, value))
-            {
-                OnPropertyChanged(nameof(OnlyPart));
-            }
-        }
-    }
-
-    public bool OnlyPart
-    {
-        get => _deleteModeIndex == 0;
-        set => DeleteModeIndex = value ? 0 : 1;
-    }
-
-    public string SampleText
-    {
-        get => _sampleText;
-        private set => SetProperty(ref _sampleText, value);
-    }
-
-    public PatternItemViewModel(string word, bool active, bool onlyPart)
-    {
-        _word = word;
-        _active = active;
-        _deleteModeIndex = onlyPart ? 0 : 1;
-        UpdateSampleText();
-    }
-
-    private void ScheduleUpdateSampleText()
-    {
-        if (string.IsNullOrWhiteSpace(_word))
-        {
-            if (_sampleTextDebounceTimer != null)
-            {
-                _sampleTextDebounceTimer.Stop();
-            }
-            UpdateSampleText();
-            return;
-        }
-
-        if (_sampleTextDebounceTimer == null)
-        {
-            try
-            {
-                _sampleTextDebounceTimer = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().CreateTimer();
-                _sampleTextDebounceTimer.Interval = TimeSpan.FromMilliseconds(300);
-                _sampleTextDebounceTimer.IsRepeating = false;
-                _sampleTextDebounceTimer.Tick += (s, e) => UpdateSampleText();
-            }
-            catch
-            {
-                _sampleTextDebounceTimer = null;
-                UpdateSampleText();
-                return;
-            }
-        }
-
-        _sampleTextDebounceTimer.Stop();
-        _sampleTextDebounceTimer.Start();
-    }
-
-    private void UpdateSampleText()
-    {
-        if (string.IsNullOrWhiteSpace(_word))
-        {
-            SampleText = string.Empty;
-            return;
-        }
-
-        try
-        {
-            _ = new System.Text.RegularExpressions.Regex(_word);
-        }
-        catch (System.ArgumentException)
-        {
-            SampleText = "Некорректный regex";
-            return;
-        }
-
-        try
-        {
-            string farePattern = EscapeFareSpecialChars(_word);
-            var xeger = new Fare.Xeger(farePattern);
-            string generated = xeger.Generate();
-
-            if (string.IsNullOrEmpty(generated))
-            {
-                SampleText = "Пример: (пустая строка)";
-            }
-            else
-            {
-                SampleText = $"Пример совпадения: \"{generated}\"";
-            }
-        }
-        catch (System.Exception)
-        {
-            SampleText = "Сложный regex (пример недоступен)";
-        }
-    }
-
-    private static string EscapeFareSpecialChars(string pattern)
-    {
-        if (string.IsNullOrEmpty(pattern)) return pattern;
-
-        var sb = new System.Text.StringBuilder();
-        int backslashCount = 0;
-        for (int i = 0; i < pattern.Length; i++)
-        {
-            char c = pattern[i];
-            if (c == '\\')
-            {
-                backslashCount++;
-            }
-            else
-            {
-                if (c == '&' || c == '~')
-                {
-                    if (backslashCount % 2 == 0)
-                    {
-                        sb.Append('\\');
-                    }
-                }
-                backslashCount = 0;
-            }
-            sb.Append(c);
-        }
-        return sb.ToString();
-    }
-}
-
-/// <summary>
-/// Представляет элемент карточки файла субтитров для обзорного экрана предпросмотра.
-/// </summary>
-public sealed class SubtitleFileCardItem : ObservableObject
-{
-    private int _totalLines;
-    private int _activeLines;
-    private int _deletedLines;
-
-    /// <summary>
-    /// Полный путь к файлу субтитров.
-    /// </summary>
-    public string FilePath { get; }
-
-    /// <summary>
-    /// Отображаемое имя файла.
-    /// </summary>
-    public string FileName { get; }
-
-    /// <summary>
-    /// Общее количество реплик в файле.
-    /// </summary>
-    public int TotalLines
-    {
-        get => _totalLines;
-        set
-        {
-            if (SetProperty(ref _totalLines, value))
-            {
-                OnPropertyChanged(nameof(DescriptionText));
-                OnPropertyChanged(nameof(StatusBadgeText));
-            }
-        }
-    }
-
-    /// <summary>
-    /// Количество активных (включенных) реплик в файле.
-    /// </summary>
-    public int ActiveLines
-    {
-        get => _activeLines;
-        set
-        {
-            if (SetProperty(ref _activeLines, value))
-            {
-                OnPropertyChanged(nameof(DescriptionText));
-                OnPropertyChanged(nameof(StatusBadgeText));
-            }
-        }
-    }
-
-    /// <summary>
-    /// Количество исключенных (удаленных) реплик в файле.
-    /// </summary>
-    public int DeletedLines
-    {
-        get => _deletedLines;
-        set
-        {
-            if (SetProperty(ref _deletedLines, value))
-            {
-                OnPropertyChanged(nameof(DescriptionText));
-                OnPropertyChanged(nameof(StatusBadgeText));
-            }
-        }
-    }
-
-    /// <summary>
-    /// Текстовое описание статистики реплик для отображения в Description карточки SettingsCard.
-    /// </summary>
-    public string DescriptionText =>
-        $"Всего реплик: {TotalLines} • Активных: {ActiveLines} • Исключено: {DeletedLines}";
-
-    /// <summary>
-    /// Краткий текст для правого бейджа карточки.
-    /// </summary>
-    public string StatusBadgeText =>
-        DeletedLines > 0 ? $"-{DeletedLines}" : $"{TotalLines}";
-
-    /// <summary>
-    /// Инициализирует новый экземпляр карточки файла субтитров.
-    /// </summary>
-    public SubtitleFileCardItem(string filePath, int totalLines, int activeLines, int deletedLines)
-    {
-        FilePath = filePath ?? string.Empty;
-        FileName = string.IsNullOrEmpty(filePath) ? string.Empty : Path.GetFileName(filePath);
-        _totalLines = totalLines;
-        _activeLines = activeLines;
-        _deletedLines = deletedLines;
-    }
-}
-
-/// <summary>
-/// Представляет модель строки субтитров для отображения в списке предпросмотра.
-/// </summary>
-public sealed class SubtitlePreviewLine : ObservableObject
-{
-    private readonly IAssParser _assParser;
-    private readonly SubtitleFilterState _filterState;
-    private bool _isChecked;
-    private string _status = "ОК";
-    private string _statusColor = "#22b473";
-    private bool _isTextStrikethrough;
-    private string _finalText = string.Empty;
-    private string? _textWithoutCaps;
-    private string? _textWithoutBoth;
-    private bool _isFirstLineInFile;
-
-    /// <summary>
-    /// Глобальный индекс строки во всем списке субтитров.
-    /// </summary>
-    public int GlobalIndex { get; set; }
-
-    /// <summary>
-    /// Указывает, является ли эта строка первой отображаемой строкой для своего файла.
-    /// </summary>
-    public bool IsFirstLineInFile
-    {
-        get => _isFirstLineInFile;
-        set => SetProperty(ref _isFirstLineInFile, value);
-    }
-
-    /// <summary>
-    /// Индекс строки диалога в исходном файле (0-based).
-    /// </summary>
-    public int Index { get; }
-
-    /// <summary>
-    /// Время начала реплики.
-    /// </summary>
-    public string Start { get; }
-
-    /// <summary>
-    /// Время окончания реплики.
-    /// </summary>
-    public string End { get; }
-
-    /// <summary>
-    /// Название стиля реплики.
-    /// </summary>
-    public string Style { get; }
-
-    /// <summary>
-    /// Имя актера реплики.
-    /// </summary>
-    public string Actor { get; }
-
-    /// <summary>
-    /// Спецэффект реплики.
-    /// </summary>
-    public string Effect { get; }
-
-    /// <summary>
-    /// Абсолютный путь к исходному файлу субтитров.
-    /// </summary>
-    public string FilePath { get; }
-
-    /// <summary>
-    /// Имя исходного файла субтитров.
-    /// </summary>
-    public string FileName { get; }
-
-    /// <summary>
-    /// Оригинальный текст реплики (со всеми тегами).
-    /// </summary>
-    public string OriginalText { get; }
-
-    /// <summary>
-    /// Очищенный от тегов текст реплики.
-    /// </summary>
-    public string CleanText { get; }
-
-    /// <summary>
-    /// Указывает, была ли реплика изначально пустой.
-    /// </summary>
-    public bool IsOriginallyEmpty { get; }
-
-    /// <summary>
-    /// Указывает, пуста ли реплика после применения фильтров очистки (капс, теги).
-    /// </summary>
-    public bool IsEmptyAfterFilters { get; set; }
-
-    /// <summary>
-    /// Конструктор модели строки предпросмотра субтитров.
-    /// </summary>
-    public SubtitlePreviewLine(
-        int index,
-        AssDialogue dialogue,
-        string filePath,
-        SubtitleFilterState filterState,
-        IAssParser assParser)
-    {
-        _assParser = assParser ?? throw new ArgumentNullException(nameof(assParser));
-        Index = index;
-        Start = dialogue.Start;
-        End = dialogue.End;
-        Style = dialogue.Style ?? string.Empty;
-        Actor = dialogue.Actor ?? string.Empty;
-        Effect = dialogue.Effect ?? string.Empty;
-        FilePath = filePath;
-        FileName = Path.GetFileName(filePath);
-        OriginalText = dialogue.Text ?? string.Empty;
-        _filterState = filterState;
-
-        CleanText = _assParser.StripTags(OriginalText);
-        IsOriginallyEmpty = string.IsNullOrWhiteSpace(CleanText);
-
-        UpdateState(false);
-    }
-
-    /// <summary>
-    /// Статус включения строки в результирующий экспорт (активный чекбокс).
-    /// </summary>
-    public bool IsChecked
-    {
-        get => _isChecked;
-        set
-        {
-            if (SetProperty(ref _isChecked, value))
-            {
-                OnUserCheckChanged(value);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Текстовый статус реплики для вывода.
-    /// </summary>
-    public string Status
-    {
-        get => _status;
-        set => SetProperty(ref _status, value);
-    }
-
-    /// <summary>
-    /// Цвет статуса реплики в формате Hex.
-    /// </summary>
-    public string StatusColor
-    {
-        get => _statusColor;
-        set => SetProperty(ref _statusColor, value);
-    }
-
-    /// <summary>
-    /// Флаг зачеркивания текста реплики (если строка удалена).
-    /// </summary>
-    public bool IsTextStrikethrough
-    {
-        get => _isTextStrikethrough;
-        set => SetProperty(ref _isTextStrikethrough, value);
-    }
-
-    /// <summary>
-    /// Финальный отформатированный текст реплики (без тегов, с переносами строк).
-    /// </summary>
-    public string FinalText
-    {
-        get => _finalText;
-        set => SetProperty(ref _finalText, value);
-    }
-
-    /// <summary>
-    /// Объединенная строка Актёра и Стиля.
-    /// </summary>
-    public string ActorAndStyle =>
-        string.IsNullOrEmpty(Actor) ? Style : $"{Actor} / {Style}";
-
-    /// <summary>
-    /// Отформатированный интервал времени реплики.
-    /// </summary>
-    public string Timing => $"{Start} ➔ {End}";
-
-    /// <summary>
-    /// Значение перечисления TextDecorations для привязки к текстовому блоку.
-    /// </summary>
-    public TextDecorations TextDecorations =>
-        IsTextStrikethrough ? TextDecorations.Strikethrough : TextDecorations.None;
-
-    /// <summary>
-    /// Кисть для цвета текста реплики в списке (приглушает удаленные строки).
-    /// </summary>
-    public Brush TextBrush =>
-        (Brush)Application.Current.Resources[IsTextStrikethrough ? "TextFillColorTertiaryBrush" : "TextFillColorPrimaryBrush"];
-
-    private static readonly Dictionary<string, SolidColorBrush> StatusBrushCache =
-        new(StringComparer.OrdinalIgnoreCase);
-    private static readonly object StatusBrushCacheLock = new();
-
-    /// <summary>
-    /// Кисть для цвета статуса реплики.
-    /// </summary>
-    public Brush StatusBrush
-    {
-        get
-        {
-            string? statusColor = StatusColor;
-            if (string.IsNullOrEmpty(statusColor))
-            {
-                return (Brush)Application.Current.Resources["TextFillColorPrimaryBrush"];
-            }
-
-            lock (StatusBrushCacheLock)
-            {
-                if (StatusBrushCache.TryGetValue(statusColor, out var cached))
-                {
-                    return cached;
-                }
-
-                try
-                {
-                    string hex = statusColor.Replace("#", "");
-                    SolidColorBrush? brush = null;
-                    if (hex.Length == 6)
-                    {
-                        byte r = byte.Parse(hex.Substring(0, 2), System.Globalization.NumberStyles.HexNumber);
-                        byte g = byte.Parse(hex.Substring(2, 2), System.Globalization.NumberStyles.HexNumber);
-                        byte b = byte.Parse(hex.Substring(4, 2), System.Globalization.NumberStyles.HexNumber);
-                        brush = new SolidColorBrush(Color.FromArgb(255, r, g, b));
-                    }
-                    else if (hex.Length == 8)
-                    {
-                        byte a = byte.Parse(hex.Substring(0, 2), System.Globalization.NumberStyles.HexNumber);
-                        byte r = byte.Parse(hex.Substring(2, 2), System.Globalization.NumberStyles.HexNumber);
-                        byte g = byte.Parse(hex.Substring(4, 2), System.Globalization.NumberStyles.HexNumber);
-                        byte b = byte.Parse(hex.Substring(6, 2), System.Globalization.NumberStyles.HexNumber);
-                        brush = new SolidColorBrush(Color.FromArgb(a, r, g, b));
-                    }
-
-                    if (brush != null)
-                    {
-                        StatusBrushCache[statusColor] = brush;
-                        return brush;
-                    }
-                }
-                catch
-                {
-                }
-            }
-
-            return (Brush)Application.Current.Resources["TextFillColorPrimaryBrush"];
-        }
-    }
-
-    /// <summary>
-    /// Обновить визуальное состояние строки на основе текущих фильтров.
-    /// </summary>
-    public void UpdateState(bool notify = true, List<(System.Text.RegularExpressions.Regex Regex, bool OnlyPart)>? compiledPatterns = null)
-    {
-        if (IsOriginallyEmpty)
-        {
-            if (_isChecked != false || _status != "Пустая" || _statusColor != "#ff85c0" || _isTextStrikethrough != true || _finalText != string.Empty)
-            {
-                _isChecked = false;
-                _status = "Пустая";
-                _statusColor = "#ff85c0"; // Розовый
-                _isTextStrikethrough = true;
-                _finalText = string.Empty;
-                if (notify)
-                {
-                    OnPropertyChanged(nameof(IsChecked));
-                    OnPropertyChanged(nameof(Status));
-                    OnPropertyChanged(nameof(StatusColor));
-                    OnPropertyChanged(nameof(IsTextStrikethrough));
-                    OnPropertyChanged(nameof(FinalText));
-                }
-            }
-            return;
-        }
-
-        // Вычисляем состояние пустоты после фильтров динамически с использованием кэширования
-        string textAfterFilters = OriginalText;
-
-        // Последовательно применяем активные regex-паттерны
-        List<(System.Text.RegularExpressions.Regex Regex, bool OnlyPart)> activeRegexes;
-        if (compiledPatterns != null)
-        {
-            activeRegexes = compiledPatterns;
-        }
-        else
-        {
-            activeRegexes = new List<(System.Text.RegularExpressions.Regex, bool)>();
-            foreach (var patternDict in _filterState.TextPatterns)
-            {
-                if (patternDict.TryGetValue("active", out var act) && SafeGetBool(act) &&
-                    patternDict.TryGetValue("word", out var p) && p?.ToString() is string pattern && !string.IsNullOrEmpty(pattern))
-                {
-                    bool onlyPart = patternDict.TryGetValue("only_part", out var op) && SafeGetBool(op);
-                    try
-                    {
-                        activeRegexes.Add((new System.Text.RegularExpressions.Regex(pattern), onlyPart));
-                    }
-                    catch
-                    {
-                        // Игнорируем некорректные regex в превью
-                    }
-                }
-            }
-        }
-
-        bool isDeletedByRegex = false;
-        foreach (var (regex, onlyPart) in activeRegexes)
-        {
-            if (regex.IsMatch(textAfterFilters))
-            {
-                if (onlyPart)
-                {
-                    textAfterFilters = regex.Replace(textAfterFilters, string.Empty);
-                }
-                else
-                {
-                    isDeletedByRegex = true;
-                    break;
-                }
-            }
-        }
-
-        if (_filterState.StripCaps)
-        {
-            if (_textWithoutCaps == null)
-            {
-                _textWithoutCaps = _assParser.StripCaps(textAfterFilters);
-            }
-            textAfterFilters = _textWithoutCaps;
-        }
-
-        if (_filterState.StripFormatting)
-        {
-            if (_textWithoutBoth == null)
-            {
-                _textWithoutBoth = _assParser.StripTags(textAfterFilters);
-            }
-            textAfterFilters = _textWithoutBoth;
-        }
-
-        bool isEmpty = isDeletedByRegex || string.IsNullOrWhiteSpace(_assParser.StripTags(textAfterFilters));
-        IsEmptyAfterFilters = isEmpty;
-
-        // Вычисляем финальный вид текста реплики с переносами
-        string final = textAfterFilters.Replace("\\N", Environment.NewLine, StringComparison.OrdinalIgnoreCase)
-                                       .Replace("\\n", Environment.NewLine, StringComparison.OrdinalIgnoreCase);
-
-        // Проверяем фильтрацию по актеру, стилю, эффекту
-        bool isFiltered =
-            (!string.IsNullOrEmpty(Actor) && _filterState.ExcludedActors.Contains(Actor)) ||
-            (!string.IsNullOrEmpty(Style) && _filterState.ExcludedStyles.Contains(Style)) ||
-            (!string.IsNullOrEmpty(Effect) && _filterState.ExcludedEffects.Contains(Effect));
-
-        // Проверяем ручные переопределения
-        bool isManuallyIncluded = _filterState.ManualInclusions.TryGetValue(FilePath, out var incSet) && incSet.Contains(Index);
-        bool isManuallyExcluded = _filterState.ManualExclusions.TryGetValue(FilePath, out var excSet) && excSet.Contains(Index);
-
-        // Строка считается удаленной, если:
-        // 1. Исключена вручную
-        // 2. Пустая после CAPS/тегов/regex и не включена вручную
-        // 3. Отфильтрована по актеру/стилю/эффекту и не включена вручную
-        bool newIsDeleted = isManuallyExcluded ||
-                            (isEmpty && !isManuallyIncluded) ||
-                            (isFiltered && !isManuallyIncluded);
-
-        bool newIsChecked = !newIsDeleted;
-        string newStatus;
-        string newStatusColor;
-
-        if (newIsDeleted)
-        {
-            if (isManuallyExcluded)
-            {
-                newStatus = "Искл. вручную";
-                newStatusColor = "#e81123"; // Красный
-            }
-            else if (isEmpty)
-            {
-                newStatus = isDeletedByRegex ? "Удалено (Regex)" : "Удалено (CAPS/Теги)";
-                newStatusColor = "#ffa940"; // Оранжевый
-            }
-            else
-            {
-                newStatus = "Удалено (Фильтр)";
-                newStatusColor = "#e81123"; // Красный
-            }
-        }
-        else
-        {
-            if (isManuallyIncluded)
-            {
-                newStatus = "Вкл. вручную";
-                newStatusColor = "#faad14"; // Золотой
-            }
-            else
-            {
-                newStatus = "ОК";
-                newStatusColor = "#22b473"; // Зеленый
-            }
-        }
-
-        bool hasChanges = _isChecked != newIsChecked ||
-                          _status != newStatus ||
-                          _statusColor != newStatusColor ||
-                          _isTextStrikethrough != newIsDeleted ||
-                          _finalText != final;
-
-        if (hasChanges)
-        {
-            _isChecked = newIsChecked;
-            _status = newStatus;
-            _statusColor = newStatusColor;
-            _isTextStrikethrough = newIsDeleted;
-            _finalText = final;
-
-            if (notify)
-            {
-                OnPropertyChanged(nameof(IsChecked));
-                OnPropertyChanged(nameof(Status));
-                OnPropertyChanged(nameof(StatusColor));
-                OnPropertyChanged(nameof(IsTextStrikethrough));
-                OnPropertyChanged(nameof(TextDecorations));
-                OnPropertyChanged(nameof(TextBrush));
-                OnPropertyChanged(nameof(StatusBrush));
-                OnPropertyChanged(nameof(FinalText));
-            }
-        }
-    }
-
-    private void OnUserCheckChanged(bool checkedState)
-    {
-        if (IsOriginallyEmpty) return;
-
-        bool isFiltered =
-            (!string.IsNullOrEmpty(Actor) && _filterState.ExcludedActors.Contains(Actor)) ||
-            (!string.IsNullOrEmpty(Style) && _filterState.ExcludedStyles.Contains(Style)) ||
-            (!string.IsNullOrEmpty(Effect) && _filterState.ExcludedEffects.Contains(Effect));
-
-        bool shouldBeManual = isFiltered || IsEmptyAfterFilters;
-
-        if (checkedState)
-        {
-            // Пользователь включает реплику
-            if (_filterState.ManualExclusions.TryGetValue(FilePath, out var excSet))
-            {
-                excSet.Remove(Index);
-            }
-
-            if (shouldBeManual)
-            {
-                if (!_filterState.ManualInclusions.TryGetValue(FilePath, out var incSet))
-                {
-                    incSet = new HashSet<int>();
-                    _filterState.ManualInclusions[FilePath] = incSet;
-                }
-                incSet.Add(Index);
-            }
-        }
-        else
-        {
-            // Пользователь выключает реплику
-            if (_filterState.ManualInclusions.TryGetValue(FilePath, out var incSet))
-            {
-                incSet.Remove(Index);
-            }
-
-            if (!shouldBeManual)
-            {
-                if (!_filterState.ManualExclusions.TryGetValue(FilePath, out var excSet))
-                {
-                    excSet = new HashSet<int>();
-                    _filterState.ManualExclusions[FilePath] = excSet;
-                }
-                excSet.Add(Index);
-            }
-        }
-
-        UpdateState(true);
-    }
-
-    /// <summary>
-    /// Сбросить кэшированные текстовые представления (при изменении динамических паттернов).
-    /// </summary>
-    public void ResetCache()
-    {
-        _textWithoutCaps = null;
-        _textWithoutBoth = null;
-    }
-
-    private static bool SafeGetBool(object? obj)
-    {
-        if (obj == null) return false;
-        if (obj is bool b) return b;
-        if (obj is System.Text.Json.JsonElement elem)
-        {
-            if (elem.ValueKind == System.Text.Json.JsonValueKind.True) return true;
-            if (elem.ValueKind == System.Text.Json.JsonValueKind.False) return false;
-            if (elem.ValueKind == System.Text.Json.JsonValueKind.String)
-            {
-                return bool.TryParse(elem.GetString(), out var parsed) && parsed;
-            }
-        }
-        return false;
-    }
-}
 
 /// <summary>
 /// Модель представления для окна предпросмотра субтитров.
@@ -1096,6 +290,21 @@ public sealed partial class SubtitlePreviewViewModel : ThreadSafeViewModel
     /// </summary>
     public async Task LoadDataAsync(IEnumerable<string> filePaths)
     {
+        ClearLoadedData();
+
+        var (tempLines, uniqueActors, uniqueStyles, uniqueEffects) = await ParseSubtitleFilesAsync(filePaths);
+
+        ApplyLoadedLines(tempLines);
+
+        AddActorFilterItems(uniqueActors);
+        AddStyleFilterItems(uniqueStyles);
+        AddEffectFilterItems(uniqueEffects);
+
+        RefreshFilteredViews();
+    }
+
+    private void ClearLoadedData()
+    {
         SubtitleLines.Clear();
         _allActors.Clear();
         _allStyles.Clear();
@@ -1103,7 +312,14 @@ public sealed partial class SubtitlePreviewViewModel : ThreadSafeViewModel
         Actors.Clear();
         Styles.Clear();
         Effects.Clear();
+    }
 
+    private async Task<(
+        List<SubtitlePreviewLine> TempLines,
+        HashSet<string> UniqueActors,
+        HashSet<string> UniqueStyles,
+        HashSet<string> UniqueEffects)> ParseSubtitleFilesAsync(IEnumerable<string> filePaths)
+    {
         var tempLines = new List<SubtitlePreviewLine>();
         var uniqueActors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var uniqueStyles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1111,39 +327,57 @@ public sealed partial class SubtitlePreviewViewModel : ThreadSafeViewModel
 
         await Task.Run(() =>
         {
+            // Компилируем активные паттерны один раз на загрузку, а не на каждую реплику.
+            var compiledPatterns = CompileActivePatterns();
             foreach (var path in filePaths)
             {
-                if (!File.Exists(path)) continue;
-                try
-                {
-                    var assData = _assParser.Parse(path);
-                    for (int i = 0; i < assData.Dialogues.Count; i++)
-                    {
-                        var dialogue = assData.Dialogues[i];
-                        var line = new SubtitlePreviewLine(i, dialogue, path, _filterState, _assParser);
-                        tempLines.Add(line);
-
-                        if (!string.IsNullOrEmpty(dialogue.Actor)) uniqueActors.Add(dialogue.Actor);
-                        if (!string.IsNullOrEmpty(dialogue.Style)) uniqueStyles.Add(dialogue.Style);
-                        if (!string.IsNullOrEmpty(dialogue.Effect)) uniqueEffects.Add(dialogue.Effect);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logService.Write(
-                        "ui.subtitle_preview.parse_failed",
-                        LogLevel.Warning,
-                        LogStatus.Failed,
-                        $"Файл не разобран при подготовке предпросмотра: '{LogProps.FileName(path)}'",
-                        ex,
-                        SourceName,
-                        properties: LogProps
-                            .Create("FileName", LogProps.FileName(path))
-                            .With("ErrorCode", "SUBTITLE_PARSE_FAILED"));
-                }
+                ParseSubtitleFile(path, tempLines, uniqueActors, uniqueStyles, uniqueEffects, compiledPatterns);
             }
         });
 
+        return (tempLines, uniqueActors, uniqueStyles, uniqueEffects);
+    }
+
+    private void ParseSubtitleFile(
+        string path,
+        List<SubtitlePreviewLine> tempLines,
+        HashSet<string> uniqueActors,
+        HashSet<string> uniqueStyles,
+        HashSet<string> uniqueEffects,
+        List<(System.Text.RegularExpressions.Regex Regex, bool OnlyPart)> compiledPatterns)
+    {
+        if (!File.Exists(path)) return;
+        try
+        {
+            var assData = _assParser.Parse(path);
+            for (int i = 0; i < assData.Dialogues.Count; i++)
+            {
+                var dialogue = assData.Dialogues[i];
+                var line = new SubtitlePreviewLine(i, dialogue, path, _filterState, _assParser, compiledPatterns);
+                tempLines.Add(line);
+
+                if (!string.IsNullOrEmpty(dialogue.Actor)) uniqueActors.Add(dialogue.Actor);
+                if (!string.IsNullOrEmpty(dialogue.Style)) uniqueStyles.Add(dialogue.Style);
+                if (!string.IsNullOrEmpty(dialogue.Effect)) uniqueEffects.Add(dialogue.Effect);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logService.Write(
+                "ui.subtitle_preview.parse_failed",
+                LogLevel.Warning,
+                LogStatus.Failed,
+                $"Файл не разобран при подготовке предпросмотра: '{LogProps.FileName(path)}'",
+                ex,
+                SourceName,
+                properties: LogProps
+                    .Create("FileName", LogProps.FileName(path))
+                    .With("ErrorCode", "SUBTITLE_PARSE_FAILED"));
+        }
+    }
+
+    private void ApplyLoadedLines(List<SubtitlePreviewLine> tempLines)
+    {
         int globalIdx = 0;
         foreach (var line in tempLines)
         {
@@ -1152,7 +386,10 @@ public sealed partial class SubtitlePreviewViewModel : ThreadSafeViewModel
         }
 
         SubtitleLines.ReplaceRange(tempLines);
+    }
 
+    private void AddActorFilterItems(IEnumerable<string> uniqueActors)
+    {
         foreach (var actor in uniqueActors.OrderBy(a => a))
         {
             var isExcluded = _filterState.ExcludedActors.Contains(actor);
@@ -1171,7 +408,10 @@ public sealed partial class SubtitlePreviewViewModel : ThreadSafeViewModel
             };
             _allActors.Add(item);
         }
+    }
 
+    private void AddStyleFilterItems(IEnumerable<string> uniqueStyles)
+    {
         foreach (var style in uniqueStyles.OrderBy(s => s))
         {
             var isExcluded = _filterState.ExcludedStyles.Contains(style);
@@ -1190,7 +430,10 @@ public sealed partial class SubtitlePreviewViewModel : ThreadSafeViewModel
             };
             _allStyles.Add(item);
         }
+    }
 
+    private void AddEffectFilterItems(IEnumerable<string> uniqueEffects)
+    {
         foreach (var effect in uniqueEffects.OrderBy(e => e))
         {
             var isExcluded = _filterState.ExcludedEffects.Contains(effect);
@@ -1209,7 +452,10 @@ public sealed partial class SubtitlePreviewViewModel : ThreadSafeViewModel
             };
             _allEffects.Add(item);
         }
+    }
 
+    private void RefreshFilteredViews()
+    {
         UpdateFilteredActors();
         UpdateFilteredStyles();
         UpdateFilteredEffects();
@@ -1403,6 +649,32 @@ public sealed partial class SubtitlePreviewViewModel : ThreadSafeViewModel
     }
 
     /// <summary>
+    /// Скомпилировать активные текстовые паттерны фильтрации один раз для пакетного применения к репликам.
+    /// </summary>
+    private List<(System.Text.RegularExpressions.Regex Regex, bool OnlyPart)> CompileActivePatterns()
+    {
+        var compiledPatterns = new List<(System.Text.RegularExpressions.Regex Regex, bool OnlyPart)>();
+        foreach (var patternDict in _filterState.TextPatterns)
+        {
+            if (patternDict.TryGetValue("active", out var act) && SafeGetBool(act) &&
+                patternDict.TryGetValue("word", out var p) && p?.ToString() is string pattern && !string.IsNullOrEmpty(pattern))
+            {
+                bool onlyPart = patternDict.TryGetValue("only_part", out var op) && SafeGetBool(op);
+                try
+                {
+                    compiledPatterns.Add((new System.Text.RegularExpressions.Regex(pattern), onlyPart));
+                }
+                catch
+                {
+                    // Игнорируем некорректные regex в превью
+                }
+            }
+        }
+
+        return compiledPatterns;
+    }
+
+    /// <summary>
     /// Применить глобальные фильтры к репликам.
     /// </summary>
     public void ApplyFilters()
@@ -1413,23 +685,7 @@ public sealed partial class SubtitlePreviewViewModel : ThreadSafeViewModel
             _filterState.StripFormatting = StripFormatting;
             _filterState.StripCaps = StripCaps;
 
-            var compiledPatterns = new List<(System.Text.RegularExpressions.Regex Regex, bool OnlyPart)>();
-            foreach (var patternDict in _filterState.TextPatterns)
-            {
-                if (patternDict.TryGetValue("active", out var act) && SafeGetBool(act) &&
-                    patternDict.TryGetValue("word", out var p) && p?.ToString() is string pattern && !string.IsNullOrEmpty(pattern))
-                {
-                    bool onlyPart = patternDict.TryGetValue("only_part", out var op) && SafeGetBool(op);
-                    try
-                    {
-                        compiledPatterns.Add((new System.Text.RegularExpressions.Regex(pattern), onlyPart));
-                    }
-                    catch
-                    {
-                        // Игнорируем некорректные regex в превью
-                    }
-                }
-            }
+            var compiledPatterns = CompileActivePatterns();
 
             foreach (var line in SubtitleLines)
             {

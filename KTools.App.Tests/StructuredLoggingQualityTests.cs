@@ -1,15 +1,11 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
 using System.Text.RegularExpressions;
+
 using FluentAssertions;
+
 using KTools_App.Core;
 using KTools_App.Diagnostics;
-using KTools_App.Services.Contracts;
 using KTools_App.Tests.TestHelpers;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace KTools_App.Tests;
 
@@ -20,8 +16,6 @@ namespace KTools_App.Tests;
 [TestClass]
 public class StructuredLoggingQualityTests
 {
-    private static string AppSourceDirectory { get; } = ResolveAppSourceDirectory();
-
     [TestMethod]
     public void Write_WithStructuredEvent_RecordsEventIdLevelStatusAndContext()
     {
@@ -307,7 +301,7 @@ public class StructuredLoggingQualityTests
     {
         // Act
         var source = File.ReadAllText(
-            Path.Combine(AppSourceDirectory, "ViewModels", "LogViewModel.cs"));
+            FindSourceFile("ViewModels", "LogViewModel.cs"));
         var exportBody = ExtractMethodBody(source, "private string BuildBoundedExportText()");
 
         // Assert
@@ -476,7 +470,7 @@ public class StructuredLoggingQualityTests
         offenders.Should().BeEmpty(
             "типизированный владелец exception:/ExceptionInfo уже несёт message, поэтому <ident>.Message не читается в аргументах Write(...)");
 
-        string probePath = Path.Combine(AppSourceDirectory, "ExceptionMessageProbe.cs");
+        string probePath = Path.Combine(ProductionSourceProjects.Roots[0], "ExceptionMessageProbe.cs");
         FindMessageMemberReads(new[]
         {
             new WriteCall(probePath, "_logService", "$\"Сбой операции: {ex.Message}\", ex, source: Name", Array.Empty<string>())
@@ -515,8 +509,8 @@ public class StructuredLoggingQualityTests
     public void App_Startup_ArmsMinLevelAndPublishesDiagnosticsStatus()
     {
         // Arrange
-        var source = File.ReadAllText(Path.Combine(AppSourceDirectory, "App.xaml.cs"));
-        var eventIds = File.ReadAllText(Path.Combine(AppSourceDirectory, "AppEventIds.cs"));
+        var source = File.ReadAllText(FindSourceFile("App.xaml.cs"));
+        var eventIds = File.ReadAllText(FindSourceFile("AppEventIds.cs"));
 
         // Assert
         source.Should().Contain("ResolveStartupLogLevel(",
@@ -852,10 +846,9 @@ public class StructuredLoggingQualityTests
 
     private static IEnumerable<string> FindProductionSources()
     {
-        return Directory.EnumerateFiles(AppSourceDirectory, "*.cs", SearchOption.AllDirectories)
-            .Where(path => !path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
-            .Where(path => !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
-            .OrderBy(path => path, StringComparer.Ordinal);
+        // Скан охватывает оба проекта production-кода: KTools.App и KTools.Core.
+        return ProductionSourceProjects.EnumerateSourceFiles()
+            .Select(entry => entry.Path);
     }
 
     private static IEnumerable<(string Path, string Statement)> EnumerateLogCalls()
@@ -989,16 +982,12 @@ public class StructuredLoggingQualityTests
 
     private static string Relative(string path)
     {
-        var root = Path.GetFullPath(AppSourceDirectory + Path.DirectorySeparatorChar);
-        var full = Path.GetFullPath(path);
-        return full.StartsWith(root, StringComparison.OrdinalIgnoreCase)
-            ? full.Substring(root.Length)
-            : Path.GetFileName(full);
+        return ProductionSourceProjects.Relative(path);
     }
 
     private static HashSet<string> ReadAllowedPropertyKeys()
     {
-        var redactorPath = Path.Combine(AppSourceDirectory, "Diagnostics", "LogRedactor.cs");
+        var redactorPath = FindSourceFile("Diagnostics", "LogRedactor.cs");
         var text = File.ReadAllText(redactorPath);
         var block = Regex.Match(
             text,
@@ -1012,20 +1001,12 @@ public class StructuredLoggingQualityTests
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
 
-    private static string ResolveAppSourceDirectory()
+    /// <summary>
+    /// Находит файл production-кода по пути относительно корня проекта среди
+    /// KTools.App и KTools.Core.
+    /// </summary>
+    private static string FindSourceFile(params string[] relativeParts)
     {
-        var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        while (directory is not null)
-        {
-            var candidate = Path.Combine(directory.FullName, "KTools.App");
-            if (Directory.Exists(candidate) && File.Exists(Path.Combine(candidate, "KTools.App.csproj")))
-            {
-                return candidate;
-            }
-
-            directory = directory.Parent;
-        }
-
-        throw new DirectoryNotFoundException("Каталог KTools.App не найден");
+        return ProductionSourceProjects.FindFile(Path.Combine(relativeParts));
     }
 }

@@ -1,15 +1,10 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
+﻿// -*- coding: utf-8 -*-
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Globalization;
-using System.IO;
-using System.Linq;
 
 using CommunityToolkit.Mvvm.Messaging;
-using CommunityToolkit.WinUI.Controls;
 
 using KTools_App.Core;
 using KTools_App.Diagnostics;
@@ -452,20 +447,7 @@ public sealed partial class TrackSelectionControl : UserControl
             try
             {
                 // 1. Восстанавливаем выбор из текущего активного скрипта для предотвращения утечки выбора между скриптами
-                var savedTracks = new Dictionary<string, List<int>>();
-                var savedAttachments = new Dictionary<string, List<int>>();
-
-                if (ActiveScript != null)
-                {
-                    foreach (var kvp in ActiveScript.SelectedTrackIds)
-                    {
-                        savedTracks[kvp.Key] = new List<int>(kvp.Value);
-                    }
-                    foreach (var kvp in ActiveScript.SelectedAttachmentIds)
-                    {
-                        savedAttachments[kvp.Key] = new List<int>(kvp.Value);
-                    }
-                }
+                var (savedTracks, savedAttachments) = CaptureSavedSelection();
 
                 // Принудительно очищаем выбор и дерево. Активные правила фильтров
                 // сохраняем: переключение вкладок Файлы/Дорожки дёргает Loaded,
@@ -478,29 +460,7 @@ public sealed partial class TrackSelectionControl : UserControl
                 if (_files == null || _files.Count == 0)
                 {
                     // Очереди нет — фильтровать нечего, активные правила сбрасываем.
-                    ViewModel.ClearAllRules();
-                    // Показываем пустое состояние
-                    EmptyStatePanel.Visibility = Visibility.Visible;
-                    TracksTreeView.Visibility = Visibility.Collapsed;
-
-                    // Отключаем кольцо прогресса и меняем текст
-                    if (EmptyStatePanel.Children.FirstOrDefault(c => c is ProgressRing) is ProgressRing ring)
-                    {
-                        ring.IsActive = false;
-                        ring.Visibility = Visibility.Collapsed;
-                    }
-                    if (EmptyStatePanel.Children.FirstOrDefault(c => c is TextBlock) is TextBlock textBlock)
-                    {
-                        textBlock.Text = "Очередь файлов пуста. Пожалуйста, добавьте медиафайлы на вкладке «Файлы».";
-                    }
-
-                    _logService.Write(
-                        "ui.track_selection.tree_cleared",
-                        LogLevel.Debug,
-                        LogStatus.Skipped,
-                        "Дерево дорожек очищено: очередь файлов пуста",
-                        source: SourceName,
-                        properties: LogProps.Create("Count", 0));
+                    ShowEmptyQueueState();
                     return;
                 }
 
@@ -510,15 +470,7 @@ public sealed partial class TrackSelectionControl : UserControl
 
                 if (isAnyAnalyzing)
                 {
-                    if (EmptyStatePanel.Children.FirstOrDefault(c => c is ProgressRing) is ProgressRing ring)
-                    {
-                        ring.IsActive = true;
-                        ring.Visibility = Visibility.Visible;
-                    }
-                    if (EmptyStatePanel.Children.FirstOrDefault(c => c is TextBlock) is TextBlock textBlock)
-                    {
-                        textBlock.Text = "Выполняется фоновый анализ технических свойств медиафайлов...";
-                    }
+                    ShowAnalysisInProgressState();
                     return;
                 }
 
@@ -527,162 +479,7 @@ public sealed partial class TrackSelectionControl : UserControl
 
                 foreach (var fileItem in _files)
                 {
-                    // 1. Создаем корневой узел для файла
-                    var fileNodeItem = new TrackNodeItem
-                    {
-                        Text = $"{fileItem.FileName} ({fileItem.FileSizeStr})",
-                        IconGlyph = "\uE7C3", // Иконка документа/видеоролика
-                        FilePath = fileItem.FilePath,
-                        IsFile = true
-                    };
-
-                    var fileNode = new TreeViewNode
-                    {
-                        Content = fileNodeItem,
-                        IsExpanded = true
-                    };
-
-                    var structure = fileItem.MediaInfo!;
-
-                    // Определяем, есть ли уже сохраненный выбор для ДАННОГО конкретного файла
-                    bool hasSavedForThisFile = savedTracks.ContainsKey(fileItem.FilePath) || savedAttachments.ContainsKey(fileItem.FilePath);
-
-                    bool isMp4Container = false;
-                    if (ActiveScript is MkvAssemblyScript assemblyScript)
-                    {
-                        string groupName = ViewModel.SettingsManager.GetSafeGroupName(assemblyScript.Name);
-                        string containerChoice = ViewModel.SettingsManager.GetSetting(groupName, "output_container", "MKV");
-                        isMp4Container = containerChoice.Equals("MP4", StringComparison.OrdinalIgnoreCase);
-                    }
-
-                    // 2. Видеодорожки
-                    var videoTracks = structure.GetVideoTracks();
-                    foreach (var track in videoTracks)
-                    {
-                        var trackItem = new TrackNodeItem
-                        {
-                            Text = $"Видео #{track.TrackId} • {track.Codec.ToUpperInvariant()} • {track.Resolution}{(!string.IsNullOrEmpty(track.Name) ? $" • \"{track.Name}\"" : "")}",
-                            IconGlyph = "\uE714", // Иконка видеопленки
-                            FilePath = fileItem.FilePath,
-                            TrackId = track.TrackId,
-                            Track = track
-                        };
-                        var trackNode = new TreeViewNode { Content = trackItem };
-                        fileNode.Children.Add(trackNode);
-
-                        // Выбираем только если узел был выбран пользователем ранее
-                        if (savedTracks.TryGetValue(
-                            fileItem.FilePath,
-                            out var list) &&
-                            list.Contains(track.TrackId))
-                        {
-                            nodesToSelect.Add(trackNode);
-                        }
-                    }
-
-                    // 3. Аудиодорожки
-                    var audioTracks = structure.GetAudioTracks();
-                    foreach (var track in audioTracks)
-                    {
-                        bool isMp4Unsupp = isMp4Container && (
-                            track.Codec.Equals("flac", StringComparison.OrdinalIgnoreCase) ||
-                            track.Codec.Equals("truehd", StringComparison.OrdinalIgnoreCase) ||
-                            track.Codec.Contains("dts", StringComparison.OrdinalIgnoreCase) ||
-                            track.Codec.Contains("dca", StringComparison.OrdinalIgnoreCase));
-                        string mp4Tag = isMp4Unsupp ? " • ⚠️ [Не поддерживается в MP4]" : "";
-
-                        string langStr = !string.IsNullOrEmpty(track.Language) && track.Language != "und" ? track.Language.ToUpperInvariant() : "UND";
-                        var trackItem = new TrackNodeItem
-                        {
-                            Text = $"Аудио #{track.TrackId} • {track.Codec.ToUpperInvariant()} • {langStr} • {track.Channels} ch{(!string.IsNullOrEmpty(track.Name) ? $" • \"{track.Name}\"" : "")}{mp4Tag}",
-                            IconGlyph = "\uE7F6", // Иконка динамика/аудио
-                            FilePath = fileItem.FilePath,
-                            TrackId = track.TrackId,
-                            Track = track
-                        };
-                        var trackNode = new TreeViewNode { Content = trackItem };
-                        fileNode.Children.Add(trackNode);
-
-                        if (!isMp4Unsupp && savedTracks.TryGetValue(
-                            fileItem.FilePath,
-                            out var list) &&
-                            list.Contains(track.TrackId))
-                        {
-                            nodesToSelect.Add(trackNode);
-                        }
-                    }
-
-                    // 4. Дорожки субтитров
-                    var subtitleTracks = structure.GetSubtitleTracks();
-                    foreach (var track in subtitleTracks)
-                    {
-                        bool isMp4Unsupp = isMp4Container && (
-                            track.Codec.Equals("ass", StringComparison.OrdinalIgnoreCase) ||
-                            track.Codec.Equals("ssa", StringComparison.OrdinalIgnoreCase));
-                        string mp4Tag = isMp4Unsupp ? " • ⚠️ [Не поддерживается в MP4]" : "";
-
-                        string langStr = !string.IsNullOrEmpty(track.Language) && track.Language != "und" ? track.Language.ToUpperInvariant() : "UND";
-                        var trackItem = new TrackNodeItem
-                        {
-                            Text = $"Субтитры #{track.TrackId} • {track.Codec.ToUpperInvariant()} • {langStr}{(!string.IsNullOrEmpty(track.Name) ? $" • \"{track.Name}\"" : "")}{mp4Tag}",
-                            IconGlyph = "\uE8D2", // Иконка субтитров/текста
-                            FilePath = fileItem.FilePath,
-                            TrackId = track.TrackId,
-                            Track = track
-                        };
-                        var trackNode = new TreeViewNode { Content = trackItem };
-                        fileNode.Children.Add(trackNode);
-
-                        if (!isMp4Unsupp && savedTracks.TryGetValue(
-                            fileItem.FilePath,
-                            out var list) &&
-                            list.Contains(track.TrackId))
-                        {
-                            nodesToSelect.Add(trackNode);
-                        }
-                    }
-
-                    // 5. Встроенные вложения (шрифты)
-                    var fonts = structure.GetFontAttachments();
-                    foreach (var font in fonts)
-                    {
-                        string mp4Tag = isMp4Container ? " • ⚠️ [Не поддерживается в MP4]" : "";
-                        var trackItem = new TrackNodeItem
-                        {
-                            Text = $"Шрифт • {font.FileName} • {font.Size / 1024.0:F1} КБ{mp4Tag}",
-                            IconGlyph = "\uE723", // Иконка шрифта/символа A
-                            FilePath = fileItem.FilePath,
-                            AttachmentId = font.AttachmentId,
-                            IsFont = true,
-                            Attachment = font
-                        };
-                        var trackNode = new TreeViewNode { Content = trackItem };
-                        fileNode.Children.Add(trackNode);
-
-                        if (!isMp4Container && savedAttachments.TryGetValue(
-                            fileItem.FilePath,
-                            out var list) &&
-                            list.Contains(font.AttachmentId))
-                        {
-                            nodesToSelect.Add(trackNode);
-                        }
-                    }
-
-                    if (videoTracks.Count == 0 && audioTracks.Count == 0 && subtitleTracks.Count == 0 && fonts.Count == 0)
-                    {
-                        var emptyNode = new TreeViewNode
-                        {
-                            Content = new TrackNodeItem
-                            {
-                                Text = "Дорожки и шрифты не обнаружены",
-                                IconGlyph = "\uE7BA", // Иконка предупреждения
-                                FilePath = fileItem.FilePath
-                            }
-                        };
-                        fileNode.Children.Add(emptyNode);
-                    }
-
-                    TracksTreeView.RootNodes.Add(fileNode);
+                    TracksTreeView.RootNodes.Add(BuildFileNode(fileItem, savedTracks, savedAttachments, nodesToSelect));
                 }
 
                 // Выполняем автовыбор узлов по умолчанию
@@ -742,6 +539,327 @@ public sealed partial class TrackSelectionControl : UserControl
                     properties: LogProps.Create("ErrorCode", "TRACK_TREE_REBUILD_FAILED"));
             }
         });
+    }
+
+    /// <summary>
+    /// Снимает текущий выбор дорожек и вложений активного скрипта.
+    /// </summary>
+    /// <returns>Сохранённые выборы дорожек и вложений по путям файлов.</returns>
+    private (Dictionary<string, List<int>> Tracks, Dictionary<string, List<int>> Attachments) CaptureSavedSelection()
+    {
+        var savedTracks = new Dictionary<string, List<int>>();
+        var savedAttachments = new Dictionary<string, List<int>>();
+
+        if (ActiveScript != null)
+        {
+            foreach (var kvp in ActiveScript.SelectedTrackIds)
+            {
+                savedTracks[kvp.Key] = new List<int>(kvp.Value);
+            }
+            foreach (var kvp in ActiveScript.SelectedAttachmentIds)
+            {
+                savedAttachments[kvp.Key] = new List<int>(kvp.Value);
+            }
+        }
+
+        return (savedTracks, savedAttachments);
+    }
+
+    /// <summary>
+    /// Показывает пустое состояние дерева, когда очередь файлов пуста.
+    /// </summary>
+    private void ShowEmptyQueueState()
+    {
+        // Очереди нет — фильтровать нечего, активные правила сбрасываем.
+        ViewModel.ClearAllRules();
+        // Показываем пустое состояние
+        EmptyStatePanel.Visibility = Visibility.Visible;
+        TracksTreeView.Visibility = Visibility.Collapsed;
+
+        // Отключаем кольцо прогресса и меняем текст
+        if (EmptyStatePanel.Children.FirstOrDefault(c => c is ProgressRing) is ProgressRing ring)
+        {
+            ring.IsActive = false;
+            ring.Visibility = Visibility.Collapsed;
+        }
+        if (EmptyStatePanel.Children.FirstOrDefault(c => c is TextBlock) is TextBlock textBlock)
+        {
+            textBlock.Text = "Очередь файлов пуста. Пожалуйста, добавьте медиафайлы на вкладке «Файлы».";
+        }
+
+        _logService.Write(
+            "ui.track_selection.tree_cleared",
+            LogLevel.Debug,
+            LogStatus.Skipped,
+            "Дерево дорожек очищено: очередь файлов пуста",
+            source: SourceName,
+            properties: LogProps.Create("Count", 0));
+    }
+
+    /// <summary>
+    /// Показывает ожидание фонового анализа медиафайлов.
+    /// </summary>
+    private void ShowAnalysisInProgressState()
+    {
+        if (EmptyStatePanel.Children.FirstOrDefault(c => c is ProgressRing) is ProgressRing ring)
+        {
+            ring.IsActive = true;
+            ring.Visibility = Visibility.Visible;
+        }
+        if (EmptyStatePanel.Children.FirstOrDefault(c => c is TextBlock) is TextBlock textBlock)
+        {
+            textBlock.Text = "Выполняется фоновый анализ технических свойств медиафайлов...";
+        }
+    }
+
+    /// <summary>
+    /// Строит корневой узел дерева для одного файла со всеми дорожками, шрифтами и восстановлением выбора.
+    /// </summary>
+    /// <param name="fileItem">Элемент очереди файлов.</param>
+    /// <param name="savedTracks">Сохранённые выборы дорожек по путям файлов.</param>
+    /// <param name="savedAttachments">Сохранённые выборы вложений по путям файлов.</param>
+    /// <param name="nodesToSelect">Список узлов, которые нужно выбрать после перестройки.</param>
+    /// <returns>Корневой узел файла.</returns>
+    private TreeViewNode BuildFileNode(
+        FileQueueItem fileItem,
+        Dictionary<string, List<int>> savedTracks,
+        Dictionary<string, List<int>> savedAttachments,
+        List<TreeViewNode> nodesToSelect)
+    {
+        // 1. Создаем корневой узел для файла
+        var fileNodeItem = new TrackNodeItem
+        {
+            Text = $"{fileItem.FileName} ({fileItem.FileSizeStr})",
+            IconGlyph = "\uE7C3", // Иконка документа/видеоролика
+            FilePath = fileItem.FilePath,
+            IsFile = true
+        };
+
+        var fileNode = new TreeViewNode
+        {
+            Content = fileNodeItem,
+            IsExpanded = true
+        };
+
+        var structure = fileItem.MediaInfo!;
+
+        // Определяем, есть ли уже сохраненный выбор для ДАННОГО конкретного файла
+        bool hasSavedForThisFile = savedTracks.ContainsKey(fileItem.FilePath) || savedAttachments.ContainsKey(fileItem.FilePath);
+
+        bool isMp4Container = false;
+        if (ActiveScript is MkvAssemblyScript assemblyScript)
+        {
+            string groupName = ViewModel.SettingsManager.GetSafeGroupName(assemblyScript.Name);
+            string containerChoice = ViewModel.SettingsManager.GetSetting(groupName, "output_container", "MKV");
+            isMp4Container = containerChoice.Equals("MP4", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 2. Видеодорожки
+        var videoTracks = structure.GetVideoTracks();
+        AddVideoTrackNodes(fileNode, fileItem, videoTracks, savedTracks, nodesToSelect);
+
+        // 3. Аудиодорожки
+        var audioTracks = structure.GetAudioTracks();
+        AddAudioTrackNodes(fileNode, fileItem, audioTracks, isMp4Container, savedTracks, nodesToSelect);
+
+        // 4. Дорожки субтитров
+        var subtitleTracks = structure.GetSubtitleTracks();
+        AddSubtitleTrackNodes(fileNode, fileItem, subtitleTracks, isMp4Container, savedTracks, nodesToSelect);
+
+        // 5. Встроенные вложения (шрифты)
+        var fonts = structure.GetFontAttachments();
+        AddFontAttachmentNodes(fileNode, fileItem, fonts, isMp4Container, savedAttachments, nodesToSelect);
+
+        if (videoTracks.Count == 0 && audioTracks.Count == 0 && subtitleTracks.Count == 0 && fonts.Count == 0)
+        {
+            var emptyNode = new TreeViewNode
+            {
+                Content = new TrackNodeItem
+                {
+                    Text = "Дорожки и шрифты не обнаружены",
+                    IconGlyph = "\uE7BA", // Иконка предупреждения
+                    FilePath = fileItem.FilePath
+                }
+            };
+            fileNode.Children.Add(emptyNode);
+        }
+
+        return fileNode;
+    }
+
+    /// <summary>
+    /// Добавляет в узел файла узлы видеодорожек и отмечает ранее выбранные.
+    /// </summary>
+    /// <param name="fileNode">Корневой узел файла.</param>
+    /// <param name="fileItem">Элемент очереди файлов.</param>
+    /// <param name="tracks">Видеодорожки файла.</param>
+    /// <param name="savedTracks">Сохранённые выборы дорожек по путям файлов.</param>
+    /// <param name="nodesToSelect">Список узлов, которые нужно выбрать после перестройки.</param>
+    private static void AddVideoTrackNodes(
+        TreeViewNode fileNode,
+        FileQueueItem fileItem,
+        IReadOnlyList<MediaTrack> tracks,
+        Dictionary<string, List<int>> savedTracks,
+        List<TreeViewNode> nodesToSelect)
+    {
+        foreach (var track in tracks)
+        {
+            var trackItem = new TrackNodeItem
+            {
+                Text = $"Видео #{track.TrackId} • {track.Codec.ToUpperInvariant()} • {track.Resolution}{(!string.IsNullOrEmpty(track.Name) ? $" • \"{track.Name}\"" : "")}",
+                IconGlyph = "\uE714", // Иконка видеопленки
+                FilePath = fileItem.FilePath,
+                TrackId = track.TrackId,
+                Track = track
+            };
+            var trackNode = new TreeViewNode { Content = trackItem };
+            fileNode.Children.Add(trackNode);
+
+            // Выбираем только если узел был выбран пользователем ранее
+            if (savedTracks.TryGetValue(
+                fileItem.FilePath,
+                out var list) &&
+                list.Contains(track.TrackId))
+            {
+                nodesToSelect.Add(trackNode);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Добавляет в узел файла узлы аудиодорожек, помечает неподдерживаемые в MP4 и отмечает ранее выбранные.
+    /// </summary>
+    /// <param name="fileNode">Корневой узел файла.</param>
+    /// <param name="fileItem">Элемент очереди файлов.</param>
+    /// <param name="tracks">Аудиодорожки файла.</param>
+    /// <param name="isMp4Container">Признак выходного контейнера MP4.</param>
+    /// <param name="savedTracks">Сохранённые выборы дорожек по путям файлов.</param>
+    /// <param name="nodesToSelect">Список узлов, которые нужно выбрать после перестройки.</param>
+    private static void AddAudioTrackNodes(
+        TreeViewNode fileNode,
+        FileQueueItem fileItem,
+        IReadOnlyList<MediaTrack> tracks,
+        bool isMp4Container,
+        Dictionary<string, List<int>> savedTracks,
+        List<TreeViewNode> nodesToSelect)
+    {
+        foreach (var track in tracks)
+        {
+            bool isMp4Unsupp = isMp4Container && (
+                track.Codec.Equals("flac", StringComparison.OrdinalIgnoreCase) ||
+                track.Codec.Equals("truehd", StringComparison.OrdinalIgnoreCase) ||
+                track.Codec.Contains("dts", StringComparison.OrdinalIgnoreCase) ||
+                track.Codec.Contains("dca", StringComparison.OrdinalIgnoreCase));
+            string mp4Tag = isMp4Unsupp ? " • ⚠️ [Не поддерживается в MP4]" : "";
+
+            string langStr = !string.IsNullOrEmpty(track.Language) && track.Language != "und" ? track.Language.ToUpperInvariant() : "UND";
+            var trackItem = new TrackNodeItem
+            {
+                Text = $"Аудио #{track.TrackId} • {track.Codec.ToUpperInvariant()} • {langStr} • {track.Channels} ch{(!string.IsNullOrEmpty(track.Name) ? $" • \"{track.Name}\"" : "")}{mp4Tag}",
+                IconGlyph = "\uE7F6", // Иконка динамика/аудио
+                FilePath = fileItem.FilePath,
+                TrackId = track.TrackId,
+                Track = track
+            };
+            var trackNode = new TreeViewNode { Content = trackItem };
+            fileNode.Children.Add(trackNode);
+
+            if (!isMp4Unsupp && savedTracks.TryGetValue(
+                fileItem.FilePath,
+                out var list) &&
+                list.Contains(track.TrackId))
+            {
+                nodesToSelect.Add(trackNode);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Добавляет в узел файла узлы дорожек субтитров, помечает неподдерживаемые в MP4 и отмечает ранее выбранные.
+    /// </summary>
+    /// <param name="fileNode">Корневой узел файла.</param>
+    /// <param name="fileItem">Элемент очереди файлов.</param>
+    /// <param name="tracks">Дорожки субтитров файла.</param>
+    /// <param name="isMp4Container">Признак выходного контейнера MP4.</param>
+    /// <param name="savedTracks">Сохранённые выборы дорожек по путям файлов.</param>
+    /// <param name="nodesToSelect">Список узлов, которые нужно выбрать после перестройки.</param>
+    private static void AddSubtitleTrackNodes(
+        TreeViewNode fileNode,
+        FileQueueItem fileItem,
+        IReadOnlyList<MediaTrack> tracks,
+        bool isMp4Container,
+        Dictionary<string, List<int>> savedTracks,
+        List<TreeViewNode> nodesToSelect)
+    {
+        foreach (var track in tracks)
+        {
+            bool isMp4Unsupp = isMp4Container && (
+                track.Codec.Equals("ass", StringComparison.OrdinalIgnoreCase) ||
+                track.Codec.Equals("ssa", StringComparison.OrdinalIgnoreCase));
+            string mp4Tag = isMp4Unsupp ? " • ⚠️ [Не поддерживается в MP4]" : "";
+
+            string langStr = !string.IsNullOrEmpty(track.Language) && track.Language != "und" ? track.Language.ToUpperInvariant() : "UND";
+            var trackItem = new TrackNodeItem
+            {
+                Text = $"Субтитры #{track.TrackId} • {track.Codec.ToUpperInvariant()} • {langStr}{(!string.IsNullOrEmpty(track.Name) ? $" • \"{track.Name}\"" : "")}{mp4Tag}",
+                IconGlyph = "\uE8D2", // Иконка субтитров/текста
+                FilePath = fileItem.FilePath,
+                TrackId = track.TrackId,
+                Track = track
+            };
+            var trackNode = new TreeViewNode { Content = trackItem };
+            fileNode.Children.Add(trackNode);
+
+            if (!isMp4Unsupp && savedTracks.TryGetValue(
+                fileItem.FilePath,
+                out var list) &&
+                list.Contains(track.TrackId))
+            {
+                nodesToSelect.Add(trackNode);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Добавляет в узел файла узлы встроенных шрифтов и отмечает ранее выбранные.
+    /// </summary>
+    /// <param name="fileNode">Корневой узел файла.</param>
+    /// <param name="fileItem">Элемент очереди файлов.</param>
+    /// <param name="fonts">Встроенные вложения файла.</param>
+    /// <param name="isMp4Container">Признак выходного контейнера MP4.</param>
+    /// <param name="savedAttachments">Сохранённые выборы вложений по путям файлов.</param>
+    /// <param name="nodesToSelect">Список узлов, которые нужно выбрать после перестройки.</param>
+    private static void AddFontAttachmentNodes(
+        TreeViewNode fileNode,
+        FileQueueItem fileItem,
+        IReadOnlyList<MediaAttachment> fonts,
+        bool isMp4Container,
+        Dictionary<string, List<int>> savedAttachments,
+        List<TreeViewNode> nodesToSelect)
+    {
+        foreach (var font in fonts)
+        {
+            string mp4Tag = isMp4Container ? " • ⚠️ [Не поддерживается в MP4]" : "";
+            var trackItem = new TrackNodeItem
+            {
+                Text = $"Шрифт • {font.FileName} • {font.Size / 1024.0:F1} КБ{mp4Tag}",
+                IconGlyph = "\uE723", // Иконка шрифта/символа A
+                FilePath = fileItem.FilePath,
+                AttachmentId = font.AttachmentId,
+                IsFont = true,
+                Attachment = font
+            };
+            var trackNode = new TreeViewNode { Content = trackItem };
+            fileNode.Children.Add(trackNode);
+
+            if (!isMp4Container && savedAttachments.TryGetValue(
+                fileItem.FilePath,
+                out var list) &&
+                list.Contains(font.AttachmentId))
+            {
+                nodesToSelect.Add(trackNode);
+            }
+        }
     }
 
 

@@ -1,6 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-
+﻿// -*- coding: utf-8 -*-
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
@@ -9,10 +7,6 @@ using KTools_App.ViewModels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-
-using Windows.Storage.Pickers;
-
-using WinRT.Interop;
 
 namespace KTools_App.UI.Pages;
 
@@ -127,20 +121,24 @@ public partial class SettingsPage : Page
 
     /// <summary>
     /// Обработчик клика по кнопке выбора директории для логов.
-    /// Требует HWND главного окна приложения для открытия системного FolderPicker в WinUI 3.
+    /// Диалог создаётся внутри процесса приложения по WindowId главного окна.
     /// </summary>
     private async void BrowseLogDirButton_Click(object sender, RoutedEventArgs e)
     {
         try
         {
-            var folderPicker = new FolderPicker();
+            var window = App.CurrentMainWindow;
+            if (window == null)
+            {
+                return;
+            }
 
-            // Получаем HWND главного окна для интеграции COM
-            var hwnd = WindowNative.GetWindowHandle(App.CurrentMainWindow);
-            InitializeWithWindow.Initialize(folderPicker, hwnd);
-
-            folderPicker.SuggestedStartLocation = PickerLocationId.ComputerFolder;
-            folderPicker.FileTypeFilter.Add("*");
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
+            var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
+            var folderPicker = new Microsoft.Windows.Storage.Pickers.FolderPicker(windowId)
+            {
+                SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.ComputerFolder
+            };
 
             var folder = await folderPicker.PickSingleFolderAsync();
             if (folder != null)
@@ -165,81 +163,6 @@ public partial class SettingsPage : Page
             await _dialogService.ShowMessageAsync(
                 "Ошибка выбора директории",
                 "Не удалось открыть окно выбора папки. Подробности записаны в журнал.");
-        }
-    }
-
-    /// <summary>
-    /// Обработчик клика по переменной форматирования. Копирует ее значение в буфер обмена
-    /// и показывает временный статус «Скопировано!».
-    /// </summary>
-    private void CopyVariableButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is Button btn && btn.CommandParameter is string varText)
-        {
-            try
-            {
-                var dataPackage = new Windows.ApplicationModel.DataTransfer.DataPackage();
-                dataPackage.SetText(varText);
-                Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(dataPackage);
-
-                Grid btnGrid;
-                FrameworkElement normalContent;
-                TextBlock copiedContent;
-
-                if (btn.Content is Grid existingGrid && existingGrid.Tag?.ToString() == "CopiedWrapperGrid")
-                {
-                    btnGrid = existingGrid;
-                    normalContent = (FrameworkElement)btnGrid.Children[0];
-                    copiedContent = (TextBlock)btnGrid.Children[1];
-                }
-                else
-                {
-                    btnGrid = new Grid { Tag = "CopiedWrapperGrid", HorizontalAlignment = HorizontalAlignment.Stretch };
-                    normalContent = (FrameworkElement)btn.Content;
-
-                    // Безопасное получение ресурса темы с проверкой типа
-                    Microsoft.UI.Xaml.Media.Brush? accentBrush = null;
-                    if (Application.Current.Resources.TryGetValue("AccentTextFillColorPrimaryBrush", out var brushObj))
-                    {
-                        accentBrush = brushObj as Microsoft.UI.Xaml.Media.Brush;
-                    }
-
-                    copiedContent = new TextBlock
-                    {
-                        Text = "Скопировано!",
-                        FontSize = 12,
-                        FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                        HorizontalAlignment = HorizontalAlignment.Center,
-                        VerticalAlignment = VerticalAlignment.Center,
-                        Visibility = Visibility.Collapsed
-                    };
-                    if (accentBrush != null)
-                    {
-                        copiedContent.Foreground = accentBrush;
-                    }
-
-                    btn.Content = null;
-                    btnGrid.Children.Add(normalContent);
-                    btnGrid.Children.Add(copiedContent);
-                    btn.Content = btnGrid;
-                }
-
-                normalContent.Opacity = 0;
-                copiedContent.Visibility = Visibility.Visible;
-
-                var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-                timer.Tick += (s2, ev) =>
-                {
-                    copiedContent.Visibility = Visibility.Collapsed;
-                    normalContent.Opacity = 1;
-                    timer.Stop();
-                };
-                timer.Start();
-            }
-            catch (Exception ex)
-            {
-                App.Services.GetRequiredService<ILogService>().Write("ui.clipboard.write_failed", LogLevel.Warning, LogStatus.Failed, "Значение не скопировано в буфер обмена", ex, nameof(SettingsPage), properties: LogProps.Create("ErrorCode", "CLIPBOARD_WRITE_FAILED"));
-            }
         }
     }
 
@@ -573,5 +496,149 @@ public partial class SettingsPage : Page
         }
 
         return mainStack;
+    }
+
+    /// <summary>
+    /// Смоук-хук (tools/smoke.py, шаг settings-page): находит тумблер страницы
+    /// по имени элемента из XAML, чтобы прогон мог переключить его как пользователь.
+    /// </summary>
+    /// <param name="name">Имя элемента x:Name.</param>
+    /// <returns>Тумблер или null, если имя не относится к проверяемым контролам.</returns>
+    internal ToggleSwitch? FindToggleSwitchForSelfTest(string name) => name switch
+    {
+        nameof(OverwriteToggle) => OverwriteToggle,
+        nameof(ClearListToggle) => ClearListToggle,
+        nameof(RememberOutputPathsToggle) => RememberOutputPathsToggle,
+        nameof(ContextMenuToggle) => ContextMenuToggle,
+        nameof(EnableParallelToggle) => EnableParallelToggle,
+        nameof(EnableParallelDemuxToggle) => EnableParallelDemuxToggle,
+        nameof(AutoSubfolderToggle) => AutoSubfolderToggle,
+        nameof(RenameRegexToggle) => RenameRegexToggle,
+        nameof(RenameUseRegexToggle) => RenameUseRegexToggle,
+        nameof(ShowFrameRateBadgeToggle) => ShowFrameRateBadgeToggle,
+        nameof(ShowFrameModeBadgeToggle) => ShowFrameModeBadgeToggle,
+        nameof(ShowLogsTabToggle) => ShowLogsTabToggle,
+        nameof(AutoCheckUpdatesToggle) => AutoCheckUpdatesToggle,
+        nameof(IncludePreReleasesToggle) => IncludePreReleasesToggle,
+        nameof(ShowWhatsNewToggle) => ShowWhatsNewToggle,
+        _ => null
+    };
+
+    /// <summary>
+    /// Смоук-хук (tools/smoke.py, шаг settings-page): находит слайдер страницы
+    /// по имени элемента из XAML, чтобы прогон мог изменить его значение как пользователь.
+    /// </summary>
+    /// <param name="name">Имя элемента x:Name.</param>
+    /// <returns>Слайдер или null, если имя не относится к проверяемым контролам.</returns>
+    internal Slider? FindSliderForSelfTest(string name) => name switch
+    {
+        nameof(ParallelSlider) => ParallelSlider,
+        nameof(ParallelDemuxSlider) => ParallelDemuxSlider,
+        _ => null
+    };
+
+    /// <summary>
+    /// Смоук-хук (шаг settings-fields): находит текстовое поле страницы
+    /// по имени элемента из XAML, чтобы прогон мог ввести значение как пользователь.
+    /// </summary>
+    /// <param name="name">Имя элемента x:Name.</param>
+    /// <returns>Поле ввода или null, если имя не относится к проверяемым полям.</returns>
+    internal TextBox? FindTextBoxForSelfTest(string name) => name switch
+    {
+        nameof(SubfolderNameTextBox) => SubfolderNameTextBox,
+        nameof(RenameRegexSearchTextBox) => RenameRegexSearchTextBox,
+        nameof(RenameRegexReplaceTextBox) => RenameRegexReplaceTextBox,
+        _ => null
+    };
+
+    /// <summary>
+    /// Смоук-хук (шаг settings-fields): находит кнопку страницы по имени элемента
+    /// из XAML, чтобы прогон мог нажать её штатным путём автоматизации.
+    /// </summary>
+    /// <param name="name">Имя элемента x:Name.</param>
+    /// <returns>Кнопка или null, если имя не относится к проверяемым кнопкам.</returns>
+    internal Button? FindButtonForSelfTest(string name) => name switch
+    {
+        nameof(AddSearchTemplateButton) => AddSearchTemplateButton,
+        nameof(AddReplaceTemplateButton) => AddReplaceTemplateButton,
+        _ => null
+    };
+
+    /// <summary>
+    /// Смоук-хук (шаг settings-fields): контейнер строк шаблонов поиска или замены.
+    /// </summary>
+    /// <param name="isSearch">Шаблоны поиска (true) или шаблоны замены (false).</param>
+    /// <returns>Панель строк шаблонов.</returns>
+    internal StackPanel FindTemplateContainerForSelfTest(bool isSearch)
+        => isSearch ? SearchTemplatesContainer : ReplaceTemplatesContainer;
+
+    /// <summary>
+    /// Смоук-хук (шаг settings-fields): проверяет, что строки обоих списков
+    /// шаблонов уже построены отложенным LoadTemplatesUI и совпадают по числу
+    /// с рабочими списками страницы и списками в настройках. До этой готовности
+    /// кнопки добавления могли бы перезаписать настройку усечённым списком.
+    /// </summary>
+    /// <returns>Признак готовности обоих списков шаблонов.</returns>
+    internal bool AreTemplatesReadyForSelfTest()
+    {
+        ISettingsManager settings = _settingsManager;
+        return SearchTemplatesContainer.Children.Count == _searchTemplates.Count
+            && _searchTemplates.Count == settings.SearchTemplates.Count
+            && ReplaceTemplatesContainer.Children.Count == _replaceTemplates.Count
+            && _replaceTemplates.Count == settings.ReplaceTemplates.Count;
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг settings-fields): перестраивает строки шаблонов из настроек.
+    /// Вызывается после восстановления содержимого списков в менеджере напрямую,
+    /// чтобы локальные списки страницы соответствовали восстановленным настройкам.
+    /// </summary>
+    internal void ReloadTemplatesForSelfTest()
+    {
+        LoadTemplatesUI();
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг settings-fields): ставит фокус в поле ввода страницы.
+    /// </summary>
+    /// <param name="name">Имя элемента x:Name.</param>
+    /// <returns>Признак того, что поле найдено и приняло фокус.</returns>
+    internal bool FocusSettingTextBoxForSelfTest(string name)
+    {
+        TextBox? textBox = FindTextBoxForSelfTest(name);
+        return textBox is not null && textBox.Focus(FocusState.Programmatic);
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг settings-fields): уводит фокус с поля ввода на саму страницу,
+    /// поднимая настоящее событие потери фокуса с фиксацией значения привязкой.
+    /// </summary>
+    /// <returns>Признак того, что фокус принят.</returns>
+    internal bool BlurSettingTextBoxForSelfTest()
+    {
+        IsTabStop = true;
+        return Focus(FocusState.Programmatic);
+    }
+
+    /// <summary>
+    /// Смоук-хук (шаг settings-fields): фиксирует текст поля тем же изменением
+    /// свойства модели представления, что и двусторонняя привязка. Запасной путь,
+    /// если окно прогона не принимает фокус.
+    /// </summary>
+    /// <param name="name">Имя элемента x:Name.</param>
+    internal void CommitSettingTextBoxForSelfTest(string name)
+    {
+        switch (name)
+        {
+            case nameof(SubfolderNameTextBox):
+                ViewModel.DefaultOutputSubfolder = SubfolderNameTextBox.Text;
+                break;
+            case nameof(RenameRegexSearchTextBox):
+                ViewModel.RenameRegexSearch = RenameRegexSearchTextBox.Text;
+                break;
+            case nameof(RenameRegexReplaceTextBox):
+                ViewModel.RenameRegexReplace = RenameRegexReplaceTextBox.Text;
+                break;
+        }
     }
 }

@@ -1,12 +1,10 @@
 // -*- coding: utf-8 -*-
-using System;
 using System.Collections;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.Reflection;
-using System.Threading.Tasks;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
+
 using FluentAssertions;
+
 using KTools_App.Core;
 using KTools_App.Infrastructure;
 

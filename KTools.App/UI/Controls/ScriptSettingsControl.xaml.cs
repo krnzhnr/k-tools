@@ -1,10 +1,4 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
-
+﻿// -*- coding: utf-8 -*-
 using CommunityToolkit.Mvvm.Messaging;
 using CommunityToolkit.WinUI.Controls;
 
@@ -15,6 +9,7 @@ using KTools_App.ViewModels;
 
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 
@@ -28,6 +23,35 @@ namespace KTools_App.UI.Controls;
 public sealed partial class ScriptSettingsControl : UserControl
 {
     private readonly List<(SettingField Field, FrameworkElement Element)> _generatedElements = new();
+
+    /// <summary>
+    /// Индекс сгенерированных элементов по ключу поля: заменяет линейный поиск по
+    /// _generatedElements на каждом обновлении видимости. При дублях ключей сохраняется
+    /// первый добавленный элемент — как возвращал FirstOrDefault.
+    /// </summary>
+    private readonly Dictionary<string, (SettingField Field, FrameworkElement Element)> _elementsByKey = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Кэш найденных дочерних контролов динамического поля по контейнеру.
+    /// Обход визуального дерева создаёт COM-обёртки WinRT, поэтому для каждого
+    /// контейнера он выполняется один раз до пересборки дерева настроек.
+    /// </summary>
+    private readonly Dictionary<FrameworkElement, DynamicFieldTargets> _dynamicFieldTargetsCache = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>
+    /// Дочерние контролы динамического поля, найденные обходом контейнера.
+    /// Каждый вид контрола разрешается один раз и только тогда, когда он реально нужен.
+    /// </summary>
+    private sealed class DynamicFieldTargets
+    {
+        public TextBlock? Comment { get; set; }
+        public ComboBox? Combo { get; set; }
+        public NumberBox? NumberBox { get; set; }
+        public bool Resolved { get; set; }
+        public bool ComboResolved { get; set; }
+        public bool NumberBoxResolved { get; set; }
+    }
+
     private readonly Dictionary<string, string> _childFieldToParentExpanderKey = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, FrameworkElement> _groupContainers = new();
     private AbstractScript? _activeScript;
@@ -71,6 +95,12 @@ public sealed partial class ScriptSettingsControl : UserControl
     private readonly Dictionary<string, CancellationTokenSource> _whisperDownloadSources = new(StringComparer.OrdinalIgnoreCase);
     private AbstractScript? _pendingBuildScript;
     private AbstractScript? _builtScript;
+
+    /// <summary>
+    /// Счётчик построений дерева настроек: растёт при каждой пересборке
+    /// (смена энкодера, завершение пробы аппаратных возможностей).
+    /// </summary>
+    private int _settingsBuildCount;
 
     /// <summary>
     /// Страховка от повторной перестройки схемы внутри одного прохода обновления видимости.
@@ -375,6 +405,384 @@ public sealed partial class ScriptSettingsControl : UserControl
     }
 
     /// <summary>
+    /// Смоук-хук: признак того, что дерево настроек построено для активного скрипта
+    /// и отложенная сборка завершена. Только поиск и чтение, видимых изменений
+    /// в интерфейс не вносит.
+    /// </summary>
+    internal bool IsSettingsUIBuiltForSelfTest
+        => _pendingBuildScript is null && _builtScript is not null && ReferenceEquals(_builtScript, _activeScript);
+
+    /// <summary>
+    /// Смоук-хук: поколение построения дерева настроек.
+    /// Прогон замечает пересборку (смена энкодера) и перечитывает схему,
+    /// иначе держался бы за устаревшие контролы.
+    /// </summary>
+    internal int SettingsBuildGenerationForSelfTest => _settingsBuildCount;
+
+    /// <summary>
+    /// Смоук-хук: число записей построенной схемы (верхнеуровневые поля и дочерние
+    /// карточки экспандеров считаются отдельно). Ноль означает пустую вкладку.
+    /// </summary>
+    internal int SettingsControlCountForSelfTest => _generatedElements.Count;
+
+    /// <summary>
+    /// Смоук-хук: число построенных элементов с указанным ключом схемы.
+    /// Больше одного означает задвоение записей (пересборка без очистки).
+    /// </summary>
+    /// <param name="key">Ключ пункта схемы.</param>
+    internal int CountSettingElementsForSelfTest(string key)
+    {
+        int count = 0;
+        foreach ((SettingField field, _) in _generatedElements)
+        {
+            if (field.Key.Equals(key, StringComparison.OrdinalIgnoreCase))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    /// <summary>
+    /// Смоук-хук: ключ родительского экспандера дочернего пункта схемы.
+    /// Дочерние карточки материализуются лениво: без раскрытого экспандера
+    /// их нет в живом дереве, хотя запись в схеме существует.
+    /// </summary>
+    /// <param name="key">Ключ дочернего пункта схемы.</param>
+    internal string? FindParentExpanderKeyForSelfTest(string key)
+    {
+        return _childFieldToParentExpanderKey.TryGetValue(key, out string? parentKey)
+            ? parentKey
+            : null;
+    }
+
+    /// <summary>
+    /// Смоук-хук: находит корневой элемент построенного пункта схемы по ключу
+    /// (верхнеуровневое поле или дочернее поле экспандера).
+    /// </summary>
+    /// <param name="key">Ключ пункта схемы.</param>
+    /// <returns>Корневой элемент пункта или null, если пункт не построен.</returns>
+    internal FrameworkElement? FindSettingElementForSelfTest(string key)
+    {
+        foreach ((SettingField field, FrameworkElement element) in _generatedElements)
+        {
+            if (field.Key.Equals(key, StringComparison.OrdinalIgnoreCase))
+            {
+                return element;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Смоук-хук: находит внутренний контрол ввода пункта схемы внутри его корневого
+    /// элемента (переключатель, список, поле ввода). Верхнеуровневый флажок сам
+    /// является контролом и возвращается напрямую.
+    /// </summary>
+    /// <typeparam name="T">Тип искомого контрола.</typeparam>
+    /// <param name="key">Ключ пункта схемы.</param>
+    /// <returns>Контрол ввода или null, если пункт не построен.</returns>
+    internal T? FindSettingInputForSelfTest<T>(string key)
+        where T : DependencyObject
+    {
+        FrameworkElement? element = FindSettingElementForSelfTest(key);
+        if (element is null)
+        {
+            return null;
+        }
+
+        if (element is T direct)
+        {
+            return direct;
+        }
+
+        return FindChildElement<T>(element);
+    }
+
+    /// <summary>
+    /// Смоук-хук: возвращает тумблер экспандера напрямую из его содержимого.
+    /// Обход дерева его не находит без применённого шаблона, а свойство доступно всегда.
+    /// </summary>
+    /// <param name="key">Ключ пункта-экспандера.</param>
+    /// <returns>Тумблер или null, если пункт не построен или без тумблера.</returns>
+    internal ToggleSwitch? FindExpanderToggleForSelfTest(string key)
+    {
+        if (FindSettingElementForSelfTest(key) is SettingsExpander expander)
+        {
+            return expander.Content as ToggleSwitch;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Смоук-хук: раскрывает экспандер пункта схемы.
+    /// Тумблер включает карточки, но не раскрывает содержимое: ввод пользователя
+    /// идёт в раскрытый экспандер, прогон повторяет тот же путь.
+    /// </summary>
+    /// <param name="key">Ключ пункта-экспандера.</param>
+    /// <returns>Признак того, что экспандер найден и раскрыт.</returns>
+    internal bool ExpandSettingExpanderForSelfTest(string key)
+    {
+        if (FindSettingElementForSelfTest(key) is SettingsExpander expander)
+        {
+            expander.IsExpanded = true;
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Смоук-хук: прокручивает вид к последней материализованной карточке
+    /// раскрытого экспандера. Дети лежат в виртуализованном ItemsRepeater:
+    /// карточки за пределами области просмотра выгружены из дерева, а
+    /// BringIntoView отцепленного элемента не работает. Подталкивание самой
+    /// дальней живой карточки к нижнему краю заставляет репитер достраивать
+    /// следующие — «лестницей», как при скролле колесом.
+    /// </summary>
+    /// <param name="key">Ключ пункта-экспандера.</param>
+    /// <returns>Признак того, что найден элемент для прокрутки.</returns>
+    internal bool ScrollExpanderContentForSelfTest(string key)
+    {
+        if (FindSettingElementForSelfTest(key) is not SettingsExpander expander)
+        {
+            return false;
+        }
+
+        double deepest = double.NegativeInfinity;
+        FrameworkElement? anchor = null;
+        CollectDeepestRealizedCard(expander, expander, ref anchor, ref deepest);
+        if (anchor is null)
+        {
+            return false;
+        }
+
+        // Нижний край: после прокрутки репитер материализует карточки ниже опорной.
+        var options = new BringIntoViewOptions
+        {
+            VerticalAlignmentRatio = 1.0,
+            AnimationDesired = false
+        };
+        anchor.StartBringIntoView(options);
+        return true;
+    }
+
+    /// <summary>
+    /// Смоук-хук (вспомогательный): рекурсивно ищет самую нижнюю по вертикали
+    /// живую карточку внутри экспандера. Отцепленные узлы пропускаются.
+    /// </summary>
+    private void CollectDeepestRealizedCard(
+        DependencyObject node,
+        DependencyObject root,
+        ref FrameworkElement? anchor,
+        ref double deepest)
+    {
+        if (node is FrameworkElement frameworkNode && frameworkNode.IsLoaded)
+        {
+            try
+            {
+                double y = frameworkNode.TransformToVisual((FrameworkElement)root).TransformPoint(default).Y;
+                if (y > deepest)
+                {
+                    deepest = y;
+                    anchor = frameworkNode;
+                }
+            }
+            catch (ArgumentException)
+            {
+                // Отцепленный узел без координат: пропускаем.
+            }
+        }
+
+        int count;
+        try
+        {
+            count = VisualTreeHelper.GetChildrenCount(node);
+        }
+        catch (ArgumentException)
+        {
+            return;
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            DependencyObject child;
+            try
+            {
+                child = VisualTreeHelper.GetChild(node, i);
+            }
+            catch (ArgumentException)
+            {
+                continue;
+            }
+
+            CollectDeepestRealizedCard(child, root, ref anchor, ref deepest);
+        }
+    }
+
+    /// <summary>
+    /// Смоук-хук: возвращает живые варианты выпадающего списка пункта схемы.
+    /// </summary>
+    /// <param name="key">Ключ пункта схемы.</param>
+    /// <returns>Тексты вариантов или пустой список, если список не построен.</returns>
+    internal IReadOnlyList<string> GetSettingOptionsForSelfTest(string key)
+    {
+        ComboBox? combo = FindSettingInputForSelfTest<ComboBox>(key);
+        if (combo is null)
+        {
+            return Array.Empty<string>();
+        }
+
+        var options = new List<string>(combo.Items.Count);
+        foreach (object item in combo.Items)
+        {
+            options.Add(item?.ToString() ?? string.Empty);
+        }
+
+        return options;
+    }
+
+    /// <summary>
+    /// Смоук-хук: группа настроек активного скрипта в модели представления.
+    /// Прогон сверяет её с группой менеджера: правки обязаны сохраняться
+    /// в ту же секцию, которую читает проверка.
+    /// </summary>
+    internal string SettingsGroupForSelfTest => ViewModel.SettingsGroup;
+
+    /// <summary>
+    /// Смоук-хук: ставит фокус в поле ввода пункта схемы.
+    /// Прогон идёт путём потери фокуса: программная установка текста событие
+    /// изменения не поднимает, а обработчик потери фокуса читает текст напрямую.
+    /// </summary>
+    /// <param name="key">Ключ пункта схемы.</param>
+    /// <returns>Признак того, что фокус принят.</returns>
+    internal bool FocusSettingTextForSelfTest(string key)
+    {
+        TextBox? textBox = FindSettingInputForSelfTest<TextBox>(key);
+        if (textBox is null)
+        {
+            return false;
+        }
+
+        return textBox.Focus(FocusState.Programmatic);
+    }
+
+    /// <summary>
+    /// Смоук-хук: уводит фокус из поля ввода на корень контрола, поднимая
+    /// настоящее событие потери фокуса с фиксацией значения.
+    /// </summary>
+    /// <returns>Признак того, что фокус принят.</returns>
+    internal bool BlurSettingInputForSelfTest()
+    {
+        IsTabStop = true;
+        return Focus(FocusState.Programmatic);
+    }
+
+    /// <summary>
+    /// Смоук-хук: фиксирует текст поля тем же вызовом сохранения, что и обработчик
+    /// потери фокуса. Запасной путь, если окно прогона не принимает фокус.
+    /// </summary>
+    /// <param name="key">Ключ пункта схемы.</param>
+    internal void CommitTextSettingForSelfTest(string key)
+    {
+        TextBox? textBox = FindSettingInputForSelfTest<TextBox>(key);
+        if (textBox is not null)
+        {
+            ViewModel.CommitSetting(key, textBox.Text);
+        }
+    }
+
+    /// <summary>
+    /// Смоук-хук: показывает вкладку группы настроек по её имени (как клик
+    /// пользователя): поля невыбранной вкладки скрыты предком и не принимают ввод.
+    /// </summary>
+    /// <param name="mainGroup">Имя главной группы вкладки.</param>
+    /// <returns>Признак того, что вкладка найдена и выбрана.</returns>
+    internal bool ShowSettingsGroupForSelfTest(string mainGroup)
+    {
+        foreach (NavigationViewItem item in SettingsNavigationView.MenuItems.OfType<NavigationViewItem>())
+        {
+            if (string.Equals(item.Tag?.ToString(), mainGroup, StringComparison.OrdinalIgnoreCase))
+            {
+                SettingsNavigationView.SelectedItem = item;
+                foreach (KeyValuePair<string, FrameworkElement> pair in _groupContainers)
+                {
+                    pair.Value.Visibility = pair.Key.Equals(mainGroup, StringComparison.OrdinalIgnoreCase)
+                        ? Visibility.Visible
+                        : Visibility.Collapsed;
+                }
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Смоук-хук: фиксирует staged-правки текстовых полей тем же вызовом слоя
+    /// сохранения, что и обработчик потери фокуса. Прогон проверяет путь
+    /// сохранения значения, а не подписку фокуса.
+    /// </summary>
+    internal void FlushStagedForSelfTest() => ViewModel.FlushStaged();
+
+    /// <summary>
+    /// Смоук-хук: нажимает кнопку добавления строки списка ключевых слов настоящим
+    /// путём автоматизации (поднимается событие Click и выполняется сохранение списка).
+    /// </summary>
+    /// <param name="key">Ключ пункта схемы.</param>
+    /// <returns>Признак того, что кнопка найдена и нажата.</returns>
+    internal bool AddKeywordRowForSelfTest(string key)
+    {
+        FrameworkElement? element = FindSettingElementForSelfTest(key);
+        if (element is null)
+        {
+            return false;
+        }
+
+        Button? addButton = FindChildElement<Button>(
+            element,
+            static button => button.Content is StackPanel);
+        if (addButton is null)
+        {
+            return false;
+        }
+
+        new ButtonAutomationPeer(addButton).Invoke();
+        return true;
+    }
+
+    /// <summary>
+    /// Смоук-хук: нажимает кнопку удаления последней строки списка ключевых слов
+    /// настоящим путём автоматизации (поднимается событие Click и выполняется
+    /// сохранение списка).
+    /// </summary>
+    /// <param name="key">Ключ пункта схемы.</param>
+    /// <returns>Признак того, что кнопка найдена и нажата.</returns>
+    internal bool RemoveLastKeywordRowForSelfTest(string key)
+    {
+        FrameworkElement? element = FindSettingElementForSelfTest(key);
+        if (element is null)
+        {
+            return false;
+        }
+
+        List<Button> deleteButtons = FindChildElements<Button>(
+            element,
+            static button => button.Content is FontIcon);
+        if (deleteButtons.Count == 0)
+        {
+            return false;
+        }
+
+        new ButtonAutomationPeer(deleteButtons[^1]).Invoke();
+        return true;
+    }
+
+    /// <summary>
     /// Переключает подписку на очередь файлов и модель представления настроек на новый скрипт,
     /// применяя побочные настройки (пресеты lossless). Не строит визуальное дерево.
     /// </summary>
@@ -392,7 +800,7 @@ public sealed partial class ScriptSettingsControl : UserControl
         string settingsGroup = _settingsManager.GetSafeGroupName(script.Name);
         if (_settingsManager.GetSetting(settingsGroup, "lossless", false))
         {
-            ApplyFastestPresetOnLossless(settingsGroup);
+            ApplyFastestPresetOnLossless();
         }
     }
 
@@ -433,9 +841,12 @@ public sealed partial class ScriptSettingsControl : UserControl
     /// </summary>
     private void BuildSettingsUi(AbstractScript script)
     {
+        _settingsBuildCount++;
         _whisperActionControls.Clear();
         SettingsContainer.Children.Clear();
         _generatedElements.Clear();
+        _elementsByKey.Clear();
+        _dynamicFieldTargetsCache.Clear();
         _childFieldToParentExpanderKey.Clear();
         _groups.Clear();
         _groupContainers.Clear();
@@ -583,14 +994,55 @@ public sealed partial class ScriptSettingsControl : UserControl
             }
         }
 
+        // Индекс ключей строится до первого обновления видимости: всё обновление
+        // опирается на него вместо линейного поиска по списку сгенерированных элементов.
+        RebuildElementsIndex();
+
         UpdateVisibility(settingsGroup);
 
         if (_settingsManager.GetSetting(settingsGroup, "lossless", false))
         {
-            ApplyFastestPresetOnLossless(settingsGroup);
+            ApplyFastestPresetOnLossless();
         }
 
         _builtScript = script;
+    }
+
+    /// <summary>
+    /// Перестраивает индекс сгенерированных элементов по ключу поля.
+    /// При дублях ключей сохраняется первый элемент — как возвращал FirstOrDefault.
+    /// </summary>
+    private void RebuildElementsIndex()
+    {
+        _elementsByKey.Clear();
+        foreach ((SettingField field, FrameworkElement element) in _generatedElements)
+        {
+            _elementsByKey.TryAdd(field.Key, (field, element));
+        }
+    }
+
+    /// <summary>
+    /// Возвращает элемент по ключу поля или значение по умолчанию (Field = null, Element = null),
+    /// если ключ не сгенерирован, — та же семантика, что у прежнего FirstOrDefault.
+    /// </summary>
+    /// <param name="key">Ключ поля схемы.</param>
+    private (SettingField Field, FrameworkElement Element) FindElementByKey(string key)
+    {
+        return _elementsByKey.TryGetValue(key, out (SettingField Field, FrameworkElement Element) item)
+            ? item
+            : default;
+    }
+
+    /// <summary>
+    /// Возвращает значение по умолчанию поля схемы по ключу без линейного поиска.
+    /// Отсутствующий ключ даёт null — как у прежнего FirstOrDefault по умолчанию.
+    /// </summary>
+    /// <param name="key">Ключ поля схемы.</param>
+    private object? GetFieldDefaultValueByKey(string key)
+    {
+        return _elementsByKey.TryGetValue(key, out (SettingField Field, FrameworkElement Element) item)
+            ? item.Field?.DefaultValue
+            : null;
     }
 
     /// <summary>
@@ -632,31 +1084,7 @@ public sealed partial class ScriptSettingsControl : UserControl
     /// </summary>
     private Border CreateSettingsGroupCard(string title, List<SettingField> fields, string settingsGroup)
     {
-        var cardBorder = new Border
-        {
-            Style = (Style)Application.Current.Resources["SettingsGroupCardBorderStyle"],
-            Padding = new Thickness(16),
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            Margin = new Thickness(0)
-        };
-
-        var cardContentStack = new StackPanel
-        {
-            Spacing = 16,
-            HorizontalAlignment = HorizontalAlignment.Stretch
-        };
-        cardBorder.Child = cardContentStack;
-
-        // Заголовок карточки
-        var cardTitle = new TextBlock
-        {
-            Text = title,
-            FontSize = 14,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            Style = (Style)Application.Current.Resources["SettingsPrimaryTextBlockStyle"],
-            Margin = new Thickness(0, 0, 0, 4)
-        };
-        cardContentStack.Children.Add(cardTitle);
+        Border cardBorder = CreateGroupCardShell(title, out StackPanel cardContentStack);
 
         var groupVisual = new GroupVisual
         {
@@ -699,213 +1127,85 @@ public sealed partial class ScriptSettingsControl : UserControl
 
             if (field.Type == SettingType.Checkbox)
             {
-                var checkContent = new StackPanel { Spacing = 2 };
-
-                checkContent.Children.Add(new TextBlock
-                {
-                    Text = field.Label,
-                    FontSize = 14,
-                    Style = (Style)Application.Current.Resources["SettingsPrimaryTextBlockStyle"],
-                    TextWrapping = TextWrapping.Wrap
-                });
-
-                checkContent.Children.Add(new TextBlock
-                {
-                    Tag = "FieldComment",
-                    Text = field.Comment ?? string.Empty,
-                    FontSize = 12,
-                    Style = (Style)Application.Current.Resources["SettingsSecondaryTextBlockStyle"],
-                    TextWrapping = TextWrapping.Wrap,
-                    Visibility = string.IsNullOrEmpty(field.Comment) ? Visibility.Collapsed : Visibility.Visible
-                });
-
-                var checkBox = new CheckBox
-                {
-                    Content = checkContent,
-                    IsChecked = _settingsManager.GetSetting(
-                        settingsGroup,
-                        field.Key,
-                        field.DefaultValue is bool b && b),
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-
-                checkBox.Checked += (s, e) =>
-                {
-                    if (_isInternalCheckBoxUpdate) return;
-                    ViewModel.CommitSetting(field.Key, true);
-                    UpdateVisibility(settingsGroup);
-                    if (BitrateAutoMode.IsAutoBitrateController(field.Key))
-                    {
-                        RecalculateAutoBitrate(settingsGroup, field.Key);
-                    }
-                    else if (field.Key == "lossless")
-                    {
-                        ApplyFastestPresetOnLossless(settingsGroup);
-                    }
-                    UpdatePreview();
-                };
-
-                checkBox.Unchecked += async (s, e) =>
-                {
-                    if (_isInternalCheckBoxUpdate) return;
-
-                    if (field.RequiresWarning)
-                    {
-                        var confirmed = await _dialogService.ShowConfirmationAsync(
-                            field.WarningTitle ?? "Предупреждение",
-                            field.WarningText ?? "Вы действительно хотите отключить этот параметр?",
-                            "Я понимаю",
-                            "Отмена");
-
-                        if (!confirmed)
-                        {
-                            _isInternalCheckBoxUpdate = true;
-                            checkBox.IsChecked = true;
-                            _isInternalCheckBoxUpdate = false;
-                            return;
-                        }
-                    }
-
-                    ViewModel.CommitSetting(field.Key, false);
-                    UpdateVisibility(settingsGroup);
-
-                    UpdatePreview();
-                };
-
-                cardContentStack.Children.Add(checkBox);
-                _generatedElements.Add((field, checkBox));
-                groupVisual.Elements.Add(checkBox);
+                AddCheckboxField(cardContentStack, groupVisual, field, settingsGroup);
                 continue;
             }
 
             if (field.Type == SettingType.Expander)
             {
-                var expander = new SettingsExpander
-                {
-                    Header = field.Label,
-                    Description = field.Comment ?? string.Empty,
-                    IsExpanded = false,
-                    Padding = new Thickness(16, 12, 16, 12),
-                    HorizontalAlignment = HorizontalAlignment.Stretch,
-                    Margin = new Thickness(0)
-                };
-
-                if (!string.IsNullOrEmpty(field.HeaderIconGlyph))
-                {
-                    expander.HeaderIcon = new FontIcon { Glyph = field.HeaderIconGlyph };
-                }
-
-                bool hasToggleSwitch = field.HasToggleSwitch;
-                bool isExpanderOn = hasToggleSwitch
-                    ? _settingsManager.GetSetting(settingsGroup, field.Key, field.DefaultValue is bool b && b)
-                    : true;
-
-                var childCards = new List<SettingsCard>();
-
-                if (hasToggleSwitch)
-                {
-                    var toggleSwitch = new ToggleSwitch
-                    {
-                        OffContent = "Выкл",
-                        OnContent = "Вкл",
-                        IsOn = isExpanderOn,
-                        VerticalAlignment = VerticalAlignment.Center
-                    };
-
-                    expander.Content = toggleSwitch;
-
-                    toggleSwitch.Toggled += (s, e) =>
-                    {
-                        bool isOn = toggleSwitch.IsOn;
-                        ViewModel.CommitSetting(field.Key, isOn);
-
-                        // Переключаем активность дочерних карточек напрямую — это единственное,
-                        // что реально нужно при переключении тумблера экспандера.
-                        // UpdateVisibility и UpdatePreview здесь не вызываются намеренно:
-                        // — UpdateVisibility пересоздаёт всю динамическую схему энкодера и рекурсивно
-                        //   обходит визуальное дерево, хотя ни одно поле не зависит от ключа экспандера
-                        //   для VisibleIf / DisableConditions;
-                        // — UpdatePreview обновляет предпросмотр переименования файлов, к которому
-                        //   тумблер экспандера фильтров не имеет отношения.
-                        // IsHitTestVisible восстанавливаем обязательно: UpdateVisibility сбрасывает
-                        // его в false при выключенном тумблере, без этого включённые карточки
-                        // выглядят активными, но не реагируют на клики.
-                        foreach (var card in childCards)
-                        {
-                            card.IsEnabled = isOn;
-                            card.IsHitTestVisible = isOn;
-                            card.Opacity = 1.0;
-                        }
-
-                        // Тумблер намеренно не вызывает UpdateVisibility, поэтому сообщаем скрипту
-                        // об изменении отдельно: скрипты с фоновыми превью пересчитают своё состояние.
-                        _activeScript?.NotifySettingsChanged();
-                    };
-                }
-
-                foreach (var childField in field.ChildFields)
-                {
-                    var childInputControl = CreateSettingInputControl(childField, settingsGroup);
-
-                    var childCard = new SettingsCard
-                    {
-                        Header = childField.Label,
-                        Description = childField.Comment ?? string.Empty,
-                        IsEnabled = isExpanderOn,
-                        Padding = new Thickness(16, 12, 16, 12),
-                        Content = childInputControl
-                    };
-
-                    expander.Items.Add(childCard);
-                    childCards.Add(childCard);
-                    if (hasToggleSwitch)
-                    {
-                        _childFieldToParentExpanderKey[childField.Key] = field.Key;
-                    }
-                    _generatedElements.Add((childField, childCard));
-
-                    // В карточку группы дочерние элементы экспандера не добавляем: их видимостью
-                    // управляет сам экспандер, а принудительно выставленный Visible держал
-                    // карточку с одним заголовком даже когда все её поля были скрыты.
-                }
-
-                cardContentStack.Children.Add(expander);
-                _generatedElements.Add((field, expander));
-                groupVisual.Elements.Add(expander);
+                AddExpanderField(cardContentStack, groupVisual, field, settingsGroup);
                 continue;
             }
 
-            // Нативная строка параметра (метка слева, контрол справа)
-            var rowGrid = new Grid
-            {
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                VerticalAlignment = VerticalAlignment.Center
-            };
+            AddFieldRow(cardContentStack, groupVisual, field, settingsGroup);
+        }
 
-            bool isRenameField = field.Key == "LocalRenameSearch" || field.Key == "LocalRenameReplace";
+        if (title.Equals("Переименование", StringComparison.OrdinalIgnoreCase))
+        {
+            AddRenamePreview(cardContentStack);
+        }
 
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition
-            { Width = isRenameField ? GridLength.Auto : new GridLength(1, GridUnitType.Star) });
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition
-            { Width = isRenameField ? new GridLength(1, GridUnitType.Star) : GridLength.Auto });
+        _groups.Add(groupVisual);
+        return cardBorder;
+    }
 
-            var textStack = new StackPanel
-            {
-                Spacing = 2,
-                Margin = new Thickness(0, 0, 16, 0),
-                VerticalAlignment = VerticalAlignment.Center
-            };
+    /// <summary>
+    /// Создаёт рамку карточки группы с заголовком и возвращает её вертикальный контейнер.
+    /// </summary>
+    /// <param name="title">Заголовок карточки.</param>
+    /// <param name="cardContentStack">Контейнер, в который добавляются поля карточки.</param>
+    /// <returns>Рамка карточки группы.</returns>
+    private Border CreateGroupCardShell(string title, out StackPanel cardContentStack)
+    {
+        var cardBorder = new Border
+        {
+            Style = (Style)Application.Current.Resources["SettingsGroupCardBorderStyle"],
+            Padding = new Thickness(16),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Margin = new Thickness(0)
+        };
 
-            textStack.Children.Add(new TextBlock
+        cardContentStack = new StackPanel
+        {
+            Spacing = 16,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        cardBorder.Child = cardContentStack;
+
+        // Заголовок карточки
+        var cardTitle = new TextBlock
+        {
+            Text = title,
+            FontSize = 14,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Style = (Style)Application.Current.Resources["SettingsPrimaryTextBlockStyle"],
+            Margin = new Thickness(0, 0, 0, 4)
+        };
+        cardContentStack.Children.Add(cardTitle);
+
+        return cardBorder;
+    }
+
+    /// <summary>
+    /// Добавляет в карточку группы поле-флажок вместе с подписями и обработчиками изменения.
+    /// </summary>
+    /// <param name="cardContentStack">Контейнер карточки группы.</param>
+    /// <param name="groupVisual">Описание группы для управления видимостью.</param>
+    /// <param name="field">Поле настройки.</param>
+    /// <param name="settingsGroup">Группа настроек скрипта.</param>
+    private void AddCheckboxField(StackPanel cardContentStack, GroupVisual groupVisual, SettingField field, string settingsGroup)
+    {
+            var checkContent = new StackPanel { Spacing = 2 };
+
+            checkContent.Children.Add(new TextBlock
             {
                 Text = field.Label,
                 FontSize = 14,
                 Style = (Style)Application.Current.Resources["SettingsPrimaryTextBlockStyle"],
-                VerticalAlignment = VerticalAlignment.Center,
                 TextWrapping = TextWrapping.Wrap
             });
 
-            textStack.Children.Add(new TextBlock
+            checkContent.Children.Add(new TextBlock
             {
                 Tag = "FieldComment",
                 Text = field.Comment ?? string.Empty,
@@ -915,48 +1215,258 @@ public sealed partial class ScriptSettingsControl : UserControl
                 Visibility = string.IsNullOrEmpty(field.Comment) ? Visibility.Collapsed : Visibility.Visible
             });
 
-            Grid.SetColumn(textStack, 0);
-            rowGrid.Children.Add(textStack);
-
-            FrameworkElement? inputControl = CreateSettingInputControl(field, settingsGroup);
-
-            if (inputControl != null)
+            var checkBox = new CheckBox
             {
-                Grid.SetColumn(inputControl, 1);
-                rowGrid.Children.Add(inputControl);
-                cardContentStack.Children.Add(rowGrid);
-                _generatedElements.Add((field, rowGrid));
-                groupVisual.Elements.Add(rowGrid);
+                Content = checkContent,
+                IsChecked = _settingsManager.GetSetting(
+                    settingsGroup,
+                    field.Key,
+                    field.DefaultValue is bool b && b),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            checkBox.Checked += (s, e) =>
+            {
+                if (_isInternalCheckBoxUpdate) return;
+                ViewModel.CommitSetting(field.Key, true);
+                UpdateVisibility(settingsGroup);
+                if (BitrateAutoMode.IsAutoBitrateController(field.Key))
+                {
+                    RecalculateAutoBitrate(settingsGroup, field.Key);
+                }
+                else if (field.Key == "lossless")
+                {
+                    ApplyFastestPresetOnLossless();
+                }
+                UpdatePreview();
+            };
+
+            checkBox.Unchecked += async (s, e) =>
+            {
+                if (_isInternalCheckBoxUpdate) return;
+
+                if (field.RequiresWarning)
+                {
+                    var confirmed = await _dialogService.ShowConfirmationAsync(
+                        field.WarningTitle ?? "Предупреждение",
+                        field.WarningText ?? "Вы действительно хотите отключить этот параметр?",
+                        "Я понимаю",
+                        "Отмена");
+
+                    if (!confirmed)
+                    {
+                        _isInternalCheckBoxUpdate = true;
+                        checkBox.IsChecked = true;
+                        _isInternalCheckBoxUpdate = false;
+                        return;
+                    }
+                }
+
+                ViewModel.CommitSetting(field.Key, false);
+                UpdateVisibility(settingsGroup);
+
+                UpdatePreview();
+            };
+
+            cardContentStack.Children.Add(checkBox);
+            _generatedElements.Add((field, checkBox));
+            groupVisual.Elements.Add(checkBox);
+    }
+
+    /// <summary>
+    /// Добавляет в карточку группы экспандер с дочерними карточками полей и тумблером включения.
+    /// </summary>
+    /// <param name="cardContentStack">Контейнер карточки группы.</param>
+    /// <param name="groupVisual">Описание группы для управления видимостью.</param>
+    /// <param name="field">Поле настройки типа «экспандер».</param>
+    /// <param name="settingsGroup">Группа настроек скрипта.</param>
+    private void AddExpanderField(StackPanel cardContentStack, GroupVisual groupVisual, SettingField field, string settingsGroup)
+    {
+            var expander = new SettingsExpander
+            {
+                Header = field.Label,
+                Description = field.Comment ?? string.Empty,
+                IsExpanded = false,
+                Padding = new Thickness(16, 12, 16, 12),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Margin = new Thickness(0)
+            };
+
+            if (!string.IsNullOrEmpty(field.HeaderIconGlyph))
+            {
+                expander.HeaderIcon = new FontIcon { Glyph = field.HeaderIconGlyph };
             }
-        }
 
-        if (title.Equals("Переименование", StringComparison.OrdinalIgnoreCase))
+            bool hasToggleSwitch = field.HasToggleSwitch;
+            bool isExpanderOn = hasToggleSwitch
+                ? _settingsManager.GetSetting(settingsGroup, field.Key, field.DefaultValue is bool b && b)
+                : true;
+
+            var childCards = new List<SettingsCard>();
+
+            if (hasToggleSwitch)
+            {
+                var toggleSwitch = new ToggleSwitch
+                {
+                    OffContent = "Выкл",
+                    OnContent = "Вкл",
+                    IsOn = isExpanderOn,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+
+                expander.Content = toggleSwitch;
+
+                toggleSwitch.Toggled += (s, e) =>
+                {
+                    bool isOn = toggleSwitch.IsOn;
+                    ViewModel.CommitSetting(field.Key, isOn);
+
+                    // Переключаем активность дочерних карточек напрямую — это единственное,
+                    // что реально нужно при переключении тумблера экспандера.
+                    // UpdateVisibility и UpdatePreview здесь не вызываются намеренно:
+                    // — UpdateVisibility пересоздаёт всю динамическую схему энкодера и рекурсивно
+                    //   обходит визуальное дерево, хотя ни одно поле не зависит от ключа экспандера
+                    //   для VisibleIf / DisableConditions;
+                    // — UpdatePreview обновляет предпросмотр переименования файлов, к которому
+                    //   тумблер экспандера фильтров не имеет отношения.
+                    // IsHitTestVisible восстанавливаем обязательно: UpdateVisibility сбрасывает
+                    // его в false при выключенном тумблере, без этого включённые карточки
+                    // выглядят активными, но не реагируют на клики.
+                    foreach (var card in childCards)
+                    {
+                        card.IsEnabled = isOn;
+                        card.IsHitTestVisible = isOn;
+                        card.Opacity = 1.0;
+                    }
+
+                    // Тумблер намеренно не вызывает UpdateVisibility, поэтому сообщаем скрипту
+                    // об изменении отдельно: скрипты с фоновыми превью пересчитают своё состояние.
+                    _activeScript?.NotifySettingsChanged();
+                };
+            }
+
+            foreach (var childField in field.ChildFields)
+            {
+                var childInputControl = CreateSettingInputControl(childField, settingsGroup);
+
+                var childCard = new SettingsCard
+                {
+                    Header = childField.Label,
+                    Description = childField.Comment ?? string.Empty,
+                    IsEnabled = isExpanderOn,
+                    Padding = new Thickness(16, 12, 16, 12),
+                    Content = childInputControl
+                };
+
+                expander.Items.Add(childCard);
+                childCards.Add(childCard);
+                if (hasToggleSwitch)
+                {
+                    _childFieldToParentExpanderKey[childField.Key] = field.Key;
+                }
+                _generatedElements.Add((childField, childCard));
+
+                // В карточку группы дочерние элементы экспандера не добавляем: их видимостью
+                // управляет сам экспандер, а принудительно выставленный Visible держал
+                // карточку с одним заголовком даже когда все её поля были скрыты.
+            }
+
+            cardContentStack.Children.Add(expander);
+            _generatedElements.Add((field, expander));
+            groupVisual.Elements.Add(expander);
+    }
+
+    /// <summary>
+    /// Добавляет в карточку группы строку параметра: подпись с подсказкой слева, контрол ввода справа.
+    /// </summary>
+    /// <param name="cardContentStack">Контейнер карточки группы.</param>
+    /// <param name="groupVisual">Описание группы для управления видимостью.</param>
+    /// <param name="field">Поле настройки.</param>
+    /// <param name="settingsGroup">Группа настроек скрипта.</param>
+    private void AddFieldRow(StackPanel cardContentStack, GroupVisual groupVisual, SettingField field, string settingsGroup)
+    {
+        // Нативная строка параметра (метка слева, контрол справа)
+        var rowGrid = new Grid
         {
-            var separator = new MenuFlyoutSeparator { Margin = new Thickness(0, 8, 0, 8) };
-            cardContentStack.Children.Add(separator);
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Center
+        };
 
-            var previewTitle = new TextBlock
-            {
-                Text = "Предпросмотр переименования",
-                FontSize = 13,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                Style = (Style)Application.Current.Resources["SettingsPrimaryTextBlockStyle"],
-                Margin = new Thickness(0, 0, 0, 4)
-            };
-            cardContentStack.Children.Add(previewTitle);
+        bool isRenameField = field.Key == "LocalRenameSearch" || field.Key == "LocalRenameReplace";
 
-            _previewPanel = new StackPanel
-            {
-                Spacing = 6,
-                HorizontalAlignment = HorizontalAlignment.Stretch
-            };
-            cardContentStack.Children.Add(_previewPanel);
+        rowGrid.ColumnDefinitions.Add(new ColumnDefinition
+        { Width = isRenameField ? GridLength.Auto : new GridLength(1, GridUnitType.Star) });
+        rowGrid.ColumnDefinitions.Add(new ColumnDefinition
+        { Width = isRenameField ? new GridLength(1, GridUnitType.Star) : GridLength.Auto });
 
-            UpdatePreview();
+        var textStack = new StackPanel
+        {
+            Spacing = 2,
+            Margin = new Thickness(0, 0, 16, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
+        textStack.Children.Add(new TextBlock
+        {
+            Text = field.Label,
+            FontSize = 14,
+            Style = (Style)Application.Current.Resources["SettingsPrimaryTextBlockStyle"],
+            VerticalAlignment = VerticalAlignment.Center,
+            TextWrapping = TextWrapping.Wrap
+        });
+
+        textStack.Children.Add(new TextBlock
+        {
+            Tag = "FieldComment",
+            Text = field.Comment ?? string.Empty,
+            FontSize = 12,
+            Style = (Style)Application.Current.Resources["SettingsSecondaryTextBlockStyle"],
+            TextWrapping = TextWrapping.Wrap,
+            Visibility = string.IsNullOrEmpty(field.Comment) ? Visibility.Collapsed : Visibility.Visible
+        });
+
+        Grid.SetColumn(textStack, 0);
+        rowGrid.Children.Add(textStack);
+
+        FrameworkElement? inputControl = CreateSettingInputControl(field, settingsGroup);
+
+        if (inputControl != null)
+        {
+            Grid.SetColumn(inputControl, 1);
+            rowGrid.Children.Add(inputControl);
+            cardContentStack.Children.Add(rowGrid);
+            _generatedElements.Add((field, rowGrid));
+            groupVisual.Elements.Add(rowGrid);
         }
+    }
 
-        _groups.Add(groupVisual);
-        return cardBorder;
+    /// <summary>
+    /// Добавляет в карточку «Переименование» разделитель, заголовок и панель предпросмотра имён файлов.
+    /// </summary>
+    /// <param name="cardContentStack">Контейнер карточки группы.</param>
+    private void AddRenamePreview(StackPanel cardContentStack)
+    {
+        var separator = new MenuFlyoutSeparator { Margin = new Thickness(0, 8, 0, 8) };
+        cardContentStack.Children.Add(separator);
+
+        var previewTitle = new TextBlock
+        {
+            Text = "Предпросмотр переименования",
+            FontSize = 13,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Style = (Style)Application.Current.Resources["SettingsPrimaryTextBlockStyle"],
+            Margin = new Thickness(0, 0, 0, 4)
+        };
+        cardContentStack.Children.Add(previewTitle);
+
+        _previewPanel = new StackPanel
+        {
+            Spacing = 6,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        cardContentStack.Children.Add(_previewPanel);
+
+        UpdatePreview();
     }
 
     /// <summary>
@@ -1167,7 +1677,7 @@ public sealed partial class ScriptSettingsControl : UserControl
                         UpdateVisibility(settingsGroup);
                         if (field.Key == "encoder" && _settingsManager.GetSetting(settingsGroup, "lossless", false))
                         {
-                            ApplyFastestPresetOnLossless(settingsGroup);
+                            ApplyFastestPresetOnLossless();
                         }
 
                         UpdatePreview();
@@ -1215,187 +1725,360 @@ public sealed partial class ScriptSettingsControl : UserControl
     private void UpdateVisibility(string settingsGroup)
     {
         // 0. Динамическое обновление вариантов ComboBox, подсказок (Comment) и диапазонов от активного контекста энкодера
-        if (_activeScript != null)
+        if (RefreshDynamicSchema(settingsGroup))
         {
-            var currentSettings = new Dictionary<string, object>();
+            return;
+        }
+
+        // 1. Обновляем видимость отдельных элементов настроек
+        ApplyElementVisibility(settingsGroup);
+
+        // 1.5. Обработка отключения (DisableConditions) и вложенности в экспандер
+        ApplyElementEnabledState(settingsGroup);
+
+        // 2. Обновляем видимость целых групп настроек (StackPanel) и карточек
+        ApplyGroupVisibility();
+
+        // 3. Сообщаем активному скрипту об изменении настроек, чтобы скрипты
+        // с фоновыми превью (бейджи разрешений) пересчитали своё состояние.
+        // Метод скрипта отвечает за подавление дребезга; базовая реализация — пустая.
+        _activeScript?.NotifySettingsChanged();
+    }
+
+    /// <summary>
+    /// Освежает динамическую схему настроек активного скрипта: при смене состава ключей
+    /// пересобирает дерево, иначе обновляет подсказки, варианты ComboBox и диапазоны NumberBox.
+    /// </summary>
+    /// <param name="settingsGroup">Группа настроек скрипта.</param>
+    /// <returns>true, если дерево пересобрано, — тогда обновлять видимость в этом проходе не нужно.</returns>
+    private bool RefreshDynamicSchema(string settingsGroup)
+    {
+        if (_activeScript == null)
+        {
+            return false;
+        }
+
+        var currentSettings = new Dictionary<string, object>();
+        foreach (var item in _generatedElements)
+        {
+            currentSettings[item.Field.Key] = _settingsManager.GetSetting(settingsGroup, item.Field.Key, item.Field.DefaultValue ?? string.Empty);
+        }
+        var dynamicSchema = _activeScript.GetFullSettingsSchema(currentSettings);
+
+        // Состав схемы изменился (смена кодека cpu_codec / nvenc_codec): чинить варианты
+        // существующих контролов бессмысленно — нужны другие поля. Перестраиваем дерево
+        // целиком; сохранённые значения подтянутся из SettingsManager, вкладка — из истории.
+        if (!_isSchemaRebuilding
+            && dynamicSchema != null
+            && !SettingsSchemaComparer.HasSameKeys(
+                dynamicSchema,
+                _elementsByKey.Keys))
+        {
+            _isSchemaRebuilding = true;
+            try
+            {
+                BuildSettingsUi(_activeScript);
+            }
+            finally
+            {
+                _isSchemaRebuilding = false;
+            }
+            return true;
+        }
+
+        if (dynamicSchema != null)
+        {
+            // Индекс динамической схемы строится один раз на проход: сравнение с ключом
+            // каждого поля раньше было линейным поиском FirstOrDefault. При дублях ключей
+            // сохраняется первый элемент — как возвращал FirstOrDefault.
+            var dynamicFieldsByKey = new Dictionary<string, SettingField>(StringComparer.Ordinal);
+            foreach (var dynamicField in dynamicSchema)
+            {
+                dynamicFieldsByKey.TryAdd(dynamicField.Key, dynamicField);
+            }
+
             foreach (var item in _generatedElements)
             {
-                currentSettings[item.Field.Key] = _settingsManager.GetSetting(settingsGroup, item.Field.Key, item.Field.DefaultValue ?? string.Empty);
-            }
-            var dynamicSchema = _activeScript.GetFullSettingsSchema(currentSettings);
-
-            // Состав схемы изменился (смена кодека cpu_codec / nvenc_codec): чинить варианты
-            // существующих контролов бессмысленно — нужны другие поля. Перестраиваем дерево
-            // целиком; сохранённые значения подтянутся из SettingsManager, вкладка — из истории.
-            if (!_isSchemaRebuilding
-                && dynamicSchema != null
-                && !SettingsSchemaComparer.HasSameKeys(
-                    dynamicSchema,
-                    _generatedElements.Select(item => item.Field.Key)))
-            {
-                _isSchemaRebuilding = true;
-                try
+                if (dynamicFieldsByKey.TryGetValue(item.Field.Key, out SettingField? dynamicField)
+                    && item.Element is FrameworkElement container)
                 {
-                    BuildSettingsUi(_activeScript);
-                }
-                finally
-                {
-                    _isSchemaRebuilding = false;
-                }
-                return;
-            }
-            if (dynamicSchema != null)
-            {
-                foreach (var item in _generatedElements)
-                {
-                    var dynamicField = dynamicSchema.FirstOrDefault(f => f.Key == item.Field.Key);
-                    if (dynamicField != null)
-                    {
-                        if (item.Element is FrameworkElement container)
-                        {
-                            // А. Динамическое обновление текста подсказки (Comment)
-                            var commentBlock = FindChildElement<TextBlock>(container, tb => (string)tb.Tag == "FieldComment");
-                            if (commentBlock != null)
-                            {
-                                commentBlock.Text = dynamicField.Comment ?? string.Empty;
-                                commentBlock.Visibility = string.IsNullOrEmpty(dynamicField.Comment) ? Visibility.Collapsed : Visibility.Visible;
-                            }
-                            else if (container is SettingsCard sc)
-                            {
-                                sc.Header = dynamicField.Label;
-                                sc.Description = dynamicField.Comment ?? string.Empty;
-                            }
-                            else if (container is SettingsExpander se)
-                            {
-                                se.Header = dynamicField.Label;
-                                se.Description = dynamicField.Comment ?? string.Empty;
-                            }
-
-                            // Б. Динамическое обновление вариантов ComboBox
-                            if (dynamicField.Type == SettingType.Combo && dynamicField.Options != null && dynamicField.Options.Count > 0)
-                            {
-                                var combo = FindChildElement<ComboBox>(container);
-                                if (combo != null)
-                                {
-                                    var currentItems = combo.Items.Cast<object>().Select(o => o.ToString() ?? "").ToList();
-                                    if (!currentItems.SequenceEqual(dynamicField.Options))
-                                    {
-                                        string currSelected = combo.SelectedItem?.ToString() ?? "";
-                                        string savedValue = _settingsManager.GetSetting(settingsGroup, dynamicField.Key, currSelected);
-                                        combo.Items.Clear();
-                                        foreach (var opt in dynamicField.Options)
-                                        {
-                                            combo.Items.Add(opt);
-                                        }
-
-                                        if (dynamicField.Options.Contains(savedValue, StringComparer.OrdinalIgnoreCase))
-                                        {
-                                            combo.SelectedItem = dynamicField.Options.First(o => o.Equals(savedValue, StringComparison.OrdinalIgnoreCase));
-                                        }
-                                        else if (dynamicField.Options.Contains(currSelected, StringComparer.OrdinalIgnoreCase))
-                                        {
-                                            combo.SelectedItem = dynamicField.Options.First(o => o.Equals(currSelected, StringComparison.OrdinalIgnoreCase));
-                                        }
-                                        else
-                                        {
-                                            string defVal = dynamicField.DefaultValue?.ToString() ?? "";
-                                            string matchedDef = dynamicField.Options.FirstOrDefault(o => o.Equals(defVal, StringComparison.OrdinalIgnoreCase))
-                                                ?? dynamicField.Options.FirstOrDefault() ?? "";
-                                            combo.SelectedItem = matchedDef;
-                                            // Не перезаписываем _settingsManager принудительно, чтобы сохранить выбор пользователя,
-                                            // если нужный элемент временно недоступен или список динамически перестраивается.
-                                        }
-                                    }
-                                }
-                            }
-                            // В. Динамическое обновление диапазонов NumberBox (Minimum / Maximum)
-                            else if (dynamicField.Type == SettingType.Int || dynamicField.Type == SettingType.Float)
-                            {
-                                var numberBox = FindChildElement<NumberBox>(container);
-                                if (numberBox != null)
-                                {
-                                    if (dynamicField.Minimum.HasValue) numberBox.Minimum = dynamicField.Minimum.Value;
-                                    if (dynamicField.Maximum.HasValue) numberBox.Maximum = dynamicField.Maximum.Value;
-                                }
-                            }
-                        }
-                    }
+                    UpdateDynamicFieldVisuals(container, dynamicField, settingsGroup);
                 }
             }
         }
 
-        // 1. Обновляем видимость отдельных элементов настроек
+        return false;
+    }
+
+    /// <summary>
+    /// Обновляет у контрола поля динамические подсказку, варианты ComboBox и диапазон NumberBox.
+    /// </summary>
+    /// <param name="container">Контейнер контрола поля.</param>
+    /// <param name="dynamicField">Актуальное описание поля из динамической схемы.</param>
+    /// <param name="settingsGroup">Группа настроек скрипта.</param>
+    private void UpdateDynamicFieldVisuals(FrameworkElement container, SettingField dynamicField, string settingsGroup)
+    {
+        DynamicFieldTargets targets = GetDynamicFieldTargets(container);
+
+        // А. Динамическое обновление текста подсказки (Comment)
+        TextBlock? commentBlock = targets.Comment;
+        if (commentBlock != null)
+        {
+            commentBlock.Text = dynamicField.Comment ?? string.Empty;
+            commentBlock.Visibility = string.IsNullOrEmpty(dynamicField.Comment) ? Visibility.Collapsed : Visibility.Visible;
+        }
+        else if (container is SettingsCard sc)
+        {
+            sc.Header = dynamicField.Label;
+            sc.Description = dynamicField.Comment ?? string.Empty;
+        }
+        else if (container is SettingsExpander se)
+        {
+            se.Header = dynamicField.Label;
+            se.Description = dynamicField.Comment ?? string.Empty;
+        }
+
+        // Б. Динамическое обновление вариантов ComboBox
+        if (dynamicField.Type == SettingType.Combo && dynamicField.Options != null && dynamicField.Options.Count > 0)
+        {
+            ComboBox? combo = GetDynamicCombo(container, targets);
+            if (combo != null)
+            {
+                UpdateDynamicComboOptions(combo, dynamicField, settingsGroup);
+            }
+        }
+        // В. Динамическое обновление диапазонов NumberBox (Minimum / Maximum)
+        else if (dynamicField.Type == SettingType.Int || dynamicField.Type == SettingType.Float)
+        {
+            NumberBox? numberBox = GetDynamicNumberBox(container, targets);
+            if (numberBox != null)
+            {
+                if (dynamicField.Minimum.HasValue) numberBox.Minimum = dynamicField.Minimum.Value;
+                if (dynamicField.Maximum.HasValue) numberBox.Maximum = dynamicField.Maximum.Value;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Возвращает кэш дочерних контролов контейнера, при первом обращении находя подсказку
+    /// тем же обходом визуального дерева, что и раньше. Обходы создают COM-обёртки WinRT,
+    /// поэтому повторно для того же контейнера они не выполняются до пересборки дерева.
+    /// </summary>
+    /// <param name="container">Контейнер контрола поля.</param>
+    private DynamicFieldTargets GetDynamicFieldTargets(FrameworkElement container)
+    {
+        if (_dynamicFieldTargetsCache.TryGetValue(container, out DynamicFieldTargets? cached) && cached.Resolved)
+        {
+            return cached;
+        }
+
+        var targets = new DynamicFieldTargets
+        {
+            Comment = FindChildElement<TextBlock>(container, static tb => (string)tb.Tag == "FieldComment"),
+            Resolved = true
+        };
+        _dynamicFieldTargetsCache[container] = targets;
+        return targets;
+    }
+
+    /// <summary>
+    /// Возвращает ComboBox контейнера, выполняя обход дерева только при первом обращении.
+    /// </summary>
+    /// <param name="container">Контейнер контрола поля.</param>
+    /// <param name="targets">Кэш дочерних контролов контейнера.</param>
+    private static ComboBox? GetDynamicCombo(FrameworkElement container, DynamicFieldTargets targets)
+    {
+        if (!targets.ComboResolved)
+        {
+            targets.Combo = FindChildElement<ComboBox>(container);
+            targets.ComboResolved = true;
+        }
+
+        return targets.Combo;
+    }
+
+    /// <summary>
+    /// Возвращает NumberBox контейнера, выполняя обход дерева только при первом обращении.
+    /// </summary>
+    /// <param name="container">Контейнер контрола поля.</param>
+    /// <param name="targets">Кэш дочерних контролов контейнера.</param>
+    private static NumberBox? GetDynamicNumberBox(FrameworkElement container, DynamicFieldTargets targets)
+    {
+        if (!targets.NumberBoxResolved)
+        {
+            targets.NumberBox = FindChildElement<NumberBox>(container);
+            targets.NumberBoxResolved = true;
+        }
+
+        return targets.NumberBox;
+    }
+
+    /// <summary>
+    /// Перестраивает варианты ComboBox поля, сохраняя выбор пользователя или значение по умолчанию.
+    /// </summary>
+    /// <param name="combo">Контрол выбора поля.</param>
+    /// <param name="dynamicField">Актуальное описание поля из динамической схемы.</param>
+    /// <param name="settingsGroup">Группа настроек скрипта.</param>
+    private void UpdateDynamicComboOptions(ComboBox combo, SettingField dynamicField, string settingsGroup)
+    {
+        // Сверяем текущие варианты с динамическими без промежуточных LINQ-списков:
+        // обновление выполняется на каждое изменение настроек для каждого поля-списка.
+        bool sameOptions = combo.Items.Count == dynamicField.Options.Count;
+        if (sameOptions)
+        {
+            int index = 0;
+            foreach (object item in combo.Items)
+            {
+                string currentText = item?.ToString() ?? string.Empty;
+                if (!string.Equals(currentText, dynamicField.Options[index], StringComparison.Ordinal))
+                {
+                    sameOptions = false;
+                    break;
+                }
+
+                index++;
+            }
+        }
+
+        if (!sameOptions)
+        {
+            string currSelected = combo.SelectedItem?.ToString() ?? "";
+            string savedValue = _settingsManager.GetSetting(settingsGroup, dynamicField.Key, currSelected);
+            combo.Items.Clear();
+            foreach (var opt in dynamicField.Options)
+            {
+                combo.Items.Add(opt);
+            }
+
+            if (dynamicField.Options.Contains(savedValue, StringComparer.OrdinalIgnoreCase))
+            {
+                combo.SelectedItem = dynamicField.Options.First(o => o.Equals(savedValue, StringComparison.OrdinalIgnoreCase));
+            }
+            else if (dynamicField.Options.Contains(currSelected, StringComparer.OrdinalIgnoreCase))
+            {
+                combo.SelectedItem = dynamicField.Options.First(o => o.Equals(currSelected, StringComparison.OrdinalIgnoreCase));
+            }
+            else
+            {
+                string defVal = dynamicField.DefaultValue?.ToString() ?? "";
+                string matchedDef = dynamicField.Options.FirstOrDefault(o => o.Equals(defVal, StringComparison.OrdinalIgnoreCase))
+                    ?? dynamicField.Options.FirstOrDefault() ?? "";
+                combo.SelectedItem = matchedDef;
+                // Не перезаписываем _settingsManager принудительно, чтобы сохранить выбор пользователя,
+                // если нужный элемент временно недоступен или список динамически перестраивается.
+            }
+        }
+    }
+
+    /// <summary>
+    /// Выставляет видимость каждого сгенерированного элемента по условиям VisibleIf его поля.
+    /// </summary>
+    /// <param name="settingsGroup">Группа настроек скрипта.</param>
+    private void ApplyElementVisibility(string settingsGroup)
+    {
         foreach (var item in _generatedElements)
         {
-            if (item.Field.VisibilityConditions != null && item.Field.VisibilityConditions.Count > 0)
+            item.Element.Visibility = IsElementVisible(item.Field, settingsGroup) ? Visibility.Visible : Visibility.Collapsed;
+        }
+    }
+
+    /// <summary>
+    /// Проверяет, должно ли поле быть видимым при текущих значениях настроек.
+    /// </summary>
+    /// <param name="field">Поле настройки.</param>
+    /// <param name="settingsGroup">Группа настроек скрипта.</param>
+    /// <returns>true, если поле видимо.</returns>
+    private bool IsElementVisible(SettingField field, string settingsGroup)
+    {
+        if (field.VisibilityConditions != null && field.VisibilityConditions.Count > 0)
+        {
+            bool isCondVisible = true;
+            foreach (var cond in field.VisibilityConditions)
             {
-                bool isCondVisible = true;
-                foreach (var cond in item.Field.VisibilityConditions)
+                object? targetDefVal = GetFieldDefaultValueByKey(cond.Key);
+                string condValue = _settingsManager.GetSetting(
+                    settingsGroup,
+                    cond.Key,
+                    targetDefVal?.ToString() ?? string.Empty);
+
+                bool matches = false;
+                foreach (var val in cond.Values)
                 {
-                    object? targetDefVal = _generatedElements.FirstOrDefault(x => x.Field.Key == cond.Key).Field?.DefaultValue;
-                    string condValue = _settingsManager.GetSetting(
-                        settingsGroup,
-                        cond.Key,
-                        targetDefVal?.ToString() ?? string.Empty);
-
-                    bool matches = false;
-                    foreach (var val in cond.Values)
+                    if (val.Equals(condValue, StringComparison.OrdinalIgnoreCase))
                     {
-                        if (val.Equals(condValue, StringComparison.OrdinalIgnoreCase))
-                        {
-                            matches = true;
-                            break;
-                        }
-                    }
-
-                    if (cond.Negate)
-                    {
-                        matches = !matches;
-                    }
-
-                    if (!matches)
-                    {
-                        isCondVisible = false;
+                        matches = true;
                         break;
                     }
                 }
 
-                item.Element.Visibility = isCondVisible ? Visibility.Visible : Visibility.Collapsed;
-                continue;
-            }
-
-            if (string.IsNullOrEmpty(item.Field.VisibleIfKey) || item.Field.VisibleIfValues == null)
-            {
-                item.Element.Visibility = Visibility.Visible;
-                continue;
-            }
-
-            object? visibleIfDefVal = _generatedElements.FirstOrDefault(x => x.Field.Key == item.Field.VisibleIfKey).Field?.DefaultValue;
-            string controlValue = _settingsManager.GetSetting(
-                settingsGroup,
-                item.Field.VisibleIfKey,
-                visibleIfDefVal?.ToString() ?? string.Empty);
-
-            bool isVisible = false;
-            foreach (var val in item.Field.VisibleIfValues)
-            {
-                if (val.Equals(controlValue, StringComparison.OrdinalIgnoreCase))
+                if (cond.Negate)
                 {
-                    isVisible = true;
+                    matches = !matches;
+                }
+
+                if (!matches)
+                {
+                    isCondVisible = false;
                     break;
                 }
             }
-
-            item.Element.Visibility = isVisible ? Visibility.Visible : Visibility.Collapsed;
+            return isCondVisible;
         }
 
-        // 1.5. Обработка отключения (DisableConditions) и вложенности в экспандер
+        if (string.IsNullOrEmpty(field.VisibleIfKey) || field.VisibleIfValues == null)
+        {
+            return true;
+        }
+
+        object? visibleIfDefVal = GetFieldDefaultValueByKey(field.VisibleIfKey);
+        string controlValue = _settingsManager.GetSetting(
+            settingsGroup,
+            field.VisibleIfKey,
+            visibleIfDefVal?.ToString() ?? string.Empty);
+
+        bool isVisible = false;
+        foreach (var val in field.VisibleIfValues)
+        {
+            if (val.Equals(controlValue, StringComparison.OrdinalIgnoreCase))
+            {
+                isVisible = true;
+                break;
+            }
+        }
+
+        return isVisible;
+    }
+
+    /// <summary>
+    /// Выставляет активность элементов по условиям DisableConditions и тумблеру родительского экспандера.
+    /// </summary>
+    /// <param name="settingsGroup">Группа настроек скрипта.</param>
+    private void ApplyElementEnabledState(string settingsGroup)
+    {
+        // Условия отключения читают значение и видимость управляющего поля по ключу:
+        // индекс делает это за O(1), без линейного поиска по списку элементов на каждое поле.
+        string GetCondValue(string key)
+        {
+            object? targetDefVal = GetFieldDefaultValueByKey(key);
+            return _settingsManager.GetSetting(
+                settingsGroup,
+                key,
+                targetDefVal?.ToString() ?? string.Empty);
+        }
+
+        bool IsControllerVisible(string key)
+        {
+            (SettingField Field, FrameworkElement Element) controller = FindElementByKey(key);
+            // Неизвестный ключ трактуем как видимый, сохраняя прежнее поведение оценки по значению.
+            return controller.Element == null || controller.Element.Visibility == Visibility.Visible;
+        }
+
         foreach (var item in _generatedElements)
         {
             bool isParentExpanderOn = true;
             if (_childFieldToParentExpanderKey.TryGetValue(item.Field.Key, out string? parentExpanderKey))
             {
-                object? parentDefVal = _generatedElements.FirstOrDefault(x => x.Field.Key == parentExpanderKey).Field?.DefaultValue;
+                object? parentDefVal = GetFieldDefaultValueByKey(parentExpanderKey);
                 isParentExpanderOn = _settingsManager.GetSetting(
                     settingsGroup,
                     parentExpanderKey,
@@ -1406,65 +2089,52 @@ public sealed partial class ScriptSettingsControl : UserControl
             {
                 // Универсальная оценка через SettingConditionEvaluator: условия, ссылающиеся
                 // на скрытый управляющий параметр (настройка невыбранного энкодера), игнорируются.
-                string GetCondValue(string key)
-                {
-                    object? targetDefVal = _generatedElements.FirstOrDefault(x => x.Field.Key == key).Field?.DefaultValue;
-                    return _settingsManager.GetSetting(
-                        settingsGroup,
-                        key,
-                        targetDefVal?.ToString() ?? string.Empty);
-                }
-
-                bool IsControllerVisible(string key)
-                {
-                    var controller = _generatedElements.FirstOrDefault(x => x.Field.Key == key);
-                    // Неизвестный ключ трактуем как видимый, сохраняя прежнее поведение оценки по значению.
-                    return controller.Element == null || controller.Element.Visibility == Visibility.Visible;
-                }
-
                 bool isDisabled = SettingConditionEvaluator.IsDisabled(item.Field, GetCondValue, IsControllerVisible);
 
-                bool effectiveEnabled = !isDisabled && isParentExpanderOn;
-                if (item.Element is Control ctrl)
-                {
-                    ctrl.IsEnabled = effectiveEnabled;
-                    // Для нативных Control (включая SettingsCard) WinUI 3 сам управляет визуальным
-                    // состоянием Disabled. Сбрасываем Opacity в 1.0, чтобы исключить наложение двойной прозрачности.
-                    ctrl.Opacity = 1.0;
-                }
-                else if (item.Element is Grid grid)
-                {
-                    foreach (var child in grid.Children.OfType<Control>())
-                    {
-                        child.IsEnabled = effectiveEnabled;
-                        child.Opacity = 1.0;
-                    }
-                    grid.Opacity = effectiveEnabled ? 1.0 : 0.5;
-                }
-                item.Element.IsHitTestVisible = effectiveEnabled;
+                ApplyEnabledState(item.Element, !isDisabled && isParentExpanderOn);
             }
             else
             {
-                bool effectiveEnabled = isParentExpanderOn;
-                if (item.Element is Control ctrl)
-                {
-                    ctrl.IsEnabled = effectiveEnabled;
-                    ctrl.Opacity = 1.0;
-                }
-                else if (item.Element is Grid grid)
-                {
-                    foreach (var child in grid.Children.OfType<Control>())
-                    {
-                        child.IsEnabled = effectiveEnabled;
-                        child.Opacity = 1.0;
-                    }
-                    grid.Opacity = effectiveEnabled ? 1.0 : 0.5;
-                }
-                item.Element.IsHitTestVisible = effectiveEnabled;
+                ApplyEnabledState(item.Element, isParentExpanderOn);
             }
         }
+    }
 
-        // 2. Обновляем видимость целых групп настроек (StackPanel) и карточек
+    /// <summary>
+    /// Включает или выключает элемент с сохранением прозрачности содержимого.
+    /// </summary>
+    /// <param name="element">Элемент поля настройки.</param>
+    /// <param name="enabled">Признак активности.</param>
+    private static void ApplyEnabledState(FrameworkElement element, bool enabled)
+    {
+        if (element is Control ctrl)
+        {
+            ctrl.IsEnabled = enabled;
+            // Для нативных Control (включая SettingsCard) WinUI 3 сам управляет визуальным
+            // состоянием Disabled. Сбрасываем Opacity в 1.0, чтобы исключить наложение двойной прозрачности.
+            ctrl.Opacity = 1.0;
+        }
+        else if (element is Grid grid)
+        {
+            foreach (var child in grid.Children)
+            {
+                if (child is Control childControl)
+                {
+                    childControl.IsEnabled = enabled;
+                    childControl.Opacity = 1.0;
+                }
+            }
+
+            grid.Opacity = enabled ? 1.0 : 0.5;
+        }
+        element.IsHitTestVisible = enabled;
+    }
+
+    /// <summary>
+    /// Прячет группы настроек и их карточки, если внутри не осталось видимых элементов.
+    /// </summary>
+    private void ApplyGroupVisibility()
+    {
         foreach (var group in _groups)
         {
             bool hasVisibleElements = group.Elements.Any(e => e.Visibility == Visibility.Visible);
@@ -1479,11 +2149,6 @@ public sealed partial class ScriptSettingsControl : UserControl
                 group.CardBorder.Visibility = hasVisibleElements ? Visibility.Visible : Visibility.Collapsed;
             }
         }
-
-        // 3. Сообщаем активному скрипту об изменении настроек, чтобы скрипты
-        // с фоновыми превью (бейджи разрешений) пересчитали своё состояние.
-        // Метод скрипта отвечает за подавление дребезга; базовая реализация — пустая.
-        _activeScript?.NotifySettingsChanged();
     }
 
     /// <summary>
@@ -1975,7 +2640,7 @@ public sealed partial class ScriptSettingsControl : UserControl
                 else if (key.Equals(BitrateAutoMode.MaxBitrateKey(prefix), StringComparison.OrdinalIgnoreCase))
                 {
                     int bufSize = newValue * 2;
-                    UpdateIntSettingAndUI(settingsGroup, BitrateAutoMode.BufsizeKey(prefix), bufSize);
+                    UpdateIntSettingAndUI(BitrateAutoMode.BufsizeKey(prefix), bufSize);
                 }
             }
         }
@@ -1994,18 +2659,18 @@ public sealed partial class ScriptSettingsControl : UserControl
         int vBr = targetBitrate ?? _settingsManager.GetSetting(settingsGroup, BitrateAutoMode.TargetBitrateKey(prefix), 4000);
         var (minBr, maxBr, bufSize) = BitrateAutoMode.ComputeBounds(vBr);
 
-        UpdateIntSettingAndUI(settingsGroup, BitrateAutoMode.MinBitrateKey(prefix), minBr);
-        UpdateIntSettingAndUI(settingsGroup, BitrateAutoMode.MaxBitrateKey(prefix), maxBr);
-        UpdateIntSettingAndUI(settingsGroup, BitrateAutoMode.BufsizeKey(prefix), bufSize);
+        UpdateIntSettingAndUI(BitrateAutoMode.MinBitrateKey(prefix), minBr);
+        UpdateIntSettingAndUI(BitrateAutoMode.MaxBitrateKey(prefix), maxBr);
+        UpdateIntSettingAndUI(BitrateAutoMode.BufsizeKey(prefix), bufSize);
     }
 
-    private void ApplyFastestPresetOnLossless(string settingsGroup)
+    private void ApplyFastestPresetOnLossless()
     {
         var presetsToSync = new[] { ("nvenc_preset", "p1"), ("x265_preset", "ultrafast"), ("x264_preset", "ultrafast") };
         foreach (var (key, fastest) in presetsToSync)
         {
             bool uiSynced = false;
-            var targetItem = _generatedElements.FirstOrDefault(x => x.Field.Key == key);
+            (SettingField Field, FrameworkElement Element) targetItem = FindElementByKey(key);
             if (targetItem.Element != null)
             {
                 ComboBox? combo = FindChildElement<ComboBox>(targetItem.Element);
@@ -2045,7 +2710,7 @@ public sealed partial class ScriptSettingsControl : UserControl
         }
 
         ViewModel.CommitSetting("lossless", false);
-        var losslessItem = _generatedElements.FirstOrDefault(x => x.Field.Key == "lossless");
+        var losslessItem = FindElementByKey("lossless");
         if (losslessItem.Element == null)
         {
             return;
@@ -2071,11 +2736,11 @@ public sealed partial class ScriptSettingsControl : UserControl
         }
     }
 
-    private void UpdateIntSettingAndUI(string settingsGroup, string key, int value)
+    private void UpdateIntSettingAndUI(string key, int value)
     {
         ViewModel.CommitSetting(key, value);
 
-        var targetItem = _generatedElements.FirstOrDefault(x => x.Field.Key == key);
+        var targetItem = FindElementByKey(key);
         if (targetItem.Element != null)
         {
             NumberBox? numBox = targetItem.Element as NumberBox;
@@ -2712,6 +3377,68 @@ public sealed partial class ScriptSettingsControl : UserControl
         }
 
         _previewPanel.Children.Add(previewStack);
+    }
+
+    private static List<T> FindChildElements<T>(DependencyObject? parent, Func<T, bool>? predicate = null)
+        where T : DependencyObject
+    {
+        var found = new List<T>();
+        CollectChildElements(parent, predicate, found);
+        return found;
+    }
+
+    private static void CollectChildElements<T>(DependencyObject? parent, Func<T, bool>? predicate, List<T> found)
+        where T : DependencyObject
+    {
+        if (parent is null)
+        {
+            return;
+        }
+
+        if (parent is Panel panel)
+        {
+            foreach (DependencyObject child in panel.Children)
+            {
+                if (child is T typed && (predicate is null || predicate(typed)))
+                {
+                    found.Add(typed);
+                }
+
+                CollectChildElements(child, predicate, found);
+            }
+
+            return;
+        }
+
+        if (parent is ContentControl contentControl && contentControl.Content is DependencyObject content)
+        {
+            if (content is T typedContent && (predicate is null || predicate(typedContent)))
+            {
+                found.Add(typedContent);
+            }
+
+            CollectChildElements(content, predicate, found);
+            return;
+        }
+
+        try
+        {
+            int count = VisualTreeHelper.GetChildrenCount(parent);
+            for (int i = 0; i < count; i++)
+            {
+                DependencyObject child = VisualTreeHelper.GetChild(parent, i);
+                if (child is T typed && (predicate is null || predicate(typed)))
+                {
+                    found.Add(typed);
+                }
+
+                CollectChildElements(child, predicate, found);
+            }
+        }
+        catch (Exception)
+        {
+            // Дерево изменилось во время обхода: возвращаем уже найденное.
+        }
     }
 
     private static T? FindChildElement<T>(DependencyObject parent, Func<T, bool>? predicate = null) where T : DependencyObject

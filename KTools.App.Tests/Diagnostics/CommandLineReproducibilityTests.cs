@@ -1,9 +1,7 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
 using FluentAssertions;
+
 using KTools_App.Diagnostics;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace KTools_App.Tests.Diagnostics;
 

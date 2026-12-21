@@ -1,6 +1,6 @@
 // -*- coding: utf-8 -*-
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using FluentAssertions;
+
 using KTools_App.Core;
 
 namespace KTools_App.Tests.Core;
@@ -56,7 +56,7 @@ public class MuxGroupMatcherTests
     [TestMethod]
     public void FindBestVideoStem_ExactBeatsPrefix_ReturnsExact()
     {
-        string? best = MuxGroupMatcher.FindBestVideoStem(["video", "videoext"], "video");
+        string? best = MuxGroupMatcher.FindBestVideoStem(new[] { "video", "videoext" }, "video");
         best.Should().Be("video");
     }
 
@@ -66,7 +66,7 @@ public class MuxGroupMatcherTests
     [TestMethod]
     public void FindBestVideoStem_LongestPrefixWins_ReturnsLongest()
     {
-        string? best = MuxGroupMatcher.FindBestVideoStem(["s01", "s01e01"], "s01e01.en");
+        string? best = MuxGroupMatcher.FindBestVideoStem(new[] { "s01", "s01e01" }, "s01e01.en");
         best.Should().Be("s01e01");
     }
 
@@ -76,7 +76,7 @@ public class MuxGroupMatcherTests
     [TestMethod]
     public void FindBestVideoStem_NoMatch_ReturnsNull()
     {
-        string? best = MuxGroupMatcher.FindBestVideoStem(["s01e01"], "s01e02.en");
+        string? best = MuxGroupMatcher.FindBestVideoStem(new[] { "s01e01" }, "s01e02.en");
         best.Should().BeNull();
     }
 }

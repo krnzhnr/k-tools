@@ -1,11 +1,7 @@
 ﻿// -*- coding: utf-8 -*-
-using System;
-using System.Numerics;
-using System.Threading;
-using System.Threading.Tasks;
-
 using KTools_App.Services.Contracts;
 
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Graphics.Canvas.UI.Xaml;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
@@ -40,6 +36,10 @@ public sealed partial class AudioSyncWindow : Window
     private double _userShiftMs = 0.0;
     private const double AacPrimingDelayMs = 21.333333333333332; // 1024 / 48000 * 1000
 
+    // Формат текста подписи шкалы времени: Win2D-объект создаётся один раз,
+    // а не заново на каждой отрисовке кадра.
+    private static readonly Microsoft.Graphics.Canvas.Text.CanvasTextFormat ScaleTextFormat = new() { FontSize = 10 };
+
     /// <summary>
     /// Результат сдвига (в мс), с учетом компенсации AAC (-21.33 мс).
     /// </summary>
@@ -54,6 +54,38 @@ public sealed partial class AudioSyncWindow : Window
     /// Подтвердил ли пользователь выбор в диалоговом окне.
     /// </summary>
     public bool IsConfirmed { get; private set; } = false;
+
+    /// <summary>
+    /// Признак того, что обе осциллограммы загружены и содержат пики:
+    /// используется смоук-шагом windows-dialogs (без доступа к приватным полям).
+    /// </summary>
+    internal bool HasWaveformsForSelfTest =>
+        _destWaveform is { Peaks1000Hz.Length: > 0 }
+        && _sourceWaveform is { Peaks1000Hz.Length: > 0 };
+
+    /// <summary>
+    /// Идёт ли ещё загрузка осциллограмм (активен индикатор LoadingRing):
+    /// используется смоук-шагом windows-dialogs для ожидания готовности окна.
+    /// </summary>
+    internal bool IsWaveformLoadingForSelfTest => LoadingRing.IsActive;
+
+    /// <summary>
+    /// Создаёт окно синхронизации для смоук-шага windows-dialogs: сервис
+    /// осциллограмм разрешается из корня композиции здесь, в UI-слое, потому что
+    /// сам шаг лежит вне UI и сторож локатора (ServiceLocatorGuardTests)
+    /// запрещает ему прямое обращение к App.Services.
+    /// </summary>
+    internal static AudioSyncWindow CreateForSelfTest(
+        string destFilePath,
+        int destAudioIndex,
+        string sourceFilePath,
+        int sourceAudioIndex)
+        => new AudioSyncWindow(
+            App.Services.GetRequiredService<IAudioWaveformService>(),
+            destFilePath,
+            destAudioIndex,
+            sourceFilePath,
+            sourceAudioIndex);
 
     public AudioSyncWindow(
         IAudioWaveformService waveformService,
@@ -258,7 +290,7 @@ public sealed partial class AudioSyncWindow : Window
                 ? $"{ts.Minutes:D2}:{ts.Seconds:D2}.{ts.Milliseconds:D3}"
                 : $"-{ts.Minutes:D2}:{ts.Seconds:D2}.{ts.Milliseconds:D3}";
 
-            ds.DrawText(timeStr, x + 4, 4, ColorHelper.FromArgb(120, 200, 210, 225), new Microsoft.Graphics.Canvas.Text.CanvasTextFormat { FontSize = 10 });
+            ds.DrawText(timeStr, x + 4, 4, ColorHelper.FromArgb(120, 200, 210, 225), ScaleTextFormat);
         }
     }
 

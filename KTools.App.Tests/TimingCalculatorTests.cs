@@ -1,5 +1,4 @@
 // -*- coding: utf-8 -*-
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using KTools_App.UI.Pages;
 
 namespace KTools.App.Tests;

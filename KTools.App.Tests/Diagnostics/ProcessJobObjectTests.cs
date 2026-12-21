@@ -1,14 +1,11 @@
 // -*- coding: utf-8 -*-
-using System;
-using System.Collections.Generic;
 using System.Diagnostics;
-using System.IO;
-using System.Threading.Tasks;
+
 using FluentAssertions;
+
 using KTools_App.Core;
 using KTools_App.Infrastructure;
 using KTools_App.Tests.TestHelpers;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace KTools_App.Tests.Diagnostics;
 
