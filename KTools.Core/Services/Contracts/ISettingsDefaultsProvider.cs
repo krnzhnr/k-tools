@@ -52,10 +52,18 @@ public sealed class ScriptSettingsDefaults
     /// </summary>
     /// <param name="scriptName">Имя скрипта.</param>
     /// <param name="fields">Поля схемы со значениями по умолчанию.</param>
-    public ScriptSettingsDefaults(string scriptName, IReadOnlyList<SettingDefaultValue>? fields = null)
+    /// <param name="knownKeys">
+    /// Все допустимые ключи скрипта, включая поля динамических схем (энкодеры, кодеки)
+    /// и локальное переименование; пустой список означает «брать ключи из <paramref name="fields"/>».
+    /// </param>
+    public ScriptSettingsDefaults(
+        string scriptName,
+        IReadOnlyList<SettingDefaultValue>? fields = null,
+        IReadOnlyList<string>? knownKeys = null)
     {
         ScriptName = scriptName ?? throw new ArgumentNullException(nameof(scriptName));
         Fields = fields ?? Array.Empty<SettingDefaultValue>();
+        KnownKeys = knownKeys ?? Array.Empty<string>();
     }
 
     /// <summary>
@@ -67,6 +75,12 @@ public sealed class ScriptSettingsDefaults
     /// Поля схемы со значениями по умолчанию.
     /// </summary>
     public IReadOnlyList<SettingDefaultValue> Fields { get; }
+
+    /// <summary>
+    /// Все допустимые ключи параметров скрипта для нормализации файла настроек.
+    /// Ключи из этого списка не удаляются, даже если их нет в полях значений по умолчанию.
+    /// </summary>
+    public IReadOnlyList<string> KnownKeys { get; }
 }
 
 /// <summary>

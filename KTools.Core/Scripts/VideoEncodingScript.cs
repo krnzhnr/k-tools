@@ -109,6 +109,78 @@ public sealed class VideoEncodingScript : AbstractScript
 
     public override List<SettingField> SettingsSchema => GetSettingsSchemaInternal(null);
 
+    /// <summary>
+    /// Схема для нормализации настроек: включает поля всех зарегистрированных энкодеров
+    /// и всех поддерживаемых ими кодеков независимо от того, завершилась ли проба оборудования.
+    /// Иначе при холодном старте (NVENC ещё не подтверждён) или выбранном не дефолтном
+    /// кодеке (H.264 CPU) нормализация удаляла бы сохранённые пользователем параметры.
+    /// </summary>
+    public override List<SettingField> GetNormalizationSettingsSchema()
+    {
+        List<SettingField> result = GetFullSettingsSchema(null);
+        var knownKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        CollectFieldKeys(result, knownKeys);
+
+        foreach (IVideoEncoder encoder in _encoderRegistry.RegisteredEncoders)
+        {
+            List<SettingField> baseFields = encoder.GetEncoderSettings(null);
+            AppendMissingFields(result, knownKeys, baseFields);
+
+            SettingField? codecField = baseFields.FirstOrDefault(field =>
+                field.Key == NvencEncoder.CodecSettingKey || field.Key == CpuEncoder.CodecSettingKey);
+            if (codecField?.Options == null || codecField.Options.Count == 0)
+            {
+                continue;
+            }
+
+            foreach (string codecOption in codecField.Options)
+            {
+                var variantSettings = new Dictionary<string, object>
+                {
+                    [codecField.Key] = codecOption
+                };
+                AppendMissingFields(result, knownKeys, encoder.GetEncoderSettings(variantSettings));
+            }
+        }
+
+        return result;
+    }
+
+    private static void CollectFieldKeys(IReadOnlyList<SettingField> fields, HashSet<string> keys)
+    {
+        foreach (SettingField field in fields)
+        {
+            if (field is null || field.Type == SettingType.Subtitle)
+            {
+                continue;
+            }
+
+            keys.Add(field.Key);
+            CollectFieldKeys(field.ChildFields, keys);
+        }
+    }
+
+    private static void AppendMissingFields(
+        List<SettingField> target,
+        HashSet<string> knownKeys,
+        IReadOnlyList<SettingField> candidates)
+    {
+        foreach (SettingField field in candidates)
+        {
+            if (field is null || field.Type == SettingType.Subtitle)
+            {
+                continue;
+            }
+
+            if (knownKeys.Add(field.Key))
+            {
+                target.Add(field);
+            }
+
+            CollectFieldKeys(field.ChildFields, knownKeys);
+        }
+    }
+
     private List<SettingField> GetSettingsSchemaInternal(Dictionary<string, object>? currentSettings)
     {
         var availableEncoders = _encoderRegistry.GetAvailableEncoders();
