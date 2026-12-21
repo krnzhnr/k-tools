@@ -275,26 +275,21 @@ public sealed partial class SettingsManager
         if (_cache.TryGetValue(groupName, out var groupDict))
         {
             var validKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (SettingDefaultValue field in script.Fields)
+            if (script.KnownKeys.Count > 0)
             {
-                if (field is null)
+                // Поставщик перечислил все допустимые ключи скрипта, включая динамические поля
+                // энкодеров и кодеков: их значения не должны удаляться при холодном старте.
+                foreach (string knownKey in script.KnownKeys)
                 {
-                    continue;
-                }
-
-                validKeys.Add(field.Key);
-                if (field.Children != null && field.Children.Count > 0)
-                {
-                    foreach (SettingDefaultValue child in field.Children)
+                    if (!string.IsNullOrEmpty(knownKey))
                     {
-                        if (child is null)
-                        {
-                            continue;
-                        }
-
-                        validKeys.Add(child.Key);
+                        validKeys.Add(knownKey);
                     }
                 }
+            }
+            else
+            {
+                CollectDefaultFieldKeys(script, validKeys);
             }
 
             var keysToRemove = new List<string>();
@@ -315,6 +310,33 @@ public sealed partial class SettingsManager
         }
 
         return applied;
+    }
+
+    /// <summary>
+    /// Собирает допустимые ключи из полей значений по умолчанию, когда поставщик
+    /// не передал расширенный список ключей (совместимость со старыми провайдерами).
+    /// </summary>
+    private static void CollectDefaultFieldKeys(ScriptSettingsDefaults script, HashSet<string> validKeys)
+    {
+        foreach (SettingDefaultValue field in script.Fields)
+        {
+            if (field is null)
+            {
+                continue;
+            }
+
+            validKeys.Add(field.Key);
+            if (field.Children != null && field.Children.Count > 0)
+            {
+                foreach (SettingDefaultValue child in field.Children)
+                {
+                    if (child is not null)
+                    {
+                        validKeys.Add(child.Key);
+                    }
+                }
+            }
+        }
     }
 
     private void AppendUnknownScriptGroupsNoLock(

@@ -49,10 +49,26 @@ public sealed class ScriptRegistrySettingsDefaultsProvider : ISettingsDefaultsPr
                 continue;
             }
 
-            result.Add(new ScriptSettingsDefaults(script.Name, MapFields(script.SettingsSchema)));
+            var knownKeys = new List<string>();
+            CollectKnownKeys(script.GetNormalizationSettingsSchema(), knownKeys);
+            result.Add(new ScriptSettingsDefaults(script.Name, MapFields(script.SettingsSchema), knownKeys));
         }
 
         return result;
+    }
+
+    private static void CollectKnownKeys(IReadOnlyList<SettingField> schema, List<string> keys)
+    {
+        foreach (SettingField field in schema)
+        {
+            if (field is null || field.Type == SettingType.Subtitle)
+            {
+                continue;
+            }
+
+            keys.Add(field.Key);
+            CollectKnownKeys(field.ChildFields, keys);
+        }
     }
 
     private static IReadOnlyList<SettingDefaultValue> MapFields(IReadOnlyList<SettingField> schema)

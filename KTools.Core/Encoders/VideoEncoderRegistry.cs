@@ -7,12 +7,12 @@ namespace KTools_App.Encoders;
 /// </summary>
 public class VideoEncoderRegistry
 {
-    private readonly IEnumerable<IVideoEncoder> _allEncoders;
+    private readonly IReadOnlyList<IVideoEncoder> _allEncoders;
     private readonly IHardwareCapabilityCache _hardwareCache;
 
     public VideoEncoderRegistry(IEnumerable<IVideoEncoder> allEncoders, IHardwareCapabilityCache hardwareCache)
     {
-        _allEncoders = allEncoders ?? throw new ArgumentNullException(nameof(allEncoders));
+        _allEncoders = (allEncoders ?? throw new ArgumentNullException(nameof(allEncoders))).ToList();
         _hardwareCache = hardwareCache ?? throw new ArgumentNullException(nameof(hardwareCache));
     }
 
@@ -24,6 +24,13 @@ public class VideoEncoderRegistry
     {
         return _allEncoders.Where(IsEncoderSupported).ToList();
     }
+
+    /// <summary>
+    /// Все зарегистрированные энкодеры независимо от результата пробы оборудования.
+    /// Нужны для нормализации настроек: сохранённые ключи NVENC и других энкодеров
+    /// не должны удаляться, если проба возможностей ещё не завершилась или видеоадаптер сменился.
+    /// </summary>
+    public IReadOnlyList<IVideoEncoder> RegisteredEncoders => _allEncoders;
 
     /// <summary>
     /// Находит энкодер по его стабильному идентификатору (например, "nvenc", "x265").
