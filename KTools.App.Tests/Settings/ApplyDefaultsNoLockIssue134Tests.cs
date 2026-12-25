@@ -78,7 +78,7 @@ public class ApplyDefaultsNoLockIssue134Tests
         using JsonDocument document = JsonDocument.Parse(File.ReadAllText(_tempSettingsFile));
         JsonElement root = document.RootElement;
 
-        root.GetProperty("General").GetProperty("RememberOutputPaths").GetBoolean().Should().BeTrue();
+        root.GetProperty("General").GetProperty("ClearListOnAdd").GetBoolean().Should().BeFalse();
         root.GetProperty("General").GetProperty("SearchTemplates").GetArrayLength()
             .Should().Be(SettingsDefaults.GetDefaultSearchTemplates().Count);
         root.GetProperty("General").GetProperty("ReplaceTemplates").GetArrayLength()
@@ -86,7 +86,7 @@ public class ApplyDefaultsNoLockIssue134Tests
         root.GetProperty("Debug").GetProperty("DebugDisableUpdateAction").GetBoolean().Should().BeFalse();
 
         // Типизированные свойства согласуются с записанным файлом.
-        manager.RememberOutputPaths.Should().BeTrue();
+        manager.ClearListOnAdd.Should().BeFalse();
         manager.SearchTemplates.Should().HaveCount(SettingsDefaults.GetDefaultSearchTemplates().Count);
         manager.ReplaceTemplates.Should().HaveCount(SettingsDefaults.GetDefaultReplaceTemplates().Count);
         manager.DebugDisableUpdateAction.Should().BeFalse();

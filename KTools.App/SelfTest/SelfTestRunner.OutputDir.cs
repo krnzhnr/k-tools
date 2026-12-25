@@ -1,6 +1,4 @@
-﻿// -*- coding: utf-8 -*-
-using CommunityToolkit.Mvvm.Messaging;
-
+// -*- coding: utf-8 -*-
 using KTools_App.Core;
 using KTools_App.Scripts;
 using KTools_App.Services.Contracts;
@@ -18,10 +16,10 @@ internal static partial class SelfTestRunner
     /// Выходная директория обязана переживать смену скрипта. Три фазы:
     /// печать пути в настоящее поле без увода фокуса (привязка с коммитом по
     /// потере фокуса источник ещё не обновила — как быстрый клик пользователя),
-    /// дроп папки с включённым запоминанием (проверяется запись в настройки) и
-    /// дроп с выключенным запоминанием (путь не пишется на диск, но обязан жить
-    /// в рамках сессии). Конфигурация владельца (ключи обоих скриптов, флаг
-    /// запоминания) восстанавливается без остатка.
+    /// дроп папки с включённым закреплением (проверяется запись в настройки) и
+    /// дроп без закрепления (путь не пишется на диск, но обязан жить
+    /// в рамках сессии). Конфигурация владельца (ключи обоих скриптов, флаги
+    /// закрепления) восстанавливается без остатка.
     /// </summary>
     private static async Task<string?> CheckOutputDirPersistAsync(
         Window window,
@@ -41,39 +39,41 @@ internal static partial class SelfTestRunner
         string group = WorkPanelViewModel.DefaultOutputPathSettingsGroup;
         string keyA = WorkPanelViewModel.GetScriptOutputPathKey(script.Name);
         string keyB = WorkPanelViewModel.GetScriptOutputPathKey(second.Name);
-        string rememberKey = WorkPanelViewModel.RememberOutputPathsSettingsKey;
+        string pinKeyA = WorkPanelViewModel.GetScriptOutputPathPinnedKey(script.Name);
+        string pinKeyB = WorkPanelViewModel.GetScriptOutputPathPinnedKey(second.Name);
+        string? savedPinA0 = settingsManager.GetSetting<string?>(group, pinKeyA, null);
+        string? savedPinB0 = settingsManager.GetSetting<string?>(group, pinKeyB, null);
 
         string dir = Path.Combine(Path.GetTempPath(), $"ktools-outdir-{Environment.ProcessId}");
-        bool savedRemember = settingsManager.GetSetting(group, rememberKey, true);
         try
         {
             Directory.CreateDirectory(dir);
 
-            foreach ((string phaseName, bool typedUnfocused, bool rememberEnabled) in new[]
+            foreach ((string phaseName, bool typedUnfocused, bool pinEnabled) in new[]
             {
-                ("печать без фокуса", true, true),
-                ("дроп с запоминанием", false, true),
-                ("дроп без запоминания", false, false)
+                ("печать с закреплением", true, true),
+                ("дроп с закреплением", false, true),
+                ("дроп без закрепления", false, false)
             })
             {
-                settingsManager.SetSetting(group, rememberKey, rememberEnabled);
                 string? error = await OutputDirSwitchRoundTripAsync(
-                    window, navigation, settingsManager, script, second, dir, typedUnfocused, rememberEnabled);
+                    window, navigation, settingsManager, script, second, dir, typedUnfocused, pinEnabled);
                 if (error is not null)
                 {
                     return $"{phaseName}: {error}";
                 }
             }
 
-            // Тумблер запоминания управляет только записью на диск: его
-            // переключение при выставленном пути не трогает поле, а включение
+            // Кнопка-иголка управляет только записью на диск: переключение
+            // при выставленном пути не трогает поле, а включение закрепления
             // записывает текущий путь в настройки.
-            return await CheckRememberToggleKeepsPathAsync(
+            return await CheckPinToggleKeepsPathAsync(
                 window, navigation, settingsManager, script, dir);
         }
         finally
         {
-            settingsManager.SetSetting(group, rememberKey, savedRemember);
+            settingsManager.SetSetting(group, pinKeyA, savedPinA0);
+            settingsManager.SetSetting(group, pinKeyB, savedPinB0);
             try
             {
                 Directory.Delete(dir, true);
@@ -88,12 +88,12 @@ internal static partial class SelfTestRunner
     }
 
     /// <summary>
-    /// Проверяет, что переключение тумблера запоминания не трогает поле
-    /// выходного пути в сессии: путь задаётся дропом при выключенном тумблере,
-    /// затем тумблер выключается и включается — поле не пустеет, а при
-    /// включении текущий путь записывается на диск.
+    /// Проверяет, что переключение кнопки-иголки не трогает поле
+    /// выходного пути в сессии: путь задаётся дропом без закрепления,
+    /// затем иголка снимается и ставится — поле не пустеет, а при
+    /// включении закрепления текущий путь записывается на диск.
     /// </summary>
-    private static async Task<string?> CheckRememberToggleKeepsPathAsync(
+    private static async Task<string?> CheckPinToggleKeepsPathAsync(
         Window window,
         INavigationService navigation,
         ISettingsManager settingsManager,
@@ -102,7 +102,7 @@ internal static partial class SelfTestRunner
     {
         string group = WorkPanelViewModel.DefaultOutputPathSettingsGroup;
         string keyA = WorkPanelViewModel.GetScriptOutputPathKey(script.Name);
-        string rememberKey = WorkPanelViewModel.RememberOutputPathsSettingsKey;
+        string pinKeyA = WorkPanelViewModel.GetScriptOutputPathPinnedKey(script.Name);
 
         WorkPanel? panel = await OpenWorkPanelAsync(window, navigation, script);
         if (panel is null)
@@ -111,29 +111,29 @@ internal static partial class SelfTestRunner
         }
 
         string originalVm = panel.ViewModel.OutputPath ?? string.Empty;
+        bool originalPinned = panel.ViewModel.IsOutputPathPinned;
         string? savedA = settingsManager.GetSetting<string?>(group, keyA, null);
+        string? savedPin = settingsManager.GetSetting<string?>(group, pinKeyA, null);
         try
         {
-            // Тумблер выключен, путь задан дропом: на диск не пишется.
-            settingsManager.SetSetting(group, rememberKey, false);
+            // Пин выключен, путь задан: на диск не пишется.
+            panel.ViewModel.IsOutputPathPinned = false;
             panel.ViewModel.OutputPath = dir;
 
-            // Выключение запоминания: запись на диск прекращается, поле не пустеет.
-            // Порядок как у реального тумблера: сначала значение в менеджер, затем уведомление.
-            WeakReferenceMessenger.Default.Send(new OutputPathRememberingChangedMessage(false));
+            // Снятие закрепления: запись на диск прекращается, поле не пустеет.
+            panel.ViewModel.IsOutputPathPinned = false;
             string afterDisable = panel.ViewModel.OutputPath ?? string.Empty;
             if (!string.Equals(afterDisable, dir, StringComparison.OrdinalIgnoreCase))
             {
-                return $"выключение запоминания очистило выходной путь скрипта '{script.Name}' в сессии";
+                return $"снятие закрепления очистило выходной путь скрипта '{script.Name}' в сессии";
             }
 
-            // Включение запоминания: текущий путь сразу записывается на диск.
-            settingsManager.SetSetting(group, rememberKey, true);
-            WeakReferenceMessenger.Default.Send(new OutputPathRememberingChangedMessage(true));
+            // Включение закрепления: текущий путь сразу записывается на диск.
+            panel.ViewModel.IsOutputPathPinned = true;
             string persisted = settingsManager.GetSetting<string?>(group, keyA, null) ?? string.Empty;
             if (!string.Equals(persisted, dir, StringComparison.OrdinalIgnoreCase))
             {
-                return $"включение запоминания не записало текущий путь скрипта '{script.Name}' в настройки";
+                return $"включение закрепления не записало текущий путь скрипта '{script.Name}' в настройки";
             }
 
             return null;
@@ -141,7 +141,9 @@ internal static partial class SelfTestRunner
         finally
         {
             panel.ViewModel.OutputPath = originalVm;
+            panel.ViewModel.IsOutputPathPinned = originalPinned;
             settingsManager.SetSetting(group, keyA, savedA);
+            settingsManager.SetSetting(group, pinKeyA, savedPin);
         }
     }
 
@@ -152,7 +154,7 @@ internal static partial class SelfTestRunner
     /// возврат и сверка модели.
     /// </summary>
     /// <param name="typedUnfocused">Печать в поле без увода фокуса; иначе дроп.</param>
-    /// <param name="rememberEnabled">Включено ли запоминание путей для фазы.</param>
+    /// <param name="pinEnabled">Включено ли закрепление пути для фазы.</param>
     private static async Task<string?> OutputDirSwitchRoundTripAsync(
         Window window,
         INavigationService navigation,
@@ -161,14 +163,20 @@ internal static partial class SelfTestRunner
         AbstractScript second,
         string dir,
         bool typedUnfocused,
-        bool rememberEnabled)
+        bool pinEnabled)
     {
         string group = WorkPanelViewModel.DefaultOutputPathSettingsGroup;
         string keyA = WorkPanelViewModel.GetScriptOutputPathKey(script.Name);
         string keyB = WorkPanelViewModel.GetScriptOutputPathKey(second.Name);
+        string pinKeyA = WorkPanelViewModel.GetScriptOutputPathPinnedKey(script.Name);
+        string pinKeyB = WorkPanelViewModel.GetScriptOutputPathPinnedKey(second.Name);
 
         string? savedA = settingsManager.GetSetting<string?>(group, keyA, null);
         string? savedB = settingsManager.GetSetting<string?>(group, keyB, null);
+        string? savedPinA = settingsManager.GetSetting<string?>(group, pinKeyA, null);
+        string? savedPinB = settingsManager.GetSetting<string?>(group, pinKeyB, null);
+        string? savedLegacy = settingsManager.GetSetting<string?>(
+            group, WorkPanelViewModel.LegacyRememberOutputPathsSettingsKey, null);
 
         WorkPanel? panel = await OpenWorkPanelAsync(window, navigation, script);
         if (panel is null)
@@ -177,8 +185,25 @@ internal static partial class SelfTestRunner
         }
 
         string originalVm = panel.ViewModel.OutputPath ?? string.Empty;
+        bool originalPinned = panel.ViewModel.IsOutputPathPinned;
         try
         {
+            // Фазовый контроль пина обязан быть детерминированным: явный per-script
+            // ключ важнее legacy-миграции, поэтому снимаем legacy на время фаз.
+            // Сброс закреплённого пути ключа скрипта обязателен: пустая запись после
+            // очистки поля в предыдущей фазе (маркер «явно очищено») ломает
+            // восстановление внутрисессионного пути.
+            settingsManager.SetSetting(group, pinKeyA, pinEnabled ? "True" : "False");
+            settingsManager.SetSetting(group, pinKeyB, pinEnabled ? "True" : "False");
+            settingsManager.SetSetting(group, WorkPanelViewModel.LegacyRememberOutputPathsSettingsKey, (string?)null);
+            if (!pinEnabled)
+            {
+                settingsManager.SetSetting(group, keyA, (string?)null);
+                settingsManager.SetSetting(group, keyB, (string?)null);
+            }
+
+            panel.ViewModel.IsOutputPathPinned = pinEnabled;
+
             if (typedUnfocused)
             {
                 // Печать пользователя: текст в поле, фокус не уводим. Привязка
@@ -216,13 +241,13 @@ internal static partial class SelfTestRunner
             string actual = backPanel.ViewModel.OutputPath ?? string.Empty;
             if (!string.Equals(actual, dir, StringComparison.OrdinalIgnoreCase))
             {
-                string remembered = rememberEnabled
-                    ? "с запоминанием"
-                    : "внутрисессионно (тумблер запоминания выключен)";
+                string remembered = pinEnabled
+                    ? "с закреплением"
+                    : "внутрисессионно (закрепление выключено)";
                 return $"выходная директория не пережила смену скрипта '{script.Name}' → '{second.Name}' → '{script.Name}' {remembered}: ожидалось '{dir}', прочитано '{actual}'";
             }
 
-            if (rememberEnabled)
+            if (pinEnabled)
             {
                 string persisted = settingsManager.GetSetting<string?>(group, keyA, null) ?? string.Empty;
                 if (!string.Equals(persisted, dir, StringComparison.OrdinalIgnoreCase))
@@ -235,7 +260,7 @@ internal static partial class SelfTestRunner
                 string persisted = settingsManager.GetSetting<string?>(group, keyA, null) ?? string.Empty;
                 if (string.Equals(persisted, dir, StringComparison.OrdinalIgnoreCase))
                 {
-                    return $"выходная директория скрипта '{script.Name}' записана в настройки при выключенном запоминании";
+                    return $"выходная директория скрипта '{script.Name}' записана в настройки при выключенном закреплении";
                 }
             }
 
@@ -249,12 +274,16 @@ internal static partial class SelfTestRunner
                 if (current is not null && ReferenceEquals(current.ViewModel.ActiveScript, script))
                 {
                     current.ViewModel.OutputPath = originalVm;
+                    current.ViewModel.IsOutputPathPinned = originalPinned;
                 }
             }
             finally
             {
                 settingsManager.SetSetting(group, keyA, savedA);
                 settingsManager.SetSetting(group, keyB, savedB);
+                settingsManager.SetSetting(group, pinKeyA, savedPinA);
+                settingsManager.SetSetting(group, pinKeyB, savedPinB);
+                settingsManager.SetSetting(group, WorkPanelViewModel.LegacyRememberOutputPathsSettingsKey, savedLegacy);
             }
         }
     }

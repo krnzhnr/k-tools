@@ -82,15 +82,15 @@ public class SettingsViewModelTests
     }
 
     /// <summary>
-    /// Проверяет загрузку и сохранение переключателя «Запоминать выходные пути».
+    /// Проверяет загрузку и сохранение переключателя «Очищать очередь при добавлении».
     /// </summary>
     [TestMethod]
-    public void RememberOutputPaths_LoadAndChange_UsesSettingsManager()
+    public void ClearListOnAdd_LoadAndChange_UsesSettingsManager()
     {
         // Arrange
-        _settingsManagerMock.SetupGet(m => m.RememberOutputPaths).Returns(true);
+        _settingsManagerMock.SetupGet(m => m.ClearListOnAdd).Returns(true);
         _settingsManagerMock
-            .Setup(m => m.SetSetting("General", "RememberOutputPaths", It.IsAny<bool>()))
+            .Setup(m => m.SetSetting("General", "ClearListOnAdd", It.IsAny<bool>()))
             .Returns<string, string, bool>((group, key, value) =>
                 PersistenceResult.Succeeded(new[] { group + "/" + key }));
         var viewModel = new SettingsViewModel(
@@ -105,18 +105,18 @@ public class SettingsViewModelTests
         );
 
         // Assert — значение загружено без записи
-        viewModel.RememberOutputPaths.Should().BeTrue("значение загружается из менеджера настроек");
+        viewModel.ClearListOnAdd.Should().BeTrue("значение загружается из менеджера настроек");
         _settingsManagerMock.Verify(
-            m => m.SetSetting("General", "RememberOutputPaths", It.IsAny<bool>()),
+            m => m.SetSetting("General", "ClearListOnAdd", It.IsAny<bool>()),
             Times.Never,
             "загрузка не является пользовательским изменением и не пишет настройку");
 
         // Act
-        viewModel.RememberOutputPaths = false;
+        viewModel.ClearListOnAdd = false;
 
         // Assert
         _settingsManagerMock.Verify(
-            m => m.SetSetting("General", "RememberOutputPaths", false),
+            m => m.SetSetting("General", "ClearListOnAdd", false),
             Times.Once,
             "изменение переключателя сохраняется в настройки");
     }

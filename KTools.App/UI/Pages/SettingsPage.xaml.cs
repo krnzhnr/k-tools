@@ -508,7 +508,6 @@ public partial class SettingsPage : Page
     {
         nameof(OverwriteToggle) => OverwriteToggle,
         nameof(ClearListToggle) => ClearListToggle,
-        nameof(RememberOutputPathsToggle) => RememberOutputPathsToggle,
         nameof(ContextMenuToggle) => ContextMenuToggle,
         nameof(EnableParallelToggle) => EnableParallelToggle,
         nameof(EnableParallelDemuxToggle) => EnableParallelDemuxToggle,

@@ -102,10 +102,6 @@ public sealed partial class SettingsManager
         {
             applied++;
         }
-        if (SetDefaultIfMissing("General", "RememberOutputPaths", true))
-        {
-            applied++;
-        }
         if (SetDefaultIfMissing("General", "ShowFrameRateBadge", false))
         {
             applied++;

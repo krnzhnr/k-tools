@@ -109,16 +109,6 @@ internal static partial class SelfTestRunner
 
         error = await CheckSettingsToggleAsync(
             page,
-            "RememberOutputPathsToggle",
-            () => settingsManager.RememberOutputPaths,
-            viewModel => viewModel.RememberOutputPaths);
-        if (error is not null)
-        {
-            return error;
-        }
-
-        error = await CheckSettingsToggleAsync(
-            page,
             "ContextMenuToggle",
             () => settingsManager.GetSetting(ContextMenuSettingsGroup, ContextMenuEnabledSettingKey, false),
             viewModel => viewModel.IsContextMenuEnabled);

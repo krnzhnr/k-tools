@@ -60,11 +60,34 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
     }
 
     /// <summary>
-    /// Ключ переключателя «Запоминать выходные пути» в настройках (ишью #42).
-    /// По умолчанию включён — путь сохраняется и восстанавливается;
-    /// при выключенном значении работают только внутрисессионные значения.
+    /// Возвращает ключ закрепления выходного пути для скрипта.
+    /// Пустое имя — legacy-ключ (миграция); иначе "DefaultOutputPathPinned_" + имя
+    /// с заменами "/", "\", " ", "→" на "_" (как в SettingsManager.GetSafeGroupName,
+    /// но без префикса Script_). Хранение — в группе General, см. выше.
+    /// Значение true означает: выходной путь скрипта закреплён кнопкой-иголкой
+    /// у поля ввода и переживает перезапуски приложения.
     /// </summary>
-    public const string RememberOutputPathsSettingsKey = "RememberOutputPaths";
+    public static string GetScriptOutputPathPinnedKey(string? scriptName)
+    {
+        if (string.IsNullOrWhiteSpace(scriptName))
+        {
+            return "DefaultOutputPathPinned";
+        }
+
+        return "DefaultOutputPathPinned_" + scriptName
+            .Replace("/", "_")
+            .Replace("\\", "_")
+            .Replace(" ", "_")
+            .Replace("→", "_");
+    }
+
+    /// <summary>
+    /// Legacy-ключ глобального переключателя «Запоминать выходные пути».
+    /// Нужен только миграции на закрепление по скриптам: явное значение ключа
+    /// (включено/выключено на старой установке) определяет начальное состояние
+    /// пина скриптов; отсутствие ключа означает «не задавали».
+    /// </summary>
+    public const string LegacyRememberOutputPathsSettingsKey = "RememberOutputPaths";
 
     private bool _isRestoringOutputPath;
     private readonly INavigationService _navigationService;
@@ -275,9 +298,15 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
     public partial string OutputPath { get; set; } = string.Empty;
 
     /// <summary>
-    /// Сохраняет смену выходного пути в настройки скрипта (ишью #42).
+    /// Сохраняет смену выходного пути в настройки скрипта.
+    /// В настройках путь живёт только при включённом закреплении
+    /// (<see cref="IsOutputPathPinned"/>): без пина смена пути не пишется и не
+    /// восстанавливается после перезапуска, внутри сессии работает всегда.
     /// Во время восстановления из настроек запись пропускается, чтобы временная
     /// недоступность папки (сеть, отключённый диск) не стирала сохранённое значение.
+    /// Очистка поля снимает закрепление и затирает сохранённый путь.
+    /// Пустая запись в настройках — маркер «явно очищено»: восстановление
+    /// не воскрешает путь из памяти сессии.
     /// </summary>
     partial void OnOutputPathChanged(string value)
     {
@@ -292,35 +321,123 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
             return;
         }
 
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            // Очистка поля: сначала затираем закреплённый путь пустой записью
+            // (маркер «явно очищено» для восстановления), затем снимаем пин.
+            if (IsOutputPathPinned)
+            {
+                PersistOutputPath(path, ActiveScript?.Name);
+                IsOutputPathPinned = false;
+            }
+            else
+            {
+                PersistOutputPathPinned(false, ActiveScript?.Name);
+            }
+
+            return;
+        }
+
         PersistOutputPath(path, ActiveScript?.Name);
+        OnPropertyChanged(new System.ComponentModel.PropertyChangedEventArgs(nameof(IsOutputPathPinEnabled)));
+    }
+
+    /// <summary>
+    /// Закреплён ли выходной путь активного скрипта между перезапусками.
+    /// Включается кнопкой-иголкой у поля ввода: текущий путь сразу пишется
+    /// в настройки. Снятие пина прекращает запись на диск и восстановление при
+    /// следующем запуске; путь в поле и внутрисессионная память не трогаются.
+    /// </summary>
+    [ObservableProperty]
+    public partial bool IsOutputPathPinned { get; set; }
+
+    /// <summary>
+    /// Доступна ли кнопка закрепления выходного пути: путь в поле задан и
+    /// обработка не идёт. Свойство только для чтения — уведомления шлёт смена
+    /// <see cref="OutputPath"/> и <see cref="IsProcessing"/>.
+    /// </summary>
+    public bool IsOutputPathPinEnabled =>
+        !IsProcessing && !string.IsNullOrWhiteSpace(OutputPath);
+
+    partial void OnIsOutputPathPinnedChanged(bool value)
+    {
+        if (_isRestoringOutputPath)
+        {
+            return;
+        }
+
+        PersistOutputPathPinned(value, ActiveScript?.Name);
+        if (value)
+        {
+            PersistOutputPath(OutputPath, ActiveScript?.Name);
+        }
+    }
+
+    partial void OnIsProcessingChanged(bool value)
+    {
+        OnPropertyChanged(new System.ComponentModel.PropertyChangedEventArgs(nameof(IsOutputPathPinEnabled)));
+    }
+
+    /// <summary>
+    /// Записывает флаг закрепления выходного пути скрипта в настройки.
+    /// При выключенном флаге значение сохраняется явно (false), а не удалением
+    /// ключа: иначе миграция со старого глобального переключателя могла бы
+    /// снова включить закрепление при следующем входе.
+    /// </summary>
+    private void PersistOutputPathPinned(bool pinned, string? scriptName)
+    {
+        _settingsManager.SetSetting(
+            DefaultOutputPathSettingsGroup,
+            GetScriptOutputPathPinnedKey(scriptName),
+            pinned);
+    }
+
+    /// <summary>
+    /// Читает начальное состояние закрепления скрипта из настроек.
+    /// Явное значение per-script ключа — ответ. Отсутствие ключа — миграция
+    /// со старого глобального переключателя: явно записанное значение
+    /// (включено/выключено) переносится на скрипт; если глобальный ключ
+    /// никогда не задавали — закреплён только скрипт с уже сохранённым путём
+    /// (статус-кво старых установок, у новых пины выключены).
+    /// </summary>
+    private bool ResolveInitialOutputPathPinned(string? scriptName, bool hasPersistedPath)
+    {
+        string? pinned = _settingsManager.GetSetting<string?>(
+            DefaultOutputPathSettingsGroup,
+            GetScriptOutputPathPinnedKey(scriptName),
+            null);
+        if (pinned is not null)
+        {
+            return bool.TryParse(pinned, out bool value) && value;
+        }
+
+        string? legacy = _settingsManager.GetSetting<string?>(
+            DefaultOutputPathSettingsGroup,
+            LegacyRememberOutputPathsSettingsKey,
+            null);
+        if (legacy is not null)
+        {
+            return bool.TryParse(legacy, out bool value) && value;
+        }
+
+        return hasPersistedPath;
     }
 
     /// <summary>
     /// Записывает выходной путь скрипта в настройки напрямую через ISettingsManager.
-    /// Пустое значение затирает сохранённое. Несуществующие пути на записи не отбрасываются:
-    /// проверка существования выполняется только при восстановлении.
+    /// Пишет только при включённом закреплении; пустое значение затирает сохранённое.
+    /// Несуществующие пути на записи не отбрасываются: проверка существования
+    /// выполняется только при восстановлении.
     /// </summary>
     private void PersistOutputPath(string? value, string? scriptName)
     {
-        if (!IsOutputPathRememberingEnabled())
+        if (!IsOutputPathPinned)
         {
             return;
         }
 
         string normalized = string.IsNullOrWhiteSpace(value) ? string.Empty : value.Trim();
         _settingsManager.SetSetting(DefaultOutputPathSettingsGroup, GetScriptOutputPathKey(scriptName), normalized);
-    }
-
-    /// <summary>
-    /// Читает переключатель «Запоминать выходные пути» (ишью #42).
-    /// Отсутствие ключа означает включённое поведение: так работают существующие установки.
-    /// </summary>
-    private bool IsOutputPathRememberingEnabled()
-    {
-        return _settingsManager.GetSetting(
-            DefaultOutputPathSettingsGroup,
-            RememberOutputPathsSettingsKey,
-            true);
     }
 
     /// <summary>
@@ -453,19 +570,8 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
             _selectedAttachments = m.SelectedAttachments;
         });
 
-        // Переключение запоминания путей касается только записи на диск:
-        // поле выходного пути и внутрисессионное поведение не меняются.
-        CommunityToolkit.Mvvm.Messaging.WeakReferenceMessenger.Default.Register<OutputPathRememberingChangedMessage>(this, (r, m) =>
-        {
-            // Тумблер управляет только записью на диск. Включение запоминает
-            // текущий путь, чтобы он пережил перезапуск; выключение путь из
-            // поля не стирает — в рамках сессии он живёт независимо от тумблера
-            // и переживает смену скриптов.
-            if (m.IsEnabled)
-            {
-                PersistOutputPath(OutputPath, ActiveScript?.Name);
-            }
-        });
+        // Закрепление пути перенесено на кнопку-иголку у поля ввода (per-script
+        // ключ DefaultOutputPathPinned_<Script>), глобальный переключатель упразднён.
     }
 
     /// <summary>
@@ -645,7 +751,8 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
     }
 
     /// <summary>
-    /// Восстанавливает запоминаемый выходной путь скрипта из настроек (ишью #42).
+    /// Восстанавливает выходной путь скрипта: закреплённый — из настроек,
+    /// незакреплённый — из памяти скрипта текущей сессии (ишью #42).
     /// Сохранённой папки больше нет — молча откат к дефолту без подстановки битого пути.
     /// Per-script запись отсутствует (первый запуск, новый скрипт) — откат к legacy-ключу
     /// (миграция существующих установок); legacy тоже нет — прежнее поведение в памяти скрипта.
@@ -653,48 +760,54 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
     /// </summary>
     private void RestoreScriptOutputPath(AbstractScript script)
     {
-        string restored;
-        if (!IsOutputPathRememberingEnabled())
+        string? persisted = _settingsManager.GetSetting<string?>(
+            DefaultOutputPathSettingsGroup,
+            GetScriptOutputPathKey(script.Name),
+            null);
+
+        if (persisted is null)
         {
-            // Тогл выключен: путь не читается из настроек и не пишется на диск,
+            // Per-script ключа нет: миграция — подхватить старое общее значение.
+            persisted = _settingsManager.GetSetting<string?>(
+                DefaultOutputPathSettingsGroup,
+                DefaultOutputPathSettingsKey,
+                null);
+        }
+
+        bool hasPersistedPath = !string.IsNullOrWhiteSpace(persisted);
+        bool pinned = ResolveInitialOutputPathPinned(script.Name, hasPersistedPath);
+
+        string restored;
+        if (!pinned)
+        {
+            // Пин выключен: путь не читается из настроек и не пишется на диск,
             // но обязан жить внутри сессии — смена скрипта и возврат сохраняют
-            // его в памяти скрипта. Поле пустое только когда путь ещё не задан
-            // (файлы тогда идут в папки своих исходников).
+            // его в памяти скрипта. Исключение — явная пустая запись в настройках
+            // (маркер «явно очищено» после очистки поля при включённом пине):
+            // путь намеренно очищен, из памяти не воскрешаем.
+            restored = persisted is not null && !hasPersistedPath
+                ? string.Empty
+                : script.SavedOutputPath ?? string.Empty;
+        }
+        else if (hasPersistedPath)
+        {
+            restored = Directory.Exists(persisted) ? persisted : string.Empty;
+        }
+        else if (persisted is null)
+        {
             restored = script.SavedOutputPath ?? string.Empty;
         }
         else
         {
-            string? persisted = _settingsManager.GetSetting<string?>(
-                DefaultOutputPathSettingsGroup,
-                GetScriptOutputPathKey(script.Name),
-                null);
-
-            if (persisted is null)
-            {
-                // Per-script ключа нет: миграция — подхватить старое общее значение.
-                persisted = _settingsManager.GetSetting<string?>(
-                    DefaultOutputPathSettingsGroup,
-                    DefaultOutputPathSettingsKey,
-                    null);
-            }
-
-            if (!string.IsNullOrWhiteSpace(persisted))
-            {
-                restored = Directory.Exists(persisted) ? persisted : string.Empty;
-            }
-            else if (persisted is null)
-            {
-                restored = script.SavedOutputPath ?? string.Empty;
-            }
-            else
-            {
-                restored = string.Empty;
-            }
+            // Явная пустая запись в настройках при включённом пине: путь
+            // намеренно очищен — не воскрешаем из памяти скрипта.
+            restored = string.Empty;
         }
 
         _isRestoringOutputPath = true;
         try
         {
+            IsOutputPathPinned = pinned;
             OutputPath = restored;
         }
         finally
@@ -736,6 +849,7 @@ public partial class WorkPanelViewModel : ThreadSafeViewModel, IDisposable
 
             script.SavedOutputPath = OutputPath;
             PersistOutputPath(OutputPath, script.Name);
+            PersistOutputPathPinned(IsOutputPathPinned, script.Name);
         }
         finally
         {
