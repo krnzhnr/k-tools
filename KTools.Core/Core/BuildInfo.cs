@@ -18,6 +18,14 @@ public static class BuildInfo
 #endif
 
     /// <summary>
+    /// Явное разрешение запуска неосновной копии: переменная окружения
+    /// <c>KTOOLS_ALLOW_SECONDARY</c> равна ровно «1». По умолчанию (переменная не задана
+    /// или имеет другое значение) запуск неосновной копии не разрешается.
+    /// </summary>
+    public static bool IsSecondaryCopyAllowed =>
+        string.Equals(Environment.GetEnvironmentVariable("KTOOLS_ALLOW_SECONDARY"), "1", StringComparison.Ordinal);
+
+    /// <summary>
     /// Аргумент командной строки, с которым неосновная копия запускает основную установку:
     /// новая копия ждёт освобождения single-instance ключа и занимает место первичного экземпляра.
     /// Парсером аргументов игнорируется (не является существующим путём).

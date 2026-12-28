@@ -1692,7 +1692,7 @@ public partial class App : Application
     /// <param name="cancellationToken">Токен отмены при закрытии приложения.</param>
     private static void QueueStaleCopyCheckInBackground(CancellationToken cancellationToken)
     {
-        if (IsDiagnosticBuild)
+        if (IsDiagnosticBuild || BuildInfo.IsSecondaryCopyAllowed)
         {
             return;
         }
