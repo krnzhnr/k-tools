@@ -72,9 +72,14 @@ def run_smoke(exe: Path, timeout: float, full: bool = False) -> tuple[int, dict 
     args = [str(exe), "--selftest", f"--selftest-out={report_path}"]
     if full:
         args.append("--selftest-full")
+    # Копия из worktree — неосновная: без флага приложение покажет модальный диалог
+    # «Запущена не основная копия» и смоук зависнет.
+    env = os.environ.copy()
+    env["KTOOLS_ALLOW_SECONDARY"] = "1"
     process = subprocess.Popen(
         args,
         cwd=str(exe.parent),
+        env=env,
     )
 
     try:
