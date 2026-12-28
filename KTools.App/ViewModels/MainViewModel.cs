@@ -292,6 +292,13 @@ public partial class MainViewModel : ThreadSafeViewModel
     /// </summary>
     private async System.Threading.Tasks.Task ShowWhatsNewOnceAsync()
     {
+        // Самотест реального приложения не должен перекрываться окном «Что нового»:
+        // модальный диалог во время прогона ломает шаг windows-dialogs.
+        if (SelfTest.SelfTestRunner.IsRequested || SelfTest.SelfTestRunner.IsPerfRequested)
+        {
+            return;
+        }
+
         try
         {
             await System.Threading.Tasks.Task.Delay(2500);
