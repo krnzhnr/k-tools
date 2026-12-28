@@ -8,10 +8,11 @@
   xmlns:systemai="http://schemas.microsoft.com/appx/manifest/systemai/windows10"
   IgnorableNamespaces="uap rescap systemai">
 
+  <!-- Версия пакета синхронизируется вручную с верхним заголовком CHANGELOG.md. -->
   <Identity
     Name="KTools-WinUI"
     Publisher="CN=AppPublisher"
-    Version="2.3.1.0" />
+    Version="2.3.4.0" />
 
   <mp:PhoneIdentity PhoneProductId="FC4F6FA0-C109-454F-A986-B9D1A24F7CF1" PhonePublisherId="00000000-0000-0000-0000-000000000000"/>
 

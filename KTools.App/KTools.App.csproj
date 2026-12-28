@@ -17,7 +17,6 @@
     <Nullable>enable</Nullable>
     <CodePage>65001</CodePage>
     <LangVersion>preview</LangVersion>
-    <Version>2.3.1</Version>
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>

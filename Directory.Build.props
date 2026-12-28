@@ -1,5 +1,13 @@
 <Project>
   <!--
+    Версия приложения: единственный отслеживаемый источник — верхний заголовок
+    CHANGELOG.md («# X.Y.Z»). Значение вычисляется при оценке проекта, если
+    Version не задана снаружи (командная строка / CI: -p:Version=...).
+  -->
+  <PropertyGroup>
+    <Version Condition="'$(Version)' == ''">$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)CHANGELOG.md')), '(?m)^#\s+(\d+\.\d+\.\d+)').Groups[1].Value)</Version>
+  </PropertyGroup>
+  <!--
     Строгий режим анализа для всего решения: любое нарушение анализатора ломает
     сборку. Исключения живут только в корневом .editorconfig, каждое — с причиной.
     Значения заданы здесь, а не в отдельных csproj: свойство из csproj перебило бы
