@@ -132,7 +132,10 @@ public sealed class PathManager : IPathManager
             }
             else
             {
-                resolved = GetManagedDataRoot();
+                // Смоук-прогон (--selftest) пишет в отдельный временный каталог,
+                // чтобы пользовательский settings.json не перезаписывался.
+                string? selfTestRoot = Environment.GetEnvironmentVariable("KTOOLS_SELFTEST_SETTINGS_ROOT");
+                resolved = string.IsNullOrWhiteSpace(selfTestRoot) ? GetManagedDataRoot() : selfTestRoot;
                 if (!Directory.Exists(resolved))
                 {
                     Directory.CreateDirectory(resolved);

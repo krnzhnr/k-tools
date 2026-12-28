@@ -315,7 +315,7 @@ public class CpuHevcCapabilities : BaseSoftwareCapabilities
                         "x265_deblock",
                         "Деблокинг",
                         SettingType.Combo,
-                        "0:0",
+                        "0,0",
                         "Видео:Расширенные параметры",
                         options: DeblockOptions,
                         comment: "Смещение деблокирующего фильтра tC:Beta (-1:-1 или -2:-2 для повышения резкости)",

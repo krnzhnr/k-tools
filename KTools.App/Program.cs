@@ -1,4 +1,6 @@
-﻿using KTools_App.Core;
+﻿using System.Globalization;
+
+using KTools_App.Core;
 using KTools_App.Services.Contracts;
 
 using Microsoft.UI.Dispatching;
@@ -38,6 +40,39 @@ public static class Program
         try
         {
             WinRT.ComWrappersSupport.InitializeComWrappers();
+            // Изоляция профиля настроек для смоук-прогона: --selftest* пишет
+            // settings.json во временный каталог, пользовательский файл не трогается.
+            if (args.Any(argument => argument.StartsWith("--selftest", StringComparison.OrdinalIgnoreCase)))
+            {
+                string selfTestDir = Path.Combine(
+                    Path.GetTempPath(),
+                    "KTools.SelfTest",
+                    Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
+                Environment.SetEnvironmentVariable("KTOOLS_SELFTEST_SETTINGS_ROOT", selfTestDir);
+
+                // Снимок настроек пользователя копируется во временный профиль
+                // только на чтение: шаги проверяют реальные значения, а исходный
+                // файл остаётся нетронутым. На чистом профиле копировать нечего —
+                // самотест стартует от значений по умолчанию.
+                try
+                {
+                    string userSettings = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "KTools",
+                        "settings.json");
+                    if (File.Exists(userSettings))
+                    {
+                        Directory.CreateDirectory(selfTestDir);
+                        File.Copy(userSettings, Path.Combine(selfTestDir, "settings.json"), overwrite: true);
+                    }
+                }
+                catch (Exception)
+                {
+                    // Снимок — необязательная подстраховка: без него самотест
+                    // пройдёт по значениям по умолчанию во временном профиле.
+                }
+            }
+
             if (IsTakeoverRequested(args)
                 && !WaitForPrimaryRelease(GetOtherInstanceCount, TakeoverWaitTimeout, TakeoverPollInterval))
             {
