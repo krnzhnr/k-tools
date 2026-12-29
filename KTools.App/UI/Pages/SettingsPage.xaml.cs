@@ -123,47 +123,50 @@ public partial class SettingsPage : Page
     /// Обработчик клика по кнопке выбора директории для логов.
     /// Диалог создаётся внутри процесса приложения по WindowId главного окна.
     /// </summary>
-    private async void BrowseLogDirButton_Click(object sender, RoutedEventArgs e)
+    private void BrowseLogDirButton_Click(object sender, RoutedEventArgs e)
     {
-        try
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            var window = App.CurrentMainWindow;
-            if (window == null)
+            try
             {
-                return;
-            }
-
-            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
-            var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
-            var folderPicker = new Microsoft.Windows.Storage.Pickers.FolderPicker(windowId)
-            {
-                SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.ComputerFolder
-            };
-
-            var folder = await folderPicker.PickSingleFolderAsync();
-            if (folder != null)
-            {
-                PersistenceResult result = ViewModel.SetLogDirectory(folder.Path);
-                if (result.IsSuccess && result.Persisted)
+                var window = App.CurrentMainWindow;
+                if (window == null)
                 {
-                    await _dialogService.ShowMessageAsync(
-                        "Каталог сохранён",
-                        PersistenceSummaries.NextLaunchOnly);
                     return;
                 }
 
-                await _dialogService.ShowMessageAsync(
-                    "Каталог не сохранён",
-                    $"{PersistenceSummaries.NextLaunchLost} Код ошибки: {result.ErrorCode}. {result.UserSummary}");
+                var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
+                var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
+                var folderPicker = new Microsoft.Windows.Storage.Pickers.FolderPicker(windowId)
+                {
+                    SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.ComputerFolder
+                };
+
+                var folder = await folderPicker.PickSingleFolderAsync();
+                if (folder != null)
+                {
+                    PersistenceResult result = ViewModel.SetLogDirectory(folder.Path);
+                    if (result.IsSuccess && result.Persisted)
+                    {
+                        await _dialogService.ShowMessageAsync(
+                            "Каталог сохранён",
+                            PersistenceSummaries.NextLaunchOnly);
+                        return;
+                    }
+
+                    await _dialogService.ShowMessageAsync(
+                        "Каталог не сохранён",
+                        $"{PersistenceSummaries.NextLaunchLost} Код ошибки: {result.ErrorCode}. {result.UserSummary}");
+                }
             }
-        }
-        catch (Exception ex)
-        {
-            App.Services.GetRequiredService<ILogService>().Write("ui.settings.log_directory_picker_failed", LogLevel.Warning, LogStatus.Failed, "Каталог журналирования не выбран", ex, nameof(SettingsPage), properties: LogProps.Create("ErrorCode", "LOG_DIRECTORY_PICKER_FAILED"));
-            await _dialogService.ShowMessageAsync(
-                "Ошибка выбора директории",
-                "Не удалось открыть окно выбора папки. Подробности записаны в журнал.");
-        }
+            catch (Exception ex)
+            {
+                App.Services.GetRequiredService<ILogService>().Write("ui.settings.log_directory_picker_failed", LogLevel.Warning, LogStatus.Failed, "Каталог журналирования не выбран", ex, nameof(SettingsPage), properties: LogProps.Create("ErrorCode", "LOG_DIRECTORY_PICKER_FAILED"));
+                await _dialogService.ShowMessageAsync(
+                    "Ошибка выбора директории",
+                    "Не удалось открыть окно выбора папки. Подробности записаны в журнал.");
+            }
+        });
     }
 
     private static string CleanDescription(string desc)

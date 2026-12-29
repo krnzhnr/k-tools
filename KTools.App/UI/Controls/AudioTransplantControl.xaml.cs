@@ -101,34 +101,43 @@ public sealed partial class AudioTransplantControl : UserControl
         e.Handled = true;
     }
 
-    private async void SourceCard_Drop(object sender, DragEventArgs e)
+    private void SourceCard_Drop(object sender, DragEventArgs e)
     {
-        e.Handled = true;
-        var files = await GetDroppedFilesAsync(e);
-        if (files.Count > 0)
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            SourcePathTextBox.Text = files[0];
-        }
+            e.Handled = true;
+            var files = await GetDroppedFilesAsync(e);
+            if (files.Count > 0)
+            {
+                SourcePathTextBox.Text = files[0];
+            }
+        });
     }
 
-    private async void DestCard_Drop(object sender, DragEventArgs e)
+    private void DestCard_Drop(object sender, DragEventArgs e)
     {
-        e.Handled = true;
-        var files = await GetDroppedFilesAsync(e);
-        if (files.Count > 0)
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            DestPathTextBox.Text = files[0];
-        }
+            e.Handled = true;
+            var files = await GetDroppedFilesAsync(e);
+            if (files.Count > 0)
+            {
+                DestPathTextBox.Text = files[0];
+            }
+        });
     }
 
-    private async void SubtitlesCard_Drop(object sender, DragEventArgs e)
+    private void SubtitlesCard_Drop(object sender, DragEventArgs e)
     {
-        e.Handled = true;
-        var files = await GetDroppedFilesAsync(e);
-        if (files.Count > 0)
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            SubtitlesPathTextBox.Text = files[0];
-        }
+            e.Handled = true;
+            var files = await GetDroppedFilesAsync(e);
+            if (files.Count > 0)
+            {
+                SubtitlesPathTextBox.Text = files[0];
+            }
+        });
     }
 
     private static async Task<List<string>> GetDroppedFilesAsync(DragEventArgs e)
@@ -152,31 +161,40 @@ public sealed partial class AudioTransplantControl : UserControl
 
     #region Кнопки Обзора Файлов
 
-    private async void BrowseSource_Click(object sender, RoutedEventArgs e)
+    private void BrowseSource_Click(object sender, RoutedEventArgs e)
     {
-        string? file = await PickSingleFileAsync(new[] { ".mkv", ".mp4", ".avi", ".m2ts", ".ts", ".wav", ".flac", ".mp3", ".aac", ".ac3", ".dts", ".mka" });
-        if (!string.IsNullOrEmpty(file))
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            SourcePathTextBox.Text = file;
-        }
+            string? file = await PickSingleFileAsync(new[] { ".mkv", ".mp4", ".avi", ".m2ts", ".ts", ".wav", ".flac", ".mp3", ".aac", ".ac3", ".dts", ".mka" });
+            if (!string.IsNullOrEmpty(file))
+            {
+                SourcePathTextBox.Text = file;
+            }
+        });
     }
 
-    private async void BrowseDest_Click(object sender, RoutedEventArgs e)
+    private void BrowseDest_Click(object sender, RoutedEventArgs e)
     {
-        string? file = await PickSingleFileAsync(new[] { ".mkv", ".mp4", ".avi", ".m2ts", ".ts", ".webm" });
-        if (!string.IsNullOrEmpty(file))
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            DestPathTextBox.Text = file;
-        }
+            string? file = await PickSingleFileAsync(new[] { ".mkv", ".mp4", ".avi", ".m2ts", ".ts", ".webm" });
+            if (!string.IsNullOrEmpty(file))
+            {
+                DestPathTextBox.Text = file;
+            }
+        });
     }
 
-    private async void BrowseSubtitles_Click(object sender, RoutedEventArgs e)
+    private void BrowseSubtitles_Click(object sender, RoutedEventArgs e)
     {
-        string? file = await PickSingleFileAsync(new[] { ".ass", ".srt", ".vtt", ".ssa" });
-        if (!string.IsNullOrEmpty(file))
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            SubtitlesPathTextBox.Text = file;
-        }
+            string? file = await PickSingleFileAsync(new[] { ".ass", ".srt", ".vtt", ".ssa" });
+            if (!string.IsNullOrEmpty(file))
+            {
+                SubtitlesPathTextBox.Text = file;
+            }
+        });
     }
 
     private void ClearSubtitles_Click(object sender, RoutedEventArgs e)
@@ -249,38 +267,41 @@ public sealed partial class AudioTransplantControl : UserControl
         _destProbeSeq++;
     }
 
-    private async void SourcePathTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    private void SourcePathTextBox_TextChanged(object sender, TextChangedEventArgs e)
     {
-        if (_isUpdatingUi || _activeScript is not AudioTransplantScript script) return;
-
-        string path = SourcePathTextBox.Text.Trim();
-        script.SourceFilePath = path;
-
-        if (!File.Exists(path))
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
+            if (_isUpdatingUi || _activeScript is not AudioTransplantScript script) return;
+
+            string path = SourcePathTextBox.Text.Trim();
+            script.SourceFilePath = path;
+
+            if (!File.Exists(path))
+            {
+                CancelSourceProbe();
+                SourceTrackComboBox.Items.Clear();
+                SourceTrackComboBox.PlaceholderText = "Сначала выберите файл источника...";
+                return;
+            }
+
+            // Debounce быстрого ввода: предыдущая отложенная проба отменяется,
+            // актуальная забирает свежий порядковый номер (ишью #90).
             CancelSourceProbe();
-            SourceTrackComboBox.Items.Clear();
-            SourceTrackComboBox.PlaceholderText = "Сначала выберите файл источника...";
-            return;
-        }
+            _sourceProbeCts = new CancellationTokenSource();
+            CancellationToken probeToken = _sourceProbeCts.Token;
+            int probeSeq = _sourceProbeSeq;
 
-        // Debounce быстрого ввода: предыдущая отложенная проба отменяется,
-        // актуальная забирает свежий порядковый номер (ишью #90).
-        CancelSourceProbe();
-        _sourceProbeCts = new CancellationTokenSource();
-        CancellationToken probeToken = _sourceProbeCts.Token;
-        int probeSeq = _sourceProbeSeq;
+            try
+            {
+                await Task.Delay(ProbeDebounceMs, probeToken);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
 
-        try
-        {
-            await Task.Delay(ProbeDebounceMs, probeToken);
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-
-        await PopulateSourceTracksAsync(path, probeSeq, probeToken);
+            await PopulateSourceTracksAsync(path, probeSeq, probeToken);
+        });
     }
 
     private async Task PopulateSourceTracksAsync(string filePath, int probeSeq, CancellationToken probeToken)
@@ -355,41 +376,44 @@ public sealed partial class AudioTransplantControl : UserControl
         }
     }
 
-    private async void DestPathTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    private void DestPathTextBox_TextChanged(object sender, TextChangedEventArgs e)
     {
-        if (_isUpdatingUi || _activeScript is not AudioTransplantScript script) return;
-
-        string path = DestPathTextBox.Text.Trim();
-        script.DestFilePath = path;
-
-        script.FilesQueue.Clear();
-        if (!File.Exists(path))
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
+            if (_isUpdatingUi || _activeScript is not AudioTransplantScript script) return;
+
+            string path = DestPathTextBox.Text.Trim();
+            script.DestFilePath = path;
+
+            script.FilesQueue.Clear();
+            if (!File.Exists(path))
+            {
+                CancelDestProbe();
+                DestTrackComboBox.Items.Clear();
+                DestTrackComboBox.PlaceholderText = "Сначала выберите целевое видео...";
+                return;
+            }
+
+            script.FilesQueue.Add(new FileQueueItem(path, _settingsManager));
+
+            // Debounce быстрого ввода: предыдущая отложенная проба отменяется,
+            // актуальная забирает свежий порядковый номер (ишью #90).
             CancelDestProbe();
-            DestTrackComboBox.Items.Clear();
-            DestTrackComboBox.PlaceholderText = "Сначала выберите целевое видео...";
-            return;
-        }
+            _destProbeCts = new CancellationTokenSource();
+            CancellationToken probeToken = _destProbeCts.Token;
+            int probeSeq = _destProbeSeq;
 
-        script.FilesQueue.Add(new FileQueueItem(path, _settingsManager));
+            try
+            {
+                await Task.Delay(ProbeDebounceMs, probeToken);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
 
-        // Debounce быстрого ввода: предыдущая отложенная проба отменяется,
-        // актуальная забирает свежий порядковый номер (ишью #90).
-        CancelDestProbe();
-        _destProbeCts = new CancellationTokenSource();
-        CancellationToken probeToken = _destProbeCts.Token;
-        int probeSeq = _destProbeSeq;
-
-        try
-        {
-            await Task.Delay(ProbeDebounceMs, probeToken);
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-
-        await PopulateDestTracksAsync(path, probeSeq, probeToken);
+            await PopulateDestTracksAsync(path, probeSeq, probeToken);
+        });
     }
 
     private async Task PopulateDestTracksAsync(string filePath, int probeSeq, CancellationToken probeToken)
@@ -488,51 +512,54 @@ public sealed partial class AudioTransplantControl : UserControl
         }
     }
 
-    private async void OpenSyncWindowButton_Click(object sender, RoutedEventArgs e)
+    private void OpenSyncWindowButton_Click(object sender, RoutedEventArgs e)
     {
-        string sourcePath = SourcePathTextBox.Text.Trim();
-        string destPath = DestPathTextBox.Text.Trim();
-
-        var dialogService = App.Services.GetRequiredService<IDialogService>();
-
-        if (string.IsNullOrEmpty(sourcePath) || !File.Exists(sourcePath))
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            await dialogService.ShowMessageAsync("Файлы не выбраны", "Пожалуйста, сначала укажите существующий исходный файл (Этап 1).");
-            return;
-        }
+            string sourcePath = SourcePathTextBox.Text.Trim();
+            string destPath = DestPathTextBox.Text.Trim();
 
-        if (string.IsNullOrEmpty(destPath) || !File.Exists(destPath))
-        {
-            await dialogService.ShowMessageAsync("Файлы не выбраны", "Пожалуйста, сначала укажите существующее целевое видео (Этап 2).");
-            return;
-        }
+            var dialogService = App.Services.GetRequiredService<IDialogService>();
 
-        int sourceTrackIndex = 0;
-        if (SourceTrackComboBox.SelectedItem is ComboBoxItem sourceItem && sourceItem.Tag is int sIdx)
-        {
-            sourceTrackIndex = sIdx;
-        }
-
-        int destTrackIndex = 0;
-        if (DestTrackComboBox.SelectedItem is ComboBoxItem destItem && destItem.Tag is int dIdx)
-        {
-            destTrackIndex = dIdx;
-        }
-
-        var waveformService = App.Services.GetRequiredService<IAudioWaveformService>();
-        var syncWindow = new AudioSyncWindow(waveformService, destPath, destTrackIndex, sourcePath, sourceTrackIndex);
-
-        syncWindow.Closed += (s, args) =>
-        {
-            if (syncWindow.IsConfirmed && _activeScript is AudioTransplantScript script)
+            if (string.IsNullOrEmpty(sourcePath) || !File.Exists(sourcePath))
             {
-                int userShift = syncWindow.UserShiftMs;
-                script.ShiftMs = userShift;
-                UpdateShiftStatusText(userShift);
+                await dialogService.ShowMessageAsync("Файлы не выбраны", "Пожалуйста, сначала укажите существующий исходный файл (Этап 1).");
+                return;
             }
-        };
 
-        syncWindow.Activate();
+            if (string.IsNullOrEmpty(destPath) || !File.Exists(destPath))
+            {
+                await dialogService.ShowMessageAsync("Файлы не выбраны", "Пожалуйста, сначала укажите существующее целевое видео (Этап 2).");
+                return;
+            }
+
+            int sourceTrackIndex = 0;
+            if (SourceTrackComboBox.SelectedItem is ComboBoxItem sourceItem && sourceItem.Tag is int sIdx)
+            {
+                sourceTrackIndex = sIdx;
+            }
+
+            int destTrackIndex = 0;
+            if (DestTrackComboBox.SelectedItem is ComboBoxItem destItem && destItem.Tag is int dIdx)
+            {
+                destTrackIndex = dIdx;
+            }
+
+            var waveformService = App.Services.GetRequiredService<IAudioWaveformService>();
+            var syncWindow = new AudioSyncWindow(waveformService, destPath, destTrackIndex, sourcePath, sourceTrackIndex);
+
+            syncWindow.Closed += (s, args) =>
+            {
+                if (syncWindow.IsConfirmed && _activeScript is AudioTransplantScript script)
+                {
+                    int userShift = syncWindow.UserShiftMs;
+                    script.ShiftMs = userShift;
+                    UpdateShiftStatusText(userShift);
+                }
+            };
+
+            syncWindow.Activate();
+        });
     }
 
     private void UpdateShiftStatusText(int shiftMs)

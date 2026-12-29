@@ -181,14 +181,20 @@ public sealed partial class TimingCalculatorPage
         return false;
     }
 
-    private async void PasteBefore_Click(object sender, RoutedEventArgs e)
+    private void PasteBefore_Click(object sender, RoutedEventArgs e)
     {
-        await PasteFromClipboardAsync(TimeBeforeBox);
+        UiEventGuard.Run(_logService, SourceName, async () =>
+        {
+            await PasteFromClipboardAsync(TimeBeforeBox);
+        });
     }
 
-    private async void PasteAfter_Click(object sender, RoutedEventArgs e)
+    private void PasteAfter_Click(object sender, RoutedEventArgs e)
     {
-        await PasteFromClipboardAsync(TimeAfterBox);
+        UiEventGuard.Run(_logService, SourceName, async () =>
+        {
+            await PasteFromClipboardAsync(TimeAfterBox);
+        });
     }
 
     private async System.Threading.Tasks.Task PasteFromClipboardAsync(TextBox textBox)

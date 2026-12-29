@@ -474,16 +474,19 @@ public sealed class WhatsNewDialog : ContentDialog
         return panel;
     }
 
-    private async void OnLoaded(object sender, RoutedEventArgs e)
+    private void OnLoaded(object sender, RoutedEventArgs e)
     {
-        FitScrollToWindow();
-        if (XamlRoot != null)
+        UiEventGuard.Run(App.Services.GetRequiredService<ILogService>(), SourceName, async () =>
         {
-            XamlRoot.Changed += OnXamlRootChanged;
-        }
+            FitScrollToWindow();
+            if (XamlRoot != null)
+            {
+                XamlRoot.Changed += OnXamlRootChanged;
+            }
 
-        // Метод не бросает исключений: все отказы уходят в заглушку.
-        await InitializeArtAsync(_closeCts.Token);
+            // Метод не бросает исключений: все отказы уходят в заглушку.
+            await InitializeArtAsync(_closeCts.Token);
+        });
     }
 
     /// <summary>
