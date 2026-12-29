@@ -97,7 +97,7 @@ public static class Program
                 return SuccessExitCode;
             }
 
-            return ForwardToPrimaryInstance(
+            return RunPrimaryInstanceHandoff(
                 args,
                 arguments => PendingArgsChannel.TryWrite(
                     PendingArgsChannel.ResolveDirectory(),
@@ -105,7 +105,7 @@ public static class Program
                     out string? errorCode)
                     ? null
                     : errorCode ?? PendingArgsWriteFailedCode,
-                () => RedirectActivation(instance));
+                () => RedirectActivationAsync(instance));
         }
         catch (Exception ex)
         {
@@ -191,10 +191,49 @@ public static class Program
         }
     }
 
-    public static int ForwardToPrimaryInstance(
+    /// <summary>
+    /// Передаёт аргументы основному экземпляру, выполняя рукопожатие асинхронно
+    /// в цикле сообщений DispatcherQueue. Main остаётся синхронным ради [STAThread]:
+    /// асинхронный Main теряет STA-апартамент, необходимый WinUI.
+    /// </summary>
+    private static int RunPrimaryInstanceHandoff(
         IReadOnlyList<string> args,
         Func<IReadOnlyList<string>, string?> writeArgs,
-        Action redirectActivation)
+        Func<Task> redirectActivation)
+    {
+        int exitCode = HandoffFailedExitCode;
+        DispatcherQueueController controller = DispatcherQueueController.CreateOnCurrentThread();
+        DispatcherQueue queue = controller.DispatcherQueue;
+        try
+        {
+            Task<int> handoff = ForwardToPrimaryInstanceAsync(args, writeArgs, redirectActivation);
+            _ = handoff.ContinueWith(
+                completed =>
+                {
+                    int code = completed.IsCompletedSuccessfully ? completed.Result : HandoffFailedExitCode;
+                    queue.TryEnqueue(() =>
+                    {
+                        exitCode = code;
+                        queue.EnqueueEventLoopExit();
+                    });
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default);
+            queue.RunEventLoop();
+        }
+        finally
+        {
+            controller.ShutdownQueue();
+        }
+
+        return exitCode;
+    }
+
+    public static async Task<int> ForwardToPrimaryInstanceAsync(
+        IReadOnlyList<string> args,
+        Func<IReadOnlyList<string>, string?> writeArgs,
+        Func<Task> redirectActivation)
     {
         ArgumentNullException.ThrowIfNull(args);
         ArgumentNullException.ThrowIfNull(writeArgs);
@@ -219,7 +258,7 @@ public static class Program
 
         try
         {
-            redirectActivation();
+            await redirectActivation();
             return SuccessExitCode;
         }
         catch (Exception ex)
@@ -229,10 +268,10 @@ public static class Program
         }
     }
 
-    private static void RedirectActivation(AppInstance instance)
+    private static async Task RedirectActivationAsync(AppInstance instance)
     {
         AppActivationArguments activationArgs = AppInstance.GetCurrent().GetActivatedEventArgs();
-        instance.RedirectActivationToAsync(activationArgs).AsTask().GetAwaiter().GetResult();
+        await instance.RedirectActivationToAsync(activationArgs).AsTask();
     }
 
     private static void OnInstanceActivated(object? sender, AppActivationArguments args)

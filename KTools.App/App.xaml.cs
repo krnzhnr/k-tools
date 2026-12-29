@@ -56,6 +56,7 @@ public partial class App : Application
 
     private static ILogService? _logService;
     private static ISettingsManager? _settingsManager;
+    private static Task? _settingsInitializationTask;
     private static CrashCoordinator? _crashCoordinator;
     private static int _servicesDisposed;
     private static readonly object ArgsWatcherGate = new();
@@ -157,9 +158,11 @@ public partial class App : Application
                 // При сбое мигратор включает legacy-режим, приложение стартует «по-старому».
                 // Ишью 142: конструктор настроек чистый, чтение диска и настройка журнала —
                 // явным вызовом InitializeAsync после миграции (метод завершается синхронно).
+                // C2: задача инициализации стартует здесь и асинхронно ожидается в OnLaunched
+                // до первого кадра, чтобы не блокировать UI-поток синхронным ожиданием.
                 Services.GetRequiredService<IUserDataMigrator>().EnsureMigrated();
                 _settingsManager = Services.GetRequiredService<ISettingsManager>();
-                _settingsManager.InitializeAsync().GetAwaiter().GetResult();
+                _settingsInitializationTask = _settingsManager.InitializeAsync();
                 return _settingsManager;
             });
     }
@@ -891,11 +894,18 @@ public partial class App : Application
     /// Вызывается при запуске приложения.
     /// Инициализирует логирование, настройки и главное окно.
     /// </summary>
-    protected override void OnLaunched(
+    protected override async void OnLaunched(
         LaunchActivatedEventArgs args)
     {
         try
         {
+            // C2: инициализация настроек завершается до первого кадра и первого
+            // бизнес-события; задача стартует в конструкторе, ожидание асинхронное.
+            if (_settingsInitializationTask is not null)
+            {
+                await _settingsInitializationTask;
+            }
+
             // Инициализируем логирование при старте приложения
             ILogService logService = InitializeStartupLogging();
 

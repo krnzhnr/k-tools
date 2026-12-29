@@ -320,6 +320,9 @@ internal sealed class LogSubscriberHub
         {
             try
             {
+                // C2: синхронное ожидание оставлено намеренно — Run работает на
+                // выделенном фоновом потоке насоса подписчика (LongRunning, не UI)
+                // и завершается, когда канал закрыт (Complete/TryComplete).
                 ChannelReader<SubscriberItem> reader = _channel.Reader;
                 while (reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
                 {

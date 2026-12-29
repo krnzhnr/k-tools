@@ -724,7 +724,12 @@ public sealed class WhatsNewDialog : ContentDialog
                 ready.Task,
                 System.Threading.Tasks.Task.Delay(SwitchTimeoutMs, token));
             token.ThrowIfCancellationRequested();
-            return ready.Task.IsCompletedSuccessfully && ready.Task.Result;
+            if (!ready.Task.IsCompletedSuccessfully)
+            {
+                return false;
+            }
+
+            return await ready.Task;
         }
         catch (OperationCanceledException)
         {

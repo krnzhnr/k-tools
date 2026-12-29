@@ -24,7 +24,7 @@ public class StartupOrchestrationTests
         string source = ReadAppSource();
         string region = ExtractRegion(
             source,
-            "protected override void OnLaunched(",
+            "protected override async void OnLaunched(",
             "private static void WriteDiagnosticsStatus(");
 
         // Act and assert: синхронных блокировок в стартовом пути нет.
@@ -44,7 +44,7 @@ public class StartupOrchestrationTests
         string source = ReadAppSource();
         string region = ExtractRegion(
             source,
-            "protected override void OnLaunched(",
+            "protected override async void OnLaunched(",
             "private static void WriteDiagnosticsStatus(");
 
         // Act
