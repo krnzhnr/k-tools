@@ -2,7 +2,6 @@
 using KTools_App.Services.Contracts;
 using KTools_App.ViewModels;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -20,7 +19,9 @@ public sealed partial class DependencySetupPage : Page
     /// <summary>
     /// Предоставляет доступ к модели представления страницы настройки зависимостей.
     /// </summary>
-    public DependencySetupViewModel ViewModel { get; }
+    public DependencySetupViewModel ViewModel { get; private set; } = null!;
+
+    private IDependencyManager _dependencyManager = null!;
 
     /// <summary>
     /// Словарь активных анимаций прокрутки (бегущих строк) для длинных текстов статусов.
@@ -28,11 +29,12 @@ public sealed partial class DependencySetupPage : Page
     private readonly Dictionary<TextBlock, Storyboard> _activeAnimations = new();
 
     /// <summary>
-    /// Инициализирует новый экземпляр DependencySetupPage, разрешая зависимости через DI.
+    /// Инициализирует новый экземпляр DependencySetupPage. Зависимости и модель
+    /// представления приходят из параметра навигации в <see cref="OnNavigatedTo"/>:
+    /// страница создаётся фреймом WinUI без конструктора с параметрами.
     /// </summary>
     public DependencySetupPage()
     {
-        ViewModel = App.Services.GetRequiredService<DependencySetupViewModel>();
         InitializeComponent();
     }
 
@@ -42,6 +44,11 @@ public sealed partial class DependencySetupPage : Page
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
         base.OnNavigatedTo(e);
+        if (e.Parameter is PageNavigationParameter navigation)
+        {
+            ViewModel = navigation.Context.CreateDependencySetupViewModel();
+            _dependencyManager = navigation.Context.DependencyManager;
+        }
     }
 
     /// <summary>
@@ -182,9 +189,9 @@ public sealed partial class DependencySetupPage : Page
     internal Button RefreshButtonForSelfTest => RefreshButton;
 
     /// <summary>
-    /// Смоук-хук (tools/smoke.py, шаг dependencies-page): менеджер зависимостей
-    /// из корня композиции — через него шаг сверяет реестр зависимостей и статусы.
+    /// Смоук-хук (tools/smoke.py, шаг dependencies-page): менеджер зависимостей,
+    /// переданный странице из корня композиции, — через него шаг сверяет реестр
+    /// зависимостей и статусы.
     /// </summary>
-    internal IDependencyManager DependencyManagerForSelfTest
-        => App.Services.GetRequiredService<IDependencyManager>();
+    internal IDependencyManager DependencyManagerForSelfTest => _dependencyManager;
 }

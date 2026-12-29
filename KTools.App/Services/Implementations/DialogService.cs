@@ -1,6 +1,7 @@
 ﻿// -*- coding: utf-8 -*-
 using KTools_App.Core;
 using KTools_App.Services.Contracts;
+using KTools_App.ViewModels;
 
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -16,6 +17,23 @@ public sealed class DialogService : IDialogService
 {
     private static readonly SemaphoreSlim DialogSemaphore = new(1, 1);
     private Microsoft.UI.Xaml.XamlRoot? _xamlRoot;
+    private readonly ILogService? _logService;
+    private readonly Func<SettingsViewModel>? _settingsViewModelFactory;
+
+    /// <summary>
+    /// Инициализирует службу диалоговых окон. Зависимости окна изменений
+    /// необязательны, чтобы headless-тесты могли создавать службу без UI;
+    /// в рабочем приложении они передаются из корня композиции.
+    /// </summary>
+    /// <param name="logService">Журнал приложения.</param>
+    /// <param name="settingsViewModelFactory">Фабрика модели представления настроек (отложенная, без цикла DI).</param>
+    public DialogService(
+        ILogService? logService = null,
+        Func<SettingsViewModel>? settingsViewModelFactory = null)
+    {
+        _logService = logService;
+        _settingsViewModelFactory = settingsViewModelFactory;
+    }
 
     /// <summary>
     /// Устанавливает или динамически возвращает корневой элемент XAML для привязки ContentDialog.
@@ -431,7 +449,14 @@ public sealed class DialogService : IDialogService
                     + "Убедитесь, что главное окно создано или установите свойство XamlRoot перед вызовом ShowWhatsNewAsync.");
             }
 
-            var dialog = new UI.Dialogs.WhatsNewDialog(notes)
+            if (_logService is null || _settingsViewModelFactory is null)
+            {
+                throw new InvalidOperationException(
+                    "Служба диалогов создана без зависимостей окна изменений. "
+                    + "Передайте журнал и фабрику модели представления настроек из корня композиции.");
+            }
+
+            var dialog = new UI.Dialogs.WhatsNewDialog(notes, _settingsViewModelFactory(), _logService)
             {
                 XamlRoot = xamlRoot
             };

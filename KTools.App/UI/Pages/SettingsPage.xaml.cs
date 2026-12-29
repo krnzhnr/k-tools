@@ -4,7 +4,6 @@ using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
 using KTools_App.ViewModels;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -19,9 +18,9 @@ public partial class SettingsPage : Page
     private const string SourceName = nameof(SettingsPage);
     private static readonly TimeSpan HelpFlyoutRebuildDelay = TimeSpan.FromMilliseconds(400);
 
-    private ISettingsManager _settingsManager => App.Services.GetRequiredService<ISettingsManager>();
-    private IDialogService _dialogService => App.Services.GetRequiredService<IDialogService>();
-    private ILogService _logService => App.Services.GetRequiredService<ILogService>();
+    private ISettingsManager _settingsManager = null!;
+    private IDialogService _dialogService = null!;
+    private ILogService _logService = null!;
 
     private List<TemplateItem> _searchTemplates = new();
     private List<TemplateItem> _replaceTemplates = new();
@@ -32,14 +31,15 @@ public partial class SettingsPage : Page
     /// <summary>
     /// Предоставляет доступ к модели представления страницы настроек.
     /// </summary>
-    public SettingsViewModel ViewModel { get; }
+    public SettingsViewModel ViewModel { get; private set; } = null!;
 
     /// <summary>
-    /// Инициализирует новый экземпляр SettingsPage, разрешая зависимости через DI.
+    /// Инициализирует новый экземпляр SettingsPage. Зависимости и модель
+    /// представления приходят из параметра навигации в <see cref="OnNavigatedTo"/>:
+    /// страница создаётся фреймом WinUI без конструктора с параметрами.
     /// </summary>
     public SettingsPage()
     {
-        ViewModel = App.Services.GetRequiredService<SettingsViewModel>();
         InitializeComponent();
         this.Loaded += SettingsPage_Loaded;
 
@@ -113,9 +113,16 @@ public partial class SettingsPage : Page
     protected override void OnNavigatedTo(Microsoft.UI.Xaml.Navigation.NavigationEventArgs e)
     {
         base.OnNavigatedTo(e);
-        if (e.Parameter is string action && action == "scroll_to_updates")
+        if (e.Parameter is PageNavigationParameter navigation)
         {
-            _scrollToUpdatesPending = true;
+            ViewModel = navigation.Context.SettingsViewModel;
+            _settingsManager = navigation.Context.SettingsManager;
+            _dialogService = navigation.Context.DialogService;
+            _logService = navigation.Context.LogService;
+            if (navigation.Payload is string action && action == "scroll_to_updates")
+            {
+                _scrollToUpdatesPending = true;
+            }
         }
     }
 
@@ -159,7 +166,7 @@ public partial class SettingsPage : Page
         }
         catch (Exception ex)
         {
-            App.Services.GetRequiredService<ILogService>().Write("ui.settings.log_directory_picker_failed", LogLevel.Warning, LogStatus.Failed, "Каталог журналирования не выбран", ex, nameof(SettingsPage), properties: LogProps.Create("ErrorCode", "LOG_DIRECTORY_PICKER_FAILED"));
+            _logService.Write("ui.settings.log_directory_picker_failed", LogLevel.Warning, LogStatus.Failed, "Каталог журналирования не выбран", ex, nameof(SettingsPage), properties: LogProps.Create("ErrorCode", "LOG_DIRECTORY_PICKER_FAILED"));
             await _dialogService.ShowMessageAsync(
                 "Ошибка выбора директории",
                 "Не удалось открыть окно выбора папки. Подробности записаны в журнал.");

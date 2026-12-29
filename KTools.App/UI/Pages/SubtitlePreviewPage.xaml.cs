@@ -4,7 +4,6 @@ using System.ComponentModel;
 using KTools_App.Infrastructure;
 using KTools_App.ViewModels;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Documents;
@@ -28,7 +27,7 @@ public sealed partial class SubtitlePreviewPage : Page
     private static readonly Microsoft.UI.Input.InputSystemCursor HandCursor =
         Microsoft.UI.Input.InputSystemCursor.Create(Microsoft.UI.Input.InputSystemCursorShape.Hand);
 
-    private IAssParser _assParser => App.Services.GetRequiredService<IAssParser>();
+    private readonly IAssParser _assParser;
     /// <summary>
     /// Предоставляет доступ к элементу заголовка окна для интеграции с TitleBar.
     /// </summary>
@@ -47,9 +46,12 @@ public sealed partial class SubtitlePreviewPage : Page
     /// <summary>
     /// Инициализирует новый экземпляр класса SubtitlePreviewPage.
     /// </summary>
-    public SubtitlePreviewPage(SubtitlePreviewViewModel viewModel)
+    /// <param name="viewModel">Модель представления предпросмотра.</param>
+    /// <param name="assParser">Парсер ASS-субтитров.</param>
+    public SubtitlePreviewPage(SubtitlePreviewViewModel viewModel, IAssParser assParser)
     {
-        ViewModel = viewModel;
+        _assParser = assParser ?? throw new ArgumentNullException(nameof(assParser));
+        ViewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
         InitializeComponent();
 
 

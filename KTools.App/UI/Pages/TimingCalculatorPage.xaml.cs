@@ -6,12 +6,12 @@ using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Navigation;
 
 using Windows.ApplicationModel.DataTransfer;
 
@@ -65,10 +65,11 @@ public sealed partial class TimingCalculatorPage
 
     // AutomationId кнопки удаления записи из шаблона карточки истории (XAML).
     private const string DeleteHistoryEntryAutomationId = "DeleteHistoryEntryButton";
-    private readonly ILogService _logService;
-    private readonly ISettingsManager _settingsManager;
+    private ILogService _logService = null!;
+    private ISettingsManager _settingsManager = null!;
     private bool _isUpdatingText = false;
     private bool _isRestoringHistory;
+    private bool _initialized;
 
     /// <summary>Максимальное число записей истории (старейшие вытесняются первыми).</summary>
     public const int MaxHistoryCount = 20;
@@ -90,11 +91,14 @@ public sealed partial class TimingCalculatorPage
     private const string DefaultTime = "0:00:00.000";
     private const int MaskLength = 11;
 
+    /// <summary>
+    /// Инициализирует калькулятор сдвига таймингов. Зависимости приходят из
+    /// параметра навигации в <see cref="OnNavigatedTo"/>: страница создаётся
+    /// фреймом WinUI без конструктора с параметрами.
+    /// </summary>
     public TimingCalculatorPage()
     {
         InitializeComponent();
-        _logService = App.Services.GetRequiredService<ILogService>();
-        _settingsManager = App.Services.GetRequiredService<ISettingsManager>();
 
         // Сброс фокуса при клике на свободную область страницы.
         // Используем Tapped вместо PointerPressed, чтобы сброс фокуса выполнялся ПОСЛЕ
@@ -110,9 +114,25 @@ public sealed partial class TimingCalculatorPage
                 e.Handled = true;
             }
         }), true);
+    }
 
-        // Восстановление истории до первого расчёта, чтобы стартовое нулевое
-        // состояние не попадало в историю без действий пользователя.
+    /// <summary>
+    /// Применяет сервисы UI-слоя из параметра навигации и восстанавливает историю
+    /// перед первым расчётом, чтобы стартовое нулевое состояние не попало в
+    /// историю без действий пользователя.
+    /// </summary>
+    protected override void OnNavigatedTo(NavigationEventArgs e)
+    {
+        base.OnNavigatedTo(e);
+        if (_initialized || e.Parameter is not PageNavigationParameter navigation)
+        {
+            return;
+        }
+
+        _logService = navigation.Context.LogService;
+        _settingsManager = navigation.Context.SettingsManager;
+        _initialized = true;
+
         RestoreHistory();
         _isRestoringHistory = true;
         try

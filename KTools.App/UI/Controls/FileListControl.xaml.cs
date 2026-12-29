@@ -13,7 +13,6 @@ using KTools_App.Scripts;
 using KTools_App.Services.Contracts;
 using KTools_App.ViewModels;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -431,6 +430,7 @@ public sealed partial class FileListControl : UserControl
     private readonly ILogService _logService;
     private readonly ISettingsManager _settingsManager;
     private readonly IPathManager _pathManager;
+    private readonly IDialogService _dialogService;
 
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcherQueue =
         Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
@@ -453,13 +453,22 @@ public sealed partial class FileListControl : UserControl
     private readonly ConcurrentDictionary<FileQueueItem, CancellationTokenSource> _urlInfoSources = new();
 
     /// <summary>
-    /// Инициализирует FileListControl.
+    /// Инициализирует FileListControl с зависимостями, переданными владельцем панели.
     /// </summary>
-    public FileListControl()
+    /// <param name="logService">Журнал приложения.</param>
+    /// <param name="settingsManager">Менеджер настроек приложения.</param>
+    /// <param name="pathManager">Менеджер путей приложения.</param>
+    /// <param name="dialogService">Служба диалоговых окон.</param>
+    public FileListControl(
+        ILogService logService,
+        ISettingsManager settingsManager,
+        IPathManager pathManager,
+        IDialogService dialogService)
     {
-        _logService = App.Services.GetRequiredService<ILogService>();
-        _settingsManager = App.Services.GetRequiredService<ISettingsManager>();
-        _pathManager = App.Services.GetRequiredService<IPathManager>();
+        _logService = logService ?? throw new ArgumentNullException(nameof(logService));
+        _settingsManager = settingsManager ?? throw new ArgumentNullException(nameof(settingsManager));
+        _pathManager = pathManager ?? throw new ArgumentNullException(nameof(pathManager));
+        _dialogService = dialogService ?? throw new ArgumentNullException(nameof(dialogService));
 
         _syncMuxingTimer = _dispatcherQueue.CreateTimer();
         _syncMuxingTimer.Interval = TimeSpan.FromMilliseconds(100);
@@ -1091,7 +1100,7 @@ public sealed partial class FileListControl : UserControl
     {
         if (sender is Button btn && btn.DataContext is FileQueueItem item && item.BitrateData is { } bitrateData)
         {
-            var win = new BitrateViewerWindow(bitrateData);
+            var win = new BitrateViewerWindow(bitrateData, _settingsManager, _logService);
             win.Activate();
         }
     }
@@ -1155,11 +1164,10 @@ public sealed partial class FileListControl : UserControl
             }
 
             var presets = new ObservableCollection<string>(MuxAudioTitlePresets.ToWords(storedPresets));
-            var dialogService = App.Services.GetRequiredService<IDialogService>();
             string? newTitle;
             try
             {
-                newTitle = await dialogService.RenameAudioTitleAsync(oldTitle, matches.Count, presets);
+                newTitle = await _dialogService.RenameAudioTitleAsync(oldTitle, matches.Count, presets);
             }
             catch (Exception ex)
             {
@@ -1482,11 +1490,10 @@ public sealed partial class FileListControl : UserControl
         }
 
         var presets = new ObservableCollection<string>(MuxAudioTitlePresets.ToWords(storedPresets));
-        var dialogService = App.Services.GetRequiredService<IDialogService>();
         string? title;
         try
         {
-            title = await dialogService.AskAudioTitleAsync(
+            title = await _dialogService.AskAudioTitleAsync(
                 addedAudio.Select(a => a.FileName).ToList(),
                 defaultTitle,
                 presets);

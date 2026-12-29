@@ -3,7 +3,6 @@ using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Graphics.Canvas;
 using Microsoft.Graphics.Canvas.Geometry;
 using Microsoft.Graphics.Canvas.UI.Xaml;
@@ -39,6 +38,8 @@ public sealed partial class BitrateViewerWindow : Window
 
     private bool _isHighContrast;
     private readonly UISettings _uiSettings = new();
+    private readonly ISettingsManager _settingsManager;
+    private readonly ILogService _logService;
 
     // Win2D-объекты отрисовки создаются один раз: new CanvasTextFormat и new CanvasStrokeStyle
     // в цикле отрисовки давали лишние аллокации на каждом кадре.
@@ -52,8 +53,19 @@ public sealed partial class BitrateViewerWindow : Window
     private BitrateGraphPalette.GraphColors Palette =>
         BitrateGraphPalette.Resolve(_isHighContrast, type => _uiSettings.GetColorValue(type));
 
-    public BitrateViewerWindow(BitrateAnalysisResult data)
+    /// <summary>
+    /// Инициализирует окно визуализации битрейта.
+    /// </summary>
+    /// <param name="data">Результат анализа битрейта.</param>
+    /// <param name="settingsManager">Менеджер настроек приложения.</param>
+    /// <param name="logService">Журнал приложения.</param>
+    public BitrateViewerWindow(
+        BitrateAnalysisResult data,
+        ISettingsManager settingsManager,
+        ILogService logService)
     {
+        _settingsManager = settingsManager ?? throw new ArgumentNullException(nameof(settingsManager));
+        _logService = logService ?? throw new ArgumentNullException(nameof(logService));
         InitializeComponent();
         ApplyThemeAndBackdrop();
         Closed += OnWindowClosed;
@@ -67,7 +79,7 @@ public sealed partial class BitrateViewerWindow : Window
 
         try
         {
-            string theme = App.Services.GetRequiredService<ISettingsManager>().Theme;
+            string theme = _settingsManager.Theme;
             if (Content is FrameworkElement rootElement)
             {
                 rootElement.RequestedTheme = theme.ToLowerInvariant() switch
@@ -80,7 +92,7 @@ public sealed partial class BitrateViewerWindow : Window
         }
         catch (Exception ex)
         {
-            App.Services.GetRequiredService<ILogService>().Write(
+            _logService.Write(
                 "bitrate_viewer.theme_failed",
                 LogLevel.Warning,
                 LogStatus.PartiallySucceeded,
@@ -96,7 +108,7 @@ public sealed partial class BitrateViewerWindow : Window
 
         try
         {
-            string backdrop = App.Services.GetRequiredService<ISettingsManager>().BackdropType;
+            string backdrop = _settingsManager.BackdropType;
             if (backdrop.Equals("Acrylic", StringComparison.OrdinalIgnoreCase))
             {
                 SystemBackdrop = new Microsoft.UI.Xaml.Media.DesktopAcrylicBackdrop();
@@ -108,7 +120,7 @@ public sealed partial class BitrateViewerWindow : Window
         }
         catch (Exception ex)
         {
-            App.Services.GetRequiredService<ILogService>().Write(
+            _logService.Write(
                 "bitrate_viewer.backdrop_failed",
                 LogLevel.Warning,
                 LogStatus.PartiallySucceeded,
@@ -137,7 +149,7 @@ public sealed partial class BitrateViewerWindow : Window
         catch (Exception ex)
         {
             _isHighContrast = false;
-            App.Services.GetRequiredService<ILogService>().Write(
+            _logService.Write(
                 "bitrate_viewer.contrast_failed",
                 LogLevel.Warning,
                 LogStatus.PartiallySucceeded,

@@ -1,5 +1,6 @@
 ﻿// -*- coding: utf-8 -*-
 using KTools_App.Services.Contracts;
+using KTools_App.UI;
 
 using Microsoft.UI.Xaml.Controls;
 
@@ -12,7 +13,26 @@ namespace KTools_App.Services.Implementations;
 /// </summary>
 public sealed class NavigationService : INavigationService
 {
+    private readonly UiPageContext? _pageContext;
     private Frame? _frame;
+
+    /// <summary>
+    /// Инициализирует службу навигации сервисами UI-слоя из корня композиции.
+    /// Контекст упаковывается в параметр навигации при каждом переходе.
+    /// </summary>
+    /// <param name="pageContext">Сервисы UI-слоя для страниц навигации.</param>
+    public NavigationService(UiPageContext pageContext)
+    {
+        _pageContext = pageContext ?? throw new ArgumentNullException(nameof(pageContext));
+    }
+
+    /// <summary>
+    /// Создаёт службу навигации без контекста страниц для headless-проверок
+    /// контракта без фрейма (в рабочем приложении контекст передаёт DI).
+    /// </summary>
+    public NavigationService()
+    {
+    }
 
     /// <summary>
     /// Устанавливает или возвращает корневой фрейм навигации.
@@ -53,7 +73,9 @@ public sealed class NavigationService : INavigationService
                 + "Установите свойство Frame перед вызовом NavigateTo.");
         }
 
-        _frame.Navigate(pageType, parameter);
+        _frame.Navigate(
+            pageType,
+            _pageContext is null ? parameter : new PageNavigationParameter(_pageContext, parameter));
     }
 
     /// <inheritdoc />

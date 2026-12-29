@@ -1,7 +1,6 @@
 ﻿// -*- coding: utf-8 -*-
 using KTools_App.Services.Contracts;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Graphics.Canvas.UI.Xaml;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
@@ -68,24 +67,6 @@ public sealed partial class AudioSyncWindow : Window
     /// используется смоук-шагом windows-dialogs для ожидания готовности окна.
     /// </summary>
     internal bool IsWaveformLoadingForSelfTest => LoadingRing.IsActive;
-
-    /// <summary>
-    /// Создаёт окно синхронизации для смоук-шага windows-dialogs: сервис
-    /// осциллограмм разрешается из корня композиции здесь, в UI-слое, потому что
-    /// сам шаг лежит вне UI и сторож локатора (ServiceLocatorGuardTests)
-    /// запрещает ему прямое обращение к App.Services.
-    /// </summary>
-    internal static AudioSyncWindow CreateForSelfTest(
-        string destFilePath,
-        int destAudioIndex,
-        string sourceFilePath,
-        int sourceAudioIndex)
-        => new AudioSyncWindow(
-            App.Services.GetRequiredService<IAudioWaveformService>(),
-            destFilePath,
-            destAudioIndex,
-            sourceFilePath,
-            sourceAudioIndex);
 
     public AudioSyncWindow(
         IAudioWaveformService waveformService,

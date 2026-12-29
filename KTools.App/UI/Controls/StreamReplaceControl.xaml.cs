@@ -8,7 +8,6 @@ using KTools_App.Diagnostics;
 using KTools_App.Scripts;
 using KTools_App.Services.Contracts;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -83,6 +82,7 @@ public sealed partial class StreamReplaceControl : UserControl
 
     private readonly ILogService _logService;
     private readonly IMediaProbeService _mediaProbeService;
+    private readonly ISettingsManager _settingsManager;
 
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcherQueue =
         Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
@@ -107,12 +107,19 @@ public sealed partial class StreamReplaceControl : UserControl
     }
 
     /// <summary>
-    /// Инициализирует новый экземпляр StreamReplaceControl.
+    /// Инициализирует контрол замены дорожек зависимостями, переданными рабочей панелью.
     /// </summary>
-    public StreamReplaceControl()
+    /// <param name="logService">Журнал приложения.</param>
+    /// <param name="mediaProbeService">Служба зондирования медиаконтейнеров.</param>
+    /// <param name="settingsManager">Менеджер настроек приложения.</param>
+    public StreamReplaceControl(
+        ILogService logService,
+        IMediaProbeService mediaProbeService,
+        ISettingsManager settingsManager)
     {
-        _logService = App.Services.GetRequiredService<ILogService>();
-        _mediaProbeService = App.Services.GetRequiredService<IMediaProbeService>();
+        _logService = logService ?? throw new ArgumentNullException(nameof(logService));
+        _mediaProbeService = mediaProbeService ?? throw new ArgumentNullException(nameof(mediaProbeService));
+        _settingsManager = settingsManager ?? throw new ArgumentNullException(nameof(settingsManager));
 
         InitializeComponent();
         ReplacementFilesListView.ItemsSource = _replacementFiles;
@@ -931,7 +938,7 @@ public sealed partial class StreamReplaceControl : UserControl
                     {
                         if (!_files.Any(f => f.FilePath.Equals(path, StringComparison.OrdinalIgnoreCase)))
                         {
-                            var item = new FileQueueItem(path, App.Services.GetService<ISettingsManager>());
+                            var item = new FileQueueItem(path, _settingsManager);
                             _files.Add(item);
                         }
                     }

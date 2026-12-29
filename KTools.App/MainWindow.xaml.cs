@@ -8,7 +8,6 @@ using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
 using KTools_App.ViewModels;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -111,6 +110,7 @@ public sealed partial class MainWindow : Window
     private readonly IDialogService _dialogService;
     private readonly IScriptRegistry _scriptRegistry;
     private readonly INavigationService _navigationService;
+    private readonly MainViewModel _mainViewModel;
     private MainViewModel? _updateViewModel;
     private bool _isForcedClose;
     private SizeInt32 _lastWindowSize;
@@ -125,7 +125,8 @@ public sealed partial class MainWindow : Window
         IDependencyManager dependencyManager,
         IDialogService dialogService,
         IScriptRegistry scriptRegistry,
-        INavigationService navigationService)
+        INavigationService navigationService,
+        MainViewModel mainViewModel)
     {
         _logService = logService ?? throw new ArgumentNullException(nameof(logService));
         _settingsManager = settingsManager ?? throw new ArgumentNullException(nameof(settingsManager));
@@ -133,6 +134,7 @@ public sealed partial class MainWindow : Window
         _dialogService = dialogService ?? throw new ArgumentNullException(nameof(dialogService));
         _scriptRegistry = scriptRegistry ?? throw new ArgumentNullException(nameof(scriptRegistry));
         _navigationService = navigationService ?? throw new ArgumentNullException(nameof(navigationService));
+        _mainViewModel = mainViewModel ?? throw new ArgumentNullException(nameof(mainViewModel));
 
         try
         {
@@ -335,8 +337,14 @@ public sealed partial class MainWindow : Window
 
             AppWindow.Changed += OnAppWindowChanged;
 
-            // Навигация по умолчанию на главную страницу
-            RootFrame.Navigate(typeof(MainPage));
+            // Навигация по умолчанию на главную страницу: зависимости передаются
+            // конструктором страницы (фрейм для MainPage не используется).
+            RootFrame.Content = new MainPage(
+                _mainViewModel,
+                _navigationService,
+                _logService,
+                _scriptRegistry,
+                _settingsManager);
 
             // Подключение subclass-процедуры для ограничения минимального размера
             // С защитой от ошибок при P/Invoke
@@ -990,7 +998,7 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            _updateViewModel = App.Services.GetRequiredService<MainViewModel>();
+            _updateViewModel = _mainViewModel;
             _updateViewModel.PropertyChanged += OnUpdateStateChanged;
             SyncUpdatePill();
         }
