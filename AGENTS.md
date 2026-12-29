@@ -39,11 +39,7 @@ KTools — настольное Windows-приложение (x64) для пак
 
 ## 4. Регистрация нового скрипта (`AbstractScript`)
 
-После пункта B2 (`TECH_DEBT.md`) единый список типов скриптов строится в одном месте, из которого выводятся и регистрация в DI, и реестр, и `ScriptCount`; добавление скрипта не требует ручных правок в трёх файлах. До B2 действует старый регламент из трёх точек:
-
-1. `KTools.App/App.xaml.cs` (`ConfigureServices`): `services.AddTransient<Scripts.YourScript>();`
-2. `KTools.Core/Core/ScriptRegistry.cs` (`RegisterScripts`): `_scripts.Add(_serviceProvider.GetRequiredService<Scripts.YourScript>());`
-3. `KTools.Core/Core/AppConstants.cs` (`ScriptMetadata`): константы имени (`YourScriptName`) и описания (`YourScriptDesc`), `ScriptCount` сверяется с фактическим числом.
+После пункта B2 единый источник — статический список типов `ScriptCatalog.ScriptTypes` в `KTools.Core/Core/ScriptCatalog.cs` (порядок = порядок в реестре/навигации). Из него строятся и регистрация в DI (`App.xaml.cs`: цикл по каталогу, `AddTransient(typeof(AbstractScript), scriptType)`), и реестр (`ScriptRegistry` получает `IEnumerable<AbstractScript>` конструктором из DI); `AppConstants.ScriptCount` вычисляется из каталога и сверяется тестом `ScriptCatalogTests` (каталог без дублей покрывает всех конкретных наследников `AbstractScript` в Core). Добавление скрипта = одна правка в каталоге + сам класс скрипта.
 
 ## 5. Процессы и утилиты
 
@@ -75,7 +71,7 @@ KTools — настольное Windows-приложение (x64) для пак
 ## 8. Асинхронность и производительность UI
 
 1. **Запрещено блокировать UI-поток**: `.Result`, `.Wait()`, `.GetAwaiter().GetResult()`, `Thread.Sleep()` в коде, который может выполняться на UI-потоке. Фон — `async/await` + `Task.Run()`, долгие операции пробрасывают `CancellationToken`.
-2. **`async void` — только для UI-обработчиков событий** и только с перехватом исключений в журнал (необработанное исключение в `async void` роняет приложение; ловится лишь `CrashCoordinator`). В не-UI коде `async void` запрещён.
+2. **`async void` — только для UI-событий** и только с перехватом исключений в журнал через единую обёртку `UiEventGuard.Run` (единственный санкционированный `async void` в прод-коде; сторожевой тест `AsyncVoidGuardTests`). Исключение — точка жизненного цикла `App.OnLaunched`, где тело целиком в try/catch с записью исключения в журнал. В не-UI коде `async void` запрещён.
 3. Большие списки (файлы, логи, дорожки) — виртуализированные `ListView`/`ItemsRepeater` с `ItemsStackPanel`; сотни динамических элементов в `StackPanel` внутри `ScrollViewer` запрещены.
 4. Главное окно: базовая ширина 800 DIP, высота 740 DIP (минимум 620); ограничение высоты через `WM_GETMINMAXINFO` (`DisplayArea.WorkArea.Height - 40`) — обязательно для ноутбуков с масштабом 125%+.
 
