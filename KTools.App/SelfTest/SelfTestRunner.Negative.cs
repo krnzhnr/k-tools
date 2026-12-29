@@ -445,7 +445,9 @@ internal static partial class SelfTestRunner
             var viewModel = SubtitlePreviewWindow.CreateViewModelForSelfTest(
                 filterState,
                 settingsGroup,
-                settingsManager);
+                settingsManager,
+                PageContext.CreateAssParser(),
+                PageContext.LogService);
             await viewModel.LoadDataAsync(new[] { missingPath });
 
             int lines = viewModel.SubtitleLines.Count;

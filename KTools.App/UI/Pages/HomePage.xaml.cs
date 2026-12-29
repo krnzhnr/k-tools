@@ -1,14 +1,14 @@
-﻿// -*- coding: utf-8 -*-
+// -*- coding: utf-8 -*-
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
 using KTools_App.UI.Controls;
 using KTools_App.ViewModels;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Navigation;
 
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage;
@@ -23,11 +23,12 @@ namespace KTools_App.UI.Pages;
 public sealed partial class HomePage : Page
 {
     private const string SourceName = nameof(HomePage);
+    private ILogService _logService = null!;
 
     /// <summary>
     /// Предоставляет доступ к модели представления домашней страницы.
     /// </summary>
-    public HomeViewModel ViewModel { get; }
+    public HomeViewModel ViewModel { get; private set; } = null!;
 
     /// <summary>
     /// Счётчик событий перетаскивания: отсекает устаревшие асинхронные проверки
@@ -42,12 +43,26 @@ public sealed partial class HomePage : Page
     private Button? _highlightedCard;
 
     /// <summary>
-    /// Инициализирует новый экземпляр HomePage, разрешая зависимости через DI.
+    /// Инициализирует новый экземпляр HomePage. Зависимости и модель представления
+    /// приходят из параметра навигации в <see cref="OnNavigatedTo"/>: страница
+    /// создаётся фреймом WinUI без конструктора с параметрами.
     /// </summary>
     public HomePage()
     {
-        ViewModel = App.Services.GetRequiredService<HomeViewModel>();
         InitializeComponent();
+    }
+
+    /// <summary>
+    /// Применяет сервисы UI-слоя из параметра навигации.
+    /// </summary>
+    protected override void OnNavigatedTo(NavigationEventArgs e)
+    {
+        base.OnNavigatedTo(e);
+        if (e.Parameter is PageNavigationParameter navigation)
+        {
+            ViewModel = navigation.Context.CreateHomeViewModel();
+            _logService = navigation.Context.LogService;
+        }
     }
 
     /// <summary>
@@ -69,7 +84,7 @@ public sealed partial class HomePage : Page
     /// </summary>
     private void Card_DragOver(object sender, DragEventArgs e)
     {
-        UiEventGuard.Run(App.Services.GetRequiredService<ILogService>(), SourceName, async () =>
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
             // Отложенное завершение: состав пакета читается асинхронно,
             // система считывает AcceptedOperation только после Complete().
@@ -122,7 +137,7 @@ public sealed partial class HomePage : Page
             }
             catch (Exception ex)
             {
-                App.Services.GetRequiredService<ILogService>().Write(
+                _logService.Write(
                     "ui.home.card_drag.failed",
                     LogLevel.Debug,
                     LogStatus.Skipped,
@@ -159,7 +174,7 @@ public sealed partial class HomePage : Page
     /// </summary>
     private void Card_Drop(object sender, DragEventArgs e)
     {
-        UiEventGuard.Run(App.Services.GetRequiredService<ILogService>(), SourceName, async () =>
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
             e.Handled = true;
 
@@ -194,7 +209,7 @@ public sealed partial class HomePage : Page
                     return;
                 }
 
-                App.Services.GetRequiredService<ILogService>().Write(
+                _logService.Write(
                     "ui.home.card_drop.staged",
                     LogLevel.Debug,
                     LogStatus.Succeeded,
@@ -207,7 +222,7 @@ public sealed partial class HomePage : Page
             }
             catch (Exception ex)
             {
-                App.Services.GetRequiredService<ILogService>().Write(
+                _logService.Write(
                     "ui.home.card_drop.failed",
                     LogLevel.Warning,
                     LogStatus.Failed,

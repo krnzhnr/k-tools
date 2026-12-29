@@ -1,4 +1,4 @@
-﻿// -*- coding: utf-8 -*-
+// -*- coding: utf-8 -*-
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
 
@@ -17,16 +17,23 @@ public sealed class ScriptRegistry : IScriptRegistry
     private readonly ILogService _logService;
 
     // Ленивое хранилище скриптов: построение выполняется один раз при первом
-    // доступе к Scripts / GetScriptByName, потокобезопасно. Обращение к диску
-    // отложено до первого доступа.
+    // доступе к Scripts / GetScriptByName, потокобезопасно. Создание реестра
+    // в DI не обращается к диску.
     private readonly Lazy<List<AbstractScript>> _scripts;
 
     /// <summary>
     /// Инициализирует новый экземпляр класса ScriptRegistry с внедрением зависимостей.
-    /// Состав скриптов приходит из DI (регистрация по каталогу <see cref="ScriptCatalog"/>).
-    /// Построение списка отложено до первого доступа.
+    /// Скрипты приходят из DI единым набором <see cref="AbstractScript"/>
+    /// (регистрация по каталогу <see cref="ScriptCatalog"/>); настройки
+    /// по умолчанию инициализируются отложенно при первом доступе.
     /// </summary>
-    public ScriptRegistry(IEnumerable<AbstractScript> scripts, ISettingsManager settingsManager, ILogService logService)
+    /// <param name="scripts">Все зарегистрированные в DI скрипты обработки.</param>
+    /// <param name="settingsManager">Менеджер настроек приложения.</param>
+    /// <param name="logService">Журнал приложения.</param>
+    public ScriptRegistry(
+        IEnumerable<AbstractScript> scripts,
+        ISettingsManager settingsManager,
+        ILogService logService)
     {
         _registeredScripts = scripts ?? throw new ArgumentNullException(nameof(scripts));
         _settingsManager = settingsManager ?? throw new ArgumentNullException(nameof(settingsManager));
@@ -135,7 +142,8 @@ public sealed class ScriptRegistry : IScriptRegistry
 
     /// <summary>
     /// Лениво строит полный список скриптов при первом доступе.
-    /// Состав и порядок задаёт регистрация в DI по каталогу <see cref="ScriptCatalog"/>.
+    /// Набор скриптов получен из DI (<see cref="IEnumerable{AbstractScript}"/>):
+    /// состав и порядок задаёт регистрация по каталогу <see cref="ScriptCatalog"/>.
     /// Вызывается один раз фабрикой
     /// ленивого хранилища, поэтому повторные доступы работу не повторяют.
     /// Инициализация настроек по умолчанию отложена до этого же прохода и не

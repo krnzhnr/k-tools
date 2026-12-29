@@ -559,7 +559,12 @@ internal static partial class SelfTestRunner
                 filterState.TextPatterns.AddRange(rawPatterns);
             }
 
-            var viewModel = SubtitlePreviewWindow.CreateViewModelForSelfTest(filterState, settingsGroup, settingsManager);
+            var viewModel = SubtitlePreviewWindow.CreateViewModelForSelfTest(
+                filterState,
+                settingsGroup,
+                settingsManager,
+                PageContext.CreateAssParser(),
+                PageContext.LogService);
             string[] files = { srtPath };
 
             // Прогрев парсера и кэшей строк — в замер не идёт.

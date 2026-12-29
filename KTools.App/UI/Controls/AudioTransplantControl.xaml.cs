@@ -1,10 +1,9 @@
-﻿// -*- coding: utf-8 -*-
+// -*- coding: utf-8 -*-
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Scripts;
 using KTools_App.Services.Contracts;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -23,6 +22,8 @@ public sealed partial class AudioTransplantControl : UserControl
     private readonly IMediaProbeService _mediaProbeService;
     private readonly ISettingsManager _settingsManager;
     private readonly ILogService _logService;
+    private readonly IDialogService _dialogService;
+    private readonly IAudioWaveformService _audioWaveformService;
     private AbstractScript? _activeScript;
     private bool _isUpdatingUi = false;
 
@@ -84,12 +85,27 @@ public sealed partial class AudioTransplantControl : UserControl
         }
     }
 
-    public AudioTransplantControl()
+    /// <summary>
+    /// Инициализирует контрол пересадки аудио зависимостями, переданными рабочей панелью.
+    /// </summary>
+    /// <param name="mediaProbeService">Служба зондирования медиаконтейнеров.</param>
+    /// <param name="settingsManager">Менеджер настроек приложения.</param>
+    /// <param name="logService">Журнал приложения.</param>
+    /// <param name="dialogService">Служба диалоговых окон.</param>
+    /// <param name="audioWaveformService">Служба осциллограмм аудио.</param>
+    public AudioTransplantControl(
+        IMediaProbeService mediaProbeService,
+        ISettingsManager settingsManager,
+        ILogService logService,
+        IDialogService dialogService,
+        IAudioWaveformService audioWaveformService)
     {
         InitializeComponent();
-        _mediaProbeService = App.Services.GetRequiredService<IMediaProbeService>();
-        _settingsManager = App.Services.GetRequiredService<ISettingsManager>();
-        _logService = App.Services.GetRequiredService<ILogService>();
+        _mediaProbeService = mediaProbeService ?? throw new ArgumentNullException(nameof(mediaProbeService));
+        _settingsManager = settingsManager ?? throw new ArgumentNullException(nameof(settingsManager));
+        _logService = logService ?? throw new ArgumentNullException(nameof(logService));
+        _dialogService = dialogService ?? throw new ArgumentNullException(nameof(dialogService));
+        _audioWaveformService = audioWaveformService ?? throw new ArgumentNullException(nameof(audioWaveformService));
     }
 
     #region Drag & Drop обработчики
@@ -519,17 +535,15 @@ public sealed partial class AudioTransplantControl : UserControl
             string sourcePath = SourcePathTextBox.Text.Trim();
             string destPath = DestPathTextBox.Text.Trim();
 
-            var dialogService = App.Services.GetRequiredService<IDialogService>();
-
             if (string.IsNullOrEmpty(sourcePath) || !File.Exists(sourcePath))
             {
-                await dialogService.ShowMessageAsync("Файлы не выбраны", "Пожалуйста, сначала укажите существующий исходный файл (Этап 1).");
+                await _dialogService.ShowMessageAsync("Файлы не выбраны", "Пожалуйста, сначала укажите существующий исходный файл (Этап 1).");
                 return;
             }
 
             if (string.IsNullOrEmpty(destPath) || !File.Exists(destPath))
             {
-                await dialogService.ShowMessageAsync("Файлы не выбраны", "Пожалуйста, сначала укажите существующее целевое видео (Этап 2).");
+                await _dialogService.ShowMessageAsync("Файлы не выбраны", "Пожалуйста, сначала укажите существующее целевое видео (Этап 2).");
                 return;
             }
 
@@ -545,8 +559,7 @@ public sealed partial class AudioTransplantControl : UserControl
                 destTrackIndex = dIdx;
             }
 
-            var waveformService = App.Services.GetRequiredService<IAudioWaveformService>();
-            var syncWindow = new AudioSyncWindow(waveformService, destPath, destTrackIndex, sourcePath, sourceTrackIndex);
+            var syncWindow = new AudioSyncWindow(_audioWaveformService, destPath, destTrackIndex, sourcePath, sourceTrackIndex);
 
             syncWindow.Closed += (s, args) =>
             {

@@ -14,7 +14,9 @@ namespace KTools_App.Tests.Architecture;
 /// Страж безопасных асинхронных обработчиков UI-событий: необработанное
 /// исключение из <c>async void</c> роняет приложение, поэтому <c>async void</c>
 /// допустим только в единой обёртке <see cref="KTools_App.UI.UiEventGuard"/>,
-/// которая перехватывает исключение и пишет его в журнал.
+/// которая перехватывает исключение и пишет его в журнал, и в жизненном цикле
+/// приложения (<c>App.OnLaunched</c>), где тело целиком обёрнуто в try/catch
+/// с записью исключения в журнал через <c>WriteAppEvent</c>.
 /// </summary>
 [TestClass]
 public sealed class AsyncVoidGuardTests
@@ -24,7 +26,9 @@ public sealed class AsyncVoidGuardTests
         RegexOptions.CultureInvariant);
 
     /// <summary>
-    /// В production-коде не должно быть <c>async void</c> вне единой обёртки.
+    /// В production-коде не должно быть <c>async void</c> вне единой обёртки
+    /// и жизненного цикла приложения (<c>App.xaml.cs</c>: <c>OnLaunched</c> целиком
+    /// в try/catch с записью исключения в журнал).
     /// </summary>
     [TestMethod]
     public void ProductionCode_AsyncVoid_OnlyAllowedInUiEventGuard()
@@ -35,6 +39,13 @@ public sealed class AsyncVoidGuardTests
         foreach ((string path, string relative) in ProductionSourceProjects.EnumerateSourceFiles())
         {
             if (Path.GetFileName(relative).Equals("UiEventGuard.cs", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            // App.xaml.cs: OnLaunched — точка жизненного цикла WinUI, тело целиком
+            // в try/catch (catch пишет исключение в журнал через WriteAppEvent).
+            if (Path.GetFileName(relative).Equals("App.xaml.cs", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }

@@ -8,13 +8,12 @@ using KTools_App.Tests.TestHelpers;
 namespace KTools_App.Tests;
 
 /// <summary>
-/// Сторож корня композиции (ишью #139).
+/// Сторож корня композиции (ишью #139, пункт B1 TECH_DEBT).
 /// Прямое разрешение зависимостей через локатор допустимо только в корне
-/// композиции (App.xaml.cs, ScriptRegistry) и в унаследованном UI-слое
-/// (страницы и контролы, создаваемые навигацией WinUI, а не контейнером).
+/// композиции (<c>App.xaml.cs</c>, <c>Program.cs</c>): страницы, контролы, окна,
 /// ViewModels, сервисы, скрипты и инфраструктура обязаны получать зависимости
-/// только через конструктор. Проверки сборки графа в Debug (ValidateScopes)
-/// тоже зафиксированы здесь.
+/// через конструктор или параметр навигации. Проверки сборки графа в Debug
+/// (ValidateScopes) тоже зафиксированы здесь.
 /// Все комментарии написаны на русском языке.
 /// </summary>
 [TestClass]
@@ -25,21 +24,18 @@ public class ServiceLocatorGuardTests
         RegexOptions.CultureInvariant);
 
     /// <summary>
-    /// Проверяет, что слои без UI не обращаются к локатору напрямую.
+    /// Проверяет, что прод-код вне корня композиции не обращается к локатору напрямую.
     /// </summary>
     [TestMethod]
     public void ServiceLocator_NonUiLayers_ContainNoDirectResolution()
     {
-        // Arrange: корень композиции и унаследованный UI-слой (ишью 139).
-        // Страницы и контролы создаются фреймом навигации WinUI, а не DI-контейнером,
-        // поэтому их прямые обращения зафиксированы как наследие, а не образец.
-        // Новый код обязан использовать внедрение через конструктор.
+        // Arrange: исключение только для корня композиции.
         var offenders = new List<string>();
 
         foreach (string file in FindProductionSources())
         {
             string relative = Relative(file);
-            if (IsCompositionRootOrLegacyUi(relative))
+            if (IsCompositionRoot(relative))
             {
                 continue;
             }
@@ -53,8 +49,8 @@ public class ServiceLocatorGuardTests
 
         // Assert
         offenders.Should().BeEmpty(
-            "локатор вне корня композиции и UI-наследия запрещён (ишью 139): " +
-            "зависимости передаются через конструктор");
+            "локатор вне корня композиции запрещён (ишью 139): " +
+            "зависимости передаются через конструктор или параметр навигации");
     }
 
     /// <summary>
@@ -97,28 +93,10 @@ public class ServiceLocatorGuardTests
             "граф DI в Debug обязан проверяться при построении (ValidateScopes, ишью 139)");
     }
 
-    private static bool IsCompositionRootOrLegacyUi(string relativePath)
+    private static bool IsCompositionRoot(string relativePath)
     {
-        if (relativePath.Equals("App.xaml.cs", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        if (relativePath.EndsWith(
-            "Core" + Path.DirectorySeparatorChar + "ScriptRegistry.cs",
-            StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        if (relativePath.StartsWith("UI" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        string fileName = Path.GetFileName(relativePath);
-        return fileName.Equals("MainPage.xaml.cs", StringComparison.OrdinalIgnoreCase)
-            || fileName.Equals("MainWindow.xaml.cs", StringComparison.OrdinalIgnoreCase);
+        return relativePath.Equals("App.xaml.cs", StringComparison.OrdinalIgnoreCase)
+            || relativePath.Equals("Program.cs", StringComparison.OrdinalIgnoreCase);
     }
 
     private static IEnumerable<string> FindProductionSources()

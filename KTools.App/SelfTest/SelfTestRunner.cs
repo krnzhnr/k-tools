@@ -1,6 +1,7 @@
 ﻿// -*- coding: utf-8 -*-
 using KTools_App.Scripts;
 using KTools_App.Services.Contracts;
+using KTools_App.UI;
 
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -86,6 +87,12 @@ internal static partial class SelfTestRunner
             .Any(argument => argument.Equals(PerfFlag, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
+    /// Контекст зависимостей UI-слоя из корня композиции (передан в <see cref="TryStart"/>).
+    /// Через него смоук создаёт окна и диалоги теми же зависимостями, что и рабочая панель.
+    /// </summary>
+    private static UiPageContext PageContext { get; set; } = null!;
+
+    /// <summary>
     /// Планирует прогон на UI-потоке после старта окна. Вне режимов смоука и
     /// микрозамеров ничего не делает.
     /// </summary>
@@ -93,8 +100,16 @@ internal static partial class SelfTestRunner
     /// <param name="registry">Реестр скриптов из корня композиции.</param>
     /// <param name="navigation">Служба навигации из корня композиции.</param>
     /// <param name="settingsManager">Менеджер настроек из корня композиции.</param>
-    public static void TryStart(Window window, IScriptRegistry registry, INavigationService navigation, ISettingsManager settingsManager)
+    /// <param name="pageContext">Контекст зависимостей UI-слоя из корня композиции.</param>
+    public static void TryStart(
+        Window window,
+        IScriptRegistry registry,
+        INavigationService navigation,
+        ISettingsManager settingsManager,
+        UiPageContext pageContext)
     {
+        PageContext = pageContext ?? throw new ArgumentNullException(nameof(pageContext));
+
         if (IsPerfRequested)
         {
             // Режим замеров важнее смоука: отчёт с медианами требует чистого

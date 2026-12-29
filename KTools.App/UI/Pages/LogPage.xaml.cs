@@ -5,7 +5,6 @@ using KTools_App.Models;
 using KTools_App.Services.Contracts;
 using KTools_App.ViewModels;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -31,11 +30,10 @@ public sealed partial class LogPage
     private ScrollViewer? _logScrollViewer;
     private bool _followTail = true;
 
-    public LogViewModel ViewModel { get; }
+    public LogViewModel ViewModel { get; private set; } = null!;
 
     public LogPage()
     {
-        ViewModel = App.Services.GetRequiredService<LogViewModel>();
         InitializeComponent();
         NavigationCacheMode = NavigationCacheMode.Required;
         Unloaded += LogPage_Unloaded;
@@ -55,7 +53,17 @@ public sealed partial class LogPage
             _logBatchTimer.Stop();
         }
 
-        ILogService logService = App.Services.GetRequiredService<ILogService>();
+        ILogService logService;
+        if (e.Parameter is PageNavigationParameter navigation)
+        {
+            ViewModel ??= navigation.Context.CreateLogViewModel();
+            logService = navigation.Context.LogService;
+        }
+        else
+        {
+            logService = _logService!;
+        }
+
         _logService = logService;
         long generation = _session.Activate();
         _generation = generation;

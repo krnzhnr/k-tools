@@ -1,15 +1,13 @@
-﻿// -*- coding: utf-8 -*-
+// -*- coding: utf-8 -*-
 using System.ComponentModel;
 
 using KTools_App.Core;
 using KTools_App.Diagnostics;
-using KTools_App.Infrastructure;
 using KTools_App.Scripts;
 using KTools_App.Services.Contracts;
 using KTools_App.UI.Controls;
 using KTools_App.ViewModels;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
@@ -28,8 +26,10 @@ public sealed partial class WorkPanel : Page
 {
     private const string SourceName = nameof(WorkPanel);
 
-    private ISettingsManager _settingsManager => App.Services.GetRequiredService<ISettingsManager>();
-    private ILogService _logService => App.Services.GetRequiredService<ILogService>();
+    private ISettingsManager _settingsManager = null!;
+    private ILogService _logService = null!;
+    private UiPageContext? _uiContext;
+    private bool _dependenciesInitialized;
 
     private AbstractScript? _script;
     private bool _isScriptInitialized;
@@ -62,10 +62,22 @@ public sealed partial class WorkPanel : Page
     private double _pendingRightPanelWidth;
     private bool _rightPanelWidthDirty;
 
+    private WorkPanelViewModel? _viewModel;
+
     /// <summary>
     /// Предоставляет доступ к модели представления рабочей панели.
     /// </summary>
-    public WorkPanelViewModel ViewModel { get; }
+    public WorkPanelViewModel ViewModel
+    {
+        get => _viewModel!;
+        private set => _viewModel = value;
+    }
+
+    /// <summary>
+    /// Признак того, что зависимости и модель представления уже применены
+    /// (до <see cref="OnNavigatedTo"/> страница создана, но ещё не готова).
+    /// </summary>
+    internal bool HasViewModel => _viewModel is not null;
 
     /// <summary>
     /// Смоук-проба (tools/smoke.py): готов ли список файлов панели к добавлению.
@@ -189,13 +201,12 @@ public sealed partial class WorkPanel : Page
         => (nvSample.SelectedItem as NavigationViewItem)?.Tag?.ToString() ?? string.Empty;
 
     /// <summary>
-    /// Инициализирует новый экземпляр WorkPanel, разрешая зависимости через DI.
+    /// Инициализирует новый экземпляр WorkPanel. Зависимости и модель представления
+    /// приходят из параметра навигации в <see cref="OnNavigatedTo"/>: страница
+    /// создаётся фреймом WinUI без конструктора с параметрами.
     /// </summary>
     public WorkPanel()
     {
-        ViewModel = App.Services.GetRequiredService<WorkPanelViewModel>();
-        ViewModel.PropertyChanged += OnViewModelPropertyChanged;
-        InitializeTabs();
         InitializeComponent();
 
         // Страница кэшируется навигационным фреймом: тяжелое дерево элементов
@@ -209,6 +220,20 @@ public sealed partial class WorkPanel : Page
     }
 
     /// <summary>
+    /// Применяет сервисы UI-слоя из параметра навигации один раз за время жизни
+    /// кэшированной страницы: создаёт дочерние контролы с явными зависимостями.
+    /// </summary>
+    private void InitializeDependencies(UiPageContext context)
+    {
+        _uiContext = context;
+        _settingsManager = context.SettingsManager;
+        _logService = context.LogService;
+        ViewModel = context.CreateWorkPanelViewModel();
+        InitializeTabs();
+        _dependenciesInitialized = true;
+    }
+
+    /// <summary>
     /// Программное создание и разметка контента вкладок для предотвращения наложений и повышения скорости работы.
     /// </summary>
     private void InitializeTabs()
@@ -218,7 +243,11 @@ public sealed partial class WorkPanel : Page
         _filesContainer.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         _filesContainer.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        FileList = new FileListControl
+        FileList = new FileListControl(
+            _uiContext!.LogService,
+            _uiContext.SettingsManager,
+            _uiContext.PathManager,
+            _uiContext.DialogService)
         {
             Margin = new Thickness(0, 0, 0, 12),
             HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -255,14 +284,22 @@ public sealed partial class WorkPanel : Page
         _filesContainer.Children.Add(LogExpander);
 
         // 2. Создаем виджет выбора дорожек
-        _tracksControl = new TrackSelectionControl
+        _tracksControl = new TrackSelectionControl(
+            _uiContext.CreateTrackSelectionViewModel(),
+            _uiContext.LogService,
+            _uiContext.SettingsManager)
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Stretch
         };
 
         // 3. Создаем контейнер настроек
-        _settingsControl = new ScriptSettingsControl
+        _settingsControl = new ScriptSettingsControl(
+            _uiContext.CreateScriptSettingsViewModel(),
+            _uiContext.SettingsManager,
+            _uiContext.DialogService,
+            _uiContext.CreateWhisperModelManager(),
+            _uiContext.CreateHardwareCapabilityCache())
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Stretch
@@ -486,10 +523,16 @@ public sealed partial class WorkPanel : Page
     {
         base.OnNavigatedTo(e);
 
+        PageNavigationParameter? navigation = e.Parameter as PageNavigationParameter;
+        if (!_dependenciesInitialized && navigation is not null)
+        {
+            InitializeDependencies(navigation.Context);
+        }
+
         ViewModel.PropertyChanged -= OnViewModelPropertyChanged;
         ViewModel.PropertyChanged += OnViewModelPropertyChanged;
 
-        if (e.Parameter is AbstractScript script)
+        if (navigation?.Payload is AbstractScript script)
         {
             // Файлы, сброшенные на карточку скрипта на главном экране, забираются один раз
             // при любом входе на экран: и при смене скрипта, и при возврате на тот же.
@@ -538,7 +581,12 @@ public sealed partial class WorkPanel : Page
             {
                 if (_audioTransplantControl == null)
                 {
-                    _audioTransplantControl = new AudioTransplantControl
+                    _audioTransplantControl = new AudioTransplantControl(
+                        _uiContext!.MediaProbeService,
+                        _uiContext.SettingsManager,
+                        _uiContext.LogService,
+                        _uiContext.DialogService,
+                        _uiContext.CreateAudioWaveformService())
                     {
                         HorizontalAlignment = HorizontalAlignment.Stretch,
                         VerticalAlignment = VerticalAlignment.Stretch
@@ -598,7 +646,10 @@ public sealed partial class WorkPanel : Page
                 {
                     if (_streamReplaceControl == null)
                     {
-                        _streamReplaceControl = new StreamReplaceControl
+                        _streamReplaceControl = new StreamReplaceControl(
+                            _uiContext!.LogService,
+                            _uiContext.MediaProbeService,
+                            _uiContext.SettingsManager)
                         {
                             HorizontalAlignment = HorizontalAlignment.Stretch,
                             VerticalAlignment = VerticalAlignment.Stretch
@@ -979,7 +1030,7 @@ public sealed partial class WorkPanel : Page
             }
             catch (Exception ex)
             {
-                App.Services.GetRequiredService<ILogService>().Write(
+                _logService.Write(
                     "ui.output.folder_picker_failed",
                     LogLevel.Warning,
                     LogStatus.Failed,
@@ -1209,7 +1260,7 @@ public sealed partial class WorkPanel : Page
             var filePaths = FileList.Files.Select(f => f.FilePath).ToList();
             if (filePaths.Count == 0)
             {
-                App.Services.GetRequiredService<ILogService>().Write("ui.subtitle_preview.no_input", LogLevel.Debug, LogStatus.Skipped, "Предпросмотр субтитров не открыт: файлы субтитров не добавлены", source: SourceName, properties: LogProps.Create("Count", 0));
+                _logService.Write("ui.subtitle_preview.no_input", LogLevel.Debug, LogStatus.Skipped, "Предпросмотр субтитров не открыт: файлы субтитров не добавлены", source: SourceName, properties: LogProps.Create("Count", 0));
                 return;
             }
 
@@ -1218,7 +1269,7 @@ public sealed partial class WorkPanel : Page
             try
             {
                 // Синхронизируем FilterState с текущими настройками из SettingsManager перед открытием
-                var settingsManager = App.Services.GetRequiredService<ISettingsManager>();
+                var settingsManager = _settingsManager;
                 string settingsGroup = settingsManager.GetSafeGroupName(subScript.Name);
                 subScript.FilterState.StripFormatting = settingsManager.GetSetting(settingsGroup, "strip_formatting", true);
                 subScript.FilterState.StripCaps = settingsManager.GetSetting(settingsGroup, "strip_caps", false);
@@ -1230,15 +1281,16 @@ public sealed partial class WorkPanel : Page
                     subScript.FilterState.TextPatterns.AddRange(rawPatterns);
                 }
 
+                var assParser = _uiContext!.CreateAssParser();
                 var viewModel = new SubtitlePreviewViewModel(
                     subScript.FilterState,
                     settingsGroup,
-                    App.Services.GetRequiredService<IAssParser>(),
+                    assParser,
                     settingsManager,
-                    App.Services.GetRequiredService<ILogService>());
+                    _logService);
                 await viewModel.LoadDataAsync(filePaths);
 
-                var previewWindow = new SubtitlePreviewWindow(viewModel);
+                var previewWindow = new SubtitlePreviewWindow(viewModel, assParser, settingsManager, _logService);
                 previewWindow.Closed += (s, ev) =>
                 {
                     // При закрытии окна предпросмотра принудительно перерисовываем UI настроек,
@@ -1255,7 +1307,7 @@ public sealed partial class WorkPanel : Page
             }
             catch (Exception ex)
             {
-                App.Services.GetRequiredService<ILogService>().Write(
+                _logService.Write(
                     "ui.subtitle_preview.open_failed",
                     LogLevel.Error,
                     LogStatus.Failed,

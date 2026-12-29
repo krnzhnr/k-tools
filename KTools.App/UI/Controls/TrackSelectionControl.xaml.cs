@@ -12,7 +12,6 @@ using KTools_App.Scripts;
 using KTools_App.Services.Contracts;
 using KTools_App.ViewModels;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -176,11 +175,21 @@ public sealed partial class TrackSelectionControl : UserControl
     private bool _isUnloaded;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _rebuildTreeTimer;
 
-    public TrackSelectionControl()
+    /// <summary>
+    /// Инициализирует контрол выбора дорожек зависимостями, переданными рабочей панелью.
+    /// </summary>
+    /// <param name="viewModel">Модель представления выбора дорожек.</param>
+    /// <param name="logService">Журнал приложения.</param>
+    /// <param name="settingsManager">Менеджер настроек приложения.</param>
+    public TrackSelectionControl(
+        TrackSelectionViewModel viewModel,
+        ILogService logService,
+        ISettingsManager settingsManager)
     {
-        ViewModel = App.Services.GetRequiredService<TrackSelectionViewModel>();
-        _logService = App.Services.GetRequiredService<ILogService>();
-        _scrollTipTracker = new DemuxScrollTipTracker(App.Services.GetRequiredService<ISettingsManager>());
+        ViewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+        _logService = logService ?? throw new ArgumentNullException(nameof(logService));
+        _scrollTipTracker = new DemuxScrollTipTracker(
+            settingsManager ?? throw new ArgumentNullException(nameof(settingsManager)));
 
         InitializeComponent();
         Loaded += TrackSelectionControl_Loaded;

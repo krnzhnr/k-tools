@@ -7,7 +7,6 @@ using KTools_App.Encoders;
 using KTools_App.Services.Contracts;
 using KTools_App.ViewModels;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
@@ -107,13 +106,26 @@ public sealed partial class ScriptSettingsControl : UserControl
     /// </summary>
     private bool _isSchemaRebuilding;
 
-    public ScriptSettingsControl()
+    /// <summary>
+    /// Инициализирует контрол настроек скрипта зависимостями, переданными рабочей панелью.
+    /// </summary>
+    /// <param name="viewModel">Модель представления настроек скрипта.</param>
+    /// <param name="settingsManager">Менеджер настроек приложения.</param>
+    /// <param name="dialogService">Служба диалоговых окон.</param>
+    /// <param name="whisperModelManager">Менеджер моделей распознавания речи (может отсутствовать).</param>
+    /// <param name="hardwareCapabilityCache">Кэш аппаратных возможностей кодирования (может отсутствовать).</param>
+    public ScriptSettingsControl(
+        ScriptSettingsViewModel viewModel,
+        ISettingsManager settingsManager,
+        IDialogService dialogService,
+        IWhisperModelManager? whisperModelManager,
+        IHardwareCapabilityCache? hardwareCapabilityCache)
     {
-        ViewModel = App.Services.GetRequiredService<ScriptSettingsViewModel>();
-        _settingsManager = App.Services.GetRequiredService<ISettingsManager>();
-        _dialogService = App.Services.GetRequiredService<IDialogService>();
-        _whisperModelManager = App.Services.GetService<IWhisperModelManager>();
-        _hardwareCache = App.Services.GetService<IHardwareCapabilityCache>();
+        ViewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+        _settingsManager = settingsManager ?? throw new ArgumentNullException(nameof(settingsManager));
+        _dialogService = dialogService ?? throw new ArgumentNullException(nameof(dialogService));
+        _whisperModelManager = whisperModelManager;
+        _hardwareCache = hardwareCapabilityCache;
 
         InitializeComponent();
 

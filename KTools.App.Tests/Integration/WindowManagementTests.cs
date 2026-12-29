@@ -146,11 +146,12 @@ public class WindowManagementTests
             typeof(Services.Contracts.IDependencyManager),
             typeof(Services.Contracts.IDialogService),
             typeof(Services.Contracts.IScriptRegistry),
-            typeof(Services.Contracts.INavigationService)
+            typeof(Services.Contracts.INavigationService),
+            typeof(KTools_App.ViewModels.MainViewModel)
         });
 
         // Assert
-        ctor.Should().NotBeNull("MainWindow обязан принимать (ILogService, ISettingsManager, IDependencyManager, IDialogService, IScriptRegistry, INavigationService) через DI");
+        ctor.Should().NotBeNull("MainWindow обязан принимать (ILogService, ISettingsManager, IDependencyManager, IDialogService, IScriptRegistry, INavigationService, MainViewModel) через DI");
     }
 
     [TestMethod]
@@ -190,11 +191,16 @@ public class WindowManagementTests
     public void SubtitlePreviewWindow_TypeExistsWithViewModelParameter()
     {
         // Arrange / Act — DI-контракт окна предпросмотра субтитров
-        var ctor = typeof(UI.Pages.SubtitlePreviewWindow).GetConstructor(
-            new[] { typeof(KTools_App.ViewModels.SubtitlePreviewViewModel) });
+        var ctor = typeof(UI.Pages.SubtitlePreviewWindow).GetConstructor(new[]
+        {
+            typeof(KTools_App.ViewModels.SubtitlePreviewViewModel),
+            typeof(KTools_App.Infrastructure.IAssParser),
+            typeof(Services.Contracts.ISettingsManager),
+            typeof(Services.Contracts.ILogService)
+        });
 
         // Assert
-        ctor.Should().NotBeNull("SubtitlePreviewWindow обязан принимать SubtitlePreviewViewModel через DI");
+        ctor.Should().NotBeNull("SubtitlePreviewWindow обязан принимать SubtitlePreviewViewModel, IAssParser, ISettingsManager и ILogService через конструктор");
     }
 
     [TestMethod]

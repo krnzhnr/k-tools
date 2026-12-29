@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 
 using CommunityToolkit.Mvvm.Messaging;
 
@@ -8,6 +8,7 @@ using KTools_App.Encoders;
 using KTools_App.Infrastructure;
 using KTools_App.Services.Contracts;
 using KTools_App.Services.Implementations;
+using KTools_App.UI;
 using KTools_App.ViewModels;
 
 using Microsoft.Extensions.DependencyInjection;
@@ -844,6 +845,7 @@ public partial class App : Application
         {
             services.AddTransient(typeof(AbstractScript), scriptType);
         }
+        services.AddTransient<AbstractScript, Scripts.BitrateViewerScript>();
 
         // 2. Регистрация служб приложения
         services.AddSingleton<INavigationService, NavigationService>();
@@ -863,6 +865,32 @@ public partial class App : Application
         services.AddSingleton<DependencySetupViewModel>();
         services.AddTransient<TrackSelectionViewModel>();
         services.AddTransient<ScriptSettingsViewModel>();
+
+        // 4. Фабрики и явный контекст зависимостей UI-слоя: страницы, создаваемые
+        // фреймом WinUI (без конструктора с параметрами), получают его в параметре
+        // навигации. Ленивые фабрики сохраняют прежний момент создания зависимостей
+        // и разрывают возможные циклы DI (DialogService ↔ SettingsViewModel).
+        services.AddSingleton<Func<SettingsViewModel>>(provider => () => provider.GetRequiredService<SettingsViewModel>());
+        services.AddSingleton<UiPageContext>(provider => new UiPageContext
+        {
+            LogService = provider.GetRequiredService<ILogService>(),
+            SettingsManager = provider.GetRequiredService<ISettingsManager>(),
+            DialogService = provider.GetRequiredService<IDialogService>(),
+            PathManager = provider.GetRequiredService<IPathManager>(),
+            MediaProbeService = provider.GetRequiredService<IMediaProbeService>(),
+            DependencyManager = provider.GetRequiredService<IDependencyManager>(),
+            SettingsViewModel = provider.GetRequiredService<SettingsViewModel>(),
+            CreateHomeViewModel = () => provider.GetRequiredService<HomeViewModel>(),
+            CreateLogViewModel = () => provider.GetRequiredService<LogViewModel>(),
+            CreateWorkPanelViewModel = () => provider.GetRequiredService<WorkPanelViewModel>(),
+            CreateTrackSelectionViewModel = () => provider.GetRequiredService<TrackSelectionViewModel>(),
+            CreateScriptSettingsViewModel = () => provider.GetRequiredService<ScriptSettingsViewModel>(),
+            CreateDependencySetupViewModel = () => provider.GetRequiredService<DependencySetupViewModel>(),
+            CreateAssParser = () => provider.GetRequiredService<IAssParser>(),
+            CreateAudioWaveformService = () => provider.GetRequiredService<IAudioWaveformService>(),
+            CreateWhisperModelManager = () => provider.GetRequiredService<IWhisperModelManager>(),
+            CreateHardwareCapabilityCache = () => provider.GetRequiredService<IHardwareCapabilityCache>(),
+        });
 
 #if DEBUG
         // Ишью 139: в диагностической сборке граф DI проверяется при построении:
@@ -1166,7 +1194,8 @@ public partial class App : Application
             window,
             Services.GetRequiredService<IScriptRegistry>(),
             Services.GetRequiredService<INavigationService>(),
-            Services.GetRequiredService<ISettingsManager>());
+            Services.GetRequiredService<ISettingsManager>(),
+            Services.GetRequiredService<UiPageContext>());
     }
 
     /// <summary>

@@ -8,7 +8,6 @@ using KTools_App.Services.Implementations;
 using KTools_App.UI.Pages;
 using KTools_App.ViewModels;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -25,6 +24,8 @@ public sealed partial class MainPage : Page
 
     private readonly INavigationService _navigationService;
     private readonly ILogService _logService;
+    private readonly IScriptRegistry _scriptRegistry;
+    private readonly ISettingsManager _settingsManager;
     private string? _pendingScriptTag;
     private bool _isSyncingNavigation;
     private string? _expectedSelectionTag;
@@ -36,13 +37,25 @@ public sealed partial class MainPage : Page
     public MainViewModel ViewModel { get; }
 
     /// <summary>
-    /// Инициализирует новый экземпляр MainPage, разрешая зависимости через DI.
+    /// Инициализирует новый экземпляр MainPage с зависимостями из корня композиции.
     /// </summary>
-    public MainPage()
+    /// <param name="viewModel">Модель представления главной страницы.</param>
+    /// <param name="navigationService">Служба навигации.</param>
+    /// <param name="logService">Журнал приложения.</param>
+    /// <param name="scriptRegistry">Реестр скриптов для наполнения бокового меню.</param>
+    /// <param name="settingsManager">Менеджер настроек приложения.</param>
+    public MainPage(
+        MainViewModel viewModel,
+        INavigationService navigationService,
+        ILogService logService,
+        IScriptRegistry scriptRegistry,
+        ISettingsManager settingsManager)
     {
-        ViewModel = App.Services.GetRequiredService<MainViewModel>();
-        _navigationService = App.Services.GetRequiredService<INavigationService>();
-        _logService = App.Services.GetRequiredService<ILogService>();
+        ViewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+        _navigationService = navigationService ?? throw new ArgumentNullException(nameof(navigationService));
+        _logService = logService ?? throw new ArgumentNullException(nameof(logService));
+        _scriptRegistry = scriptRegistry ?? throw new ArgumentNullException(nameof(scriptRegistry));
+        _settingsManager = settingsManager ?? throw new ArgumentNullException(nameof(settingsManager));
 
         InitializeComponent();
 
@@ -175,8 +188,7 @@ public sealed partial class MainPage : Page
     /// </summary>
     private void PopulateDynamicNavItems()
     {
-        var scriptRegistry = App.Services.GetRequiredService<IScriptRegistry>();
-        var scripts = scriptRegistry.Scripts;
+        var scripts = _scriptRegistry.Scripts;
 
         PopulateCategoryGroup(NavItemVideo, AppConstants.ScriptCategory.Video, scripts);
         PopulateCategoryGroup(NavItemAudio, AppConstants.ScriptCategory.Audio, scripts);
@@ -373,10 +385,13 @@ public sealed partial class MainPage : Page
     {
         if (ContentFrame.Content is WorkPanel workPanel)
         {
-            var script = workPanel.ViewModel.ActiveScript;
-            if (script != null)
+            if (workPanel.HasViewModel)
             {
-                return ViewModel.GetTagForScriptName(script.Name);
+                var script = workPanel.ViewModel.ActiveScript;
+                if (script != null)
+                {
+                    return ViewModel.GetTagForScriptName(script.Name);
+                }
             }
         }
         else if (ContentFrame.Content is not null)
@@ -432,7 +447,7 @@ public sealed partial class MainPage : Page
         }
         else if (targetTag.StartsWith("script:"))
         {
-            if (ContentFrame.Content is WorkPanel workPanel)
+            if (ContentFrame.Content is WorkPanel workPanel && workPanel.HasViewModel)
             {
                 var script = workPanel.ViewModel.ActiveScript;
                 if (script != null)
@@ -500,7 +515,7 @@ public sealed partial class MainPage : Page
     {
         try
         {
-            return App.Services.GetRequiredService<ISettingsManager>().BackdropType;
+            return _settingsManager.BackdropType;
         }
         catch (Exception ex)
         {
