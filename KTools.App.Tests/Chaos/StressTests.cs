@@ -45,24 +45,11 @@ public sealed class StressTests
         services.AddSingleton(MockBuilders.CreateDialogMock().Object);
         services.AddSingleton(new Mock<IAudioWaveformService>().Object);
 
-        services.AddSingleton<Scripts.MetadataCleanupScript>();
-        services.AddSingleton<Scripts.VideoEncodingScript>();
-        services.AddSingleton<Scripts.ContainerConversionScript>();
-        services.AddSingleton<Scripts.AudioEncodingScript>();
-        services.AddSingleton<Scripts.AudioDownmixScript>();
-        services.AddSingleton<Scripts.AudioSpeedScript>();
-        services.AddSingleton<Scripts.AudioChannelsScript>();
-        services.AddSingleton<Scripts.AudioShiftScript>();
-        services.AddSingleton<Scripts.AudioTransplantScript>();
-        services.AddSingleton<Scripts.MkvAssemblyScript>();
-        services.AddSingleton<Scripts.StreamManagementScript>();
-        services.AddSingleton<Scripts.StreamReplacementScript>();
-        services.AddSingleton<Scripts.TrackExtractorScript>();
-        services.AddSingleton<Scripts.SubtitlesConvertScript>();
-        services.AddSingleton<Scripts.SubtitleShiftScript>();
-        services.AddSingleton<Scripts.SpeechRecognitionScript>();
-        services.AddSingleton<Scripts.MediaDownloaderScript>();
-        services.AddSingleton<Scripts.BitrateViewerScript>();
+        // Регистрация скриптов по единому каталогу — тем же способом, что и в App
+        foreach (Type scriptType in ScriptCatalog.ScriptTypes)
+        {
+            services.AddTransient(typeof(AbstractScript), scriptType);
+        }
 
         // Раннеры и парсеры — моки по контрактам
         services.AddSingleton(new Mock<IFFmpegRunner>().Object);
@@ -91,30 +78,8 @@ public sealed class StressTests
         services.AddSingleton<KTools_App.Encoders.IVideoEncoder, KTools_App.Encoders.CpuEncoder>();
         services.AddSingleton<KTools_App.Encoders.VideoEncoderRegistry>();
 
-        // Каждому конкретному типу скрипта нужна и регистрация по базовому
-        // типу — для GetServices<AbstractScript>() при сборе полного списка
         var provider = services.BuildServiceProvider();
-        return new List<AbstractScript>
-        {
-            provider.GetRequiredService<Scripts.MetadataCleanupScript>(),
-            provider.GetRequiredService<Scripts.VideoEncodingScript>(),
-            provider.GetRequiredService<Scripts.ContainerConversionScript>(),
-            provider.GetRequiredService<Scripts.AudioEncodingScript>(),
-            provider.GetRequiredService<Scripts.AudioDownmixScript>(),
-            provider.GetRequiredService<Scripts.AudioSpeedScript>(),
-            provider.GetRequiredService<Scripts.AudioChannelsScript>(),
-            provider.GetRequiredService<Scripts.AudioShiftScript>(),
-            provider.GetRequiredService<Scripts.AudioTransplantScript>(),
-            provider.GetRequiredService<Scripts.MkvAssemblyScript>(),
-            provider.GetRequiredService<Scripts.StreamManagementScript>(),
-            provider.GetRequiredService<Scripts.StreamReplacementScript>(),
-            provider.GetRequiredService<Scripts.TrackExtractorScript>(),
-            provider.GetRequiredService<Scripts.SubtitlesConvertScript>(),
-            provider.GetRequiredService<Scripts.SubtitleShiftScript>(),
-            provider.GetRequiredService<Scripts.SpeechRecognitionScript>(),
-            provider.GetRequiredService<Scripts.MediaDownloaderScript>(),
-            provider.GetRequiredService<Scripts.BitrateViewerScript>(),
-        };
+        return provider.GetServices<AbstractScript>().ToList();
     }
 
     /// <summary>
@@ -133,49 +98,12 @@ public sealed class StressTests
         var services = new ServiceCollection();
         services.AddSingleton<ISettingsManager>(settingsMock.Object);
         services.AddSingleton<ILogService>(logMock.Object);
-        foreach (var script in scripts)
+        foreach (AbstractScript script in scripts)
         {
             services.AddSingleton(script);
         }
 
-        // ScriptRegistry резолвит каждый конкретный тип скрипта —
-        // регистрируем конкретные типы, взяв их из уже созданного списка
-        services.AddSingleton<Scripts.MetadataCleanupScript>(_ =>
-            (Scripts.MetadataCleanupScript)scripts[0]);
-        services.AddSingleton<Scripts.VideoEncodingScript>(_ =>
-            (Scripts.VideoEncodingScript)scripts[1]);
-        services.AddSingleton<Scripts.ContainerConversionScript>(_ =>
-            (Scripts.ContainerConversionScript)scripts[2]);
-        services.AddSingleton<Scripts.AudioEncodingScript>(_ =>
-            (Scripts.AudioEncodingScript)scripts[3]);
-        services.AddSingleton<Scripts.AudioDownmixScript>(_ =>
-            (Scripts.AudioDownmixScript)scripts[4]);
-        services.AddSingleton<Scripts.AudioSpeedScript>(_ =>
-            (Scripts.AudioSpeedScript)scripts[5]);
-        services.AddSingleton<Scripts.AudioChannelsScript>(_ =>
-            (Scripts.AudioChannelsScript)scripts[6]);
-        services.AddSingleton<Scripts.AudioShiftScript>(_ =>
-            (Scripts.AudioShiftScript)scripts[7]);
-        services.AddSingleton<Scripts.AudioTransplantScript>(_ =>
-            (Scripts.AudioTransplantScript)scripts[8]);
-        services.AddSingleton<Scripts.MkvAssemblyScript>(_ =>
-            (Scripts.MkvAssemblyScript)scripts[9]);
-        services.AddSingleton<Scripts.StreamManagementScript>(_ =>
-            (Scripts.StreamManagementScript)scripts[10]);
-        services.AddSingleton<Scripts.StreamReplacementScript>(_ =>
-            (Scripts.StreamReplacementScript)scripts[11]);
-        services.AddSingleton<Scripts.TrackExtractorScript>(_ =>
-            (Scripts.TrackExtractorScript)scripts[12]);
-        services.AddSingleton<Scripts.SubtitlesConvertScript>(_ =>
-            (Scripts.SubtitlesConvertScript)scripts[13]);
-        services.AddSingleton<Scripts.SubtitleShiftScript>(_ =>
-            (Scripts.SubtitleShiftScript)scripts[14]);
-        services.AddSingleton<Scripts.SpeechRecognitionScript>(_ =>
-            (Scripts.SpeechRecognitionScript)scripts[15]);
-        services.AddSingleton<Scripts.MediaDownloaderScript>(_ =>
-            (Scripts.MediaDownloaderScript)scripts[16]);
-        services.AddSingleton<Scripts.BitrateViewerScript>(_ =>
-            (Scripts.BitrateViewerScript)scripts[17]);
+        // ScriptRegistry получает скрипты из DI как IEnumerable<AbstractScript>
         services.AddSingleton<IScriptRegistry, ScriptRegistry>();
         var provider = services.BuildServiceProvider();
 
@@ -183,10 +111,14 @@ public sealed class StressTests
         var registry = provider.GetRequiredService<IScriptRegistry>();
 
         // Assert
-        registry.Scripts.Should().HaveCount(18,
-            "все 18 скриптов должны быть зарегистрированы");
+        int actualScriptPanels = typeof(AbstractScript).Assembly.GetTypes()
+            .Count(t => t.IsClass && !t.IsAbstract && typeof(AbstractScript).IsAssignableFrom(t));
+        AppConstants.ScriptCount.Should().Be(actualScriptPanels,
+            "ScriptCount обязан совпадать с фактическим числом скриптов-панелей");
+        registry.Scripts.Should().HaveCount(AppConstants.ScriptCount,
+            "зарегистрировано должно быть столько скриптов, сколько объявлено в ScriptCount");
         registry.Scripts.Select(s => s.Name).Distinct(StringComparer.OrdinalIgnoreCase)
-            .Should().HaveCount(18, "имена скриптов обязаны быть уникальны");
+            .Should().HaveCount(AppConstants.ScriptCount, "имена скриптов обязаны быть уникальны");
 
         // Каждый скрипт находим по собственному имени
         foreach (var script in registry.Scripts)
