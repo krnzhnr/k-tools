@@ -836,25 +836,11 @@ public partial class App : Application
         services.AddSingleton<IWhisperModelManager, WhisperModelManager>();
         services.AddSingleton<IWhisperRunner, WhisperRunner>();
 
-        // Регистрация скриптов обработки медиа
-        services.AddTransient<Scripts.MetadataCleanupScript>();
-        services.AddTransient<Scripts.VideoEncodingScript>();
-        services.AddTransient<Scripts.ContainerConversionScript>();
-        services.AddTransient<Scripts.AudioEncodingScript>();
-        services.AddTransient<Scripts.AudioDownmixScript>();
-        services.AddTransient<Scripts.AudioSpeedScript>();
-        services.AddTransient<Scripts.AudioChannelsScript>();
-        services.AddTransient<Scripts.AudioTransplantScript>();
-        services.AddTransient<Scripts.BitrateViewerScript>();
-        services.AddTransient<Scripts.MediaDownloaderScript>();
-        services.AddTransient<Scripts.MkvAssemblyScript>();
-        services.AddTransient<Scripts.StreamManagementScript>();
-        services.AddTransient<Scripts.StreamReplacementScript>();
-        services.AddTransient<Scripts.TrackExtractorScript>();
-        services.AddTransient<Scripts.SubtitlesConvertScript>();
-        services.AddTransient<Scripts.AudioShiftScript>();
-        services.AddTransient<Scripts.SubtitleShiftScript>();
-        services.AddTransient<Scripts.SpeechRecognitionScript>();
+        // Регистрация скриптов обработки медиа из единого каталога
+        foreach (Type scriptType in ScriptCatalog.ScriptTypes)
+        {
+            services.AddTransient(typeof(AbstractScript), scriptType);
+        }
 
         // 2. Регистрация служб приложения
         services.AddSingleton<INavigationService, NavigationService>();
