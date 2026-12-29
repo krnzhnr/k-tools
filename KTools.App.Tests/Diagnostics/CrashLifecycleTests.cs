@@ -1182,27 +1182,31 @@ public sealed class CrashLifecycleTests
     }
 
     [TestMethod]
-    public void ForwardToPrimaryInstance_FailedHandoff_ReturnsNonZeroWithoutRedirect()
+    public async Task ForwardToPrimaryInstance_FailedHandoff_ReturnsNonZeroWithoutRedirect()
     {
         long failuresBefore = ProgramDiagnostics.FailureCount;
         bool redirected = false;
 
-        int writeFailed = Program.ForwardToPrimaryInstance(
+        int writeFailed = await Program.ForwardToPrimaryInstanceAsync(
             new[] { "KTools.App", "--script", "VideoEncoding" },
             _ => "pending-args-write-failed",
-            () => redirected = true);
-        int writeThrew = Program.ForwardToPrimaryInstance(
+            () => Task.CompletedTask);
+        int writeThrew = await Program.ForwardToPrimaryInstanceAsync(
             new[] { "KTools.App" },
             _ => throw new IOException("channel unavailable"),
-            () => redirected = true);
-        int redirectedFailed = Program.ForwardToPrimaryInstance(
+            () => Task.CompletedTask);
+        int redirectedFailed = await Program.ForwardToPrimaryInstanceAsync(
             new[] { "KTools.App" },
             _ => null,
-            () => throw new InvalidOperationException("redirect failed"));
-        int success = Program.ForwardToPrimaryInstance(
+            () => Task.FromException(new InvalidOperationException("redirect failed")));
+        int success = await Program.ForwardToPrimaryInstanceAsync(
             new[] { "KTools.App" },
             _ => null,
-            () => redirected = true);
+            () =>
+            {
+                redirected = true;
+                return Task.CompletedTask;
+            });
 
         writeFailed.Should().NotBe(0, "неудачная передача аргументов не может завершаться кодом 0");
         writeFailed.Should().Be(Program.HandoffFailedExitCode);

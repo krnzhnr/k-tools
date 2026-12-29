@@ -686,6 +686,9 @@ public sealed partial class LogService : ILogService, IDisposable
 
     private static bool WaitForCompletion(TaskCompletionSource<bool> completion, TimeSpan timeout)
     {
+        // C2: синхронное ожидание оставлено намеренно — это контракт синхронных
+        // Flush/ClearCurrentLog: вызывающий ждёт подтверждения фонового писателя
+        // журнала в пределах таймаута. Асинхронного двойника у контракта нет.
         if (!completion.Task.Wait(timeout))
         {
             return false;
