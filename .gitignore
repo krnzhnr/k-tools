@@ -193,9 +193,7 @@ file_version_info.txt
 /.antigravity
 CLAUDE.md
 .claudeignore
-AGENTS.md
 GEMINI.md
-LOGGING.md
 .agents/
 .gemini/
 .github/instructions/
