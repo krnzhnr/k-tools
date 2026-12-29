@@ -555,11 +555,11 @@ public sealed partial class BitrateViewerWindow : Window
         }
     }
 
-    private async void OnSavePngClick(object sender, RoutedEventArgs e)
+    private void OnSavePngClick(object sender, RoutedEventArgs e)
     {
-        if (_data == null) return;
-        try
+        UiEventGuard.Run(App.Services.GetRequiredService<ILogService>(), "BitrateViewerWindow", async () =>
         {
+            if (_data == null) return;
             var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
             var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
             var picker = new Microsoft.Windows.Storage.Pickers.FileSavePicker(windowId);
@@ -584,8 +584,7 @@ public sealed partial class BitrateViewerWindow : Window
                 }
                 await renderTarget.SaveAsync(stream, CanvasBitmapFileFormat.Png);
             }
-        }
-        catch { }
+        });
     }
 
     private void OnCloseClick(object sender, RoutedEventArgs e)

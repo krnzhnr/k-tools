@@ -1130,54 +1130,57 @@ public sealed partial class FileListControl : UserControl
     /// записывается во все аудиофайлы очереди с таким же текущим заголовком
     /// (все серии), а не только в выбранную дорожку.
     /// </summary>
-    private async void RenameMuxTrackTitle_Click(object sender, RoutedEventArgs e)
+    private void RenameMuxTrackTitle_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is Button btn && btn.DataContext is MuxTrackItem track)
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            if (ActiveScript is not MkvAssemblyScript)
+            if (sender is Button btn && btn.DataContext is MuxTrackItem track)
             {
-                return;
-            }
+                if (ActiveScript is not MkvAssemblyScript)
+                {
+                    return;
+                }
 
-            string oldTitle = MuxAudioTitlePresets.GetEffectiveTitle(track.File);
-            var matches = Files
-                .Where(f => IsAudioPath(f.FilePath)
-                    && string.Equals(MuxAudioTitlePresets.GetEffectiveTitle(f), oldTitle, StringComparison.Ordinal))
-                .ToList();
-            if (matches.Count == 0)
-            {
-                return;
-            }
+                string oldTitle = MuxAudioTitlePresets.GetEffectiveTitle(track.File);
+                var matches = Files
+                    .Where(f => IsAudioPath(f.FilePath)
+                        && string.Equals(MuxAudioTitlePresets.GetEffectiveTitle(f), oldTitle, StringComparison.Ordinal))
+                    .ToList();
+                if (matches.Count == 0)
+                {
+                    return;
+                }
 
-            if (!TryGetMuxerTitleSettings(out string group, out _, out var storedPresets, requirePrompt: false))
-            {
-                return;
-            }
+                if (!TryGetMuxerTitleSettings(out string group, out _, out var storedPresets, requirePrompt: false))
+                {
+                    return;
+                }
 
-            var presets = new ObservableCollection<string>(MuxAudioTitlePresets.ToWords(storedPresets));
-            var dialogService = App.Services.GetRequiredService<IDialogService>();
-            string? newTitle;
-            try
-            {
-                newTitle = await dialogService.RenameAudioTitleAsync(oldTitle, matches.Count, presets);
-            }
-            catch (Exception ex)
-            {
-                _logService.Write("ui.audio_title.prompt_failed", LogLevel.Warning, LogStatus.Failed, "Диалог переименования заголовка не показан, заголовки не изменены", ex, SourceName, properties: LogProps.Create("ErrorCode", "AUDIO_TITLE_PROMPT_FAILED").With("Count", matches.Count));
-                return;
-            }
+                var presets = new ObservableCollection<string>(MuxAudioTitlePresets.ToWords(storedPresets));
+                var dialogService = App.Services.GetRequiredService<IDialogService>();
+                string? newTitle;
+                try
+                {
+                    newTitle = await dialogService.RenameAudioTitleAsync(oldTitle, matches.Count, presets);
+                }
+                catch (Exception ex)
+                {
+                    _logService.Write("ui.audio_title.prompt_failed", LogLevel.Warning, LogStatus.Failed, "Диалог переименования заголовка не показан, заголовки не изменены", ex, SourceName, properties: LogProps.Create("ErrorCode", "AUDIO_TITLE_PROMPT_FAILED").With("Count", matches.Count));
+                    return;
+                }
 
-            SaveTitlePresetsIfChanged(group, storedPresets, presets);
+                SaveTitlePresetsIfChanged(group, storedPresets, presets);
 
-            if (newTitle == null)
-            {
-                _logService.Write("ui.audio_title.prompt_cancelled", LogLevel.Info, LogStatus.Cancelled, $"Переименование заголовка отменено, дорожек: {matches.Count}", source: SourceName, properties: LogProps.Create("Count", matches.Count).With("Reason", "UserRequested"));
-                return;
+                if (newTitle == null)
+                {
+                    _logService.Write("ui.audio_title.prompt_cancelled", LogLevel.Info, LogStatus.Cancelled, $"Переименование заголовка отменено, дорожек: {matches.Count}", source: SourceName, properties: LogProps.Create("Count", matches.Count).With("Reason", "UserRequested"));
+                    return;
+                }
+
+                int renamed = MuxAudioTitlePresets.ApplyRename(matches, oldTitle, newTitle);
+                _logService.Write("ui.audio_title.renamed", LogLevel.Info, LogStatus.Succeeded, $"Заголовок «{oldTitle}» переименован в «{newTitle.Trim()}», дорожек: {renamed}", source: SourceName, properties: LogProps.Create("Count", renamed).With("Value", newTitle.Trim()));
             }
-
-            int renamed = MuxAudioTitlePresets.ApplyRename(matches, oldTitle, newTitle);
-            _logService.Write("ui.audio_title.renamed", LogLevel.Info, LogStatus.Succeeded, $"Заголовок «{oldTitle}» переименован в «{newTitle.Trim()}», дорожек: {renamed}", source: SourceName, properties: LogProps.Create("Count", renamed).With("Value", newTitle.Trim()));
-        }
+        });
     }
 
     /// <summary>
@@ -1276,83 +1279,86 @@ public sealed partial class FileListControl : UserControl
     /// Зона "RU Аудио (Доп.)" помечает дорожку дополнительной.
     /// Зоны субтитров определяют роль: "global-full" — полные, "global-signs" — надписи.
     /// </summary>
-    private async void GlobalZone_Drop(object sender, DragEventArgs e)
+    private void GlobalZone_Drop(object sender, DragEventArgs e)
     {
-        e.Handled = true;
-        if (IsProcessing) return;
-
-        SetGlobalZoneHighlight(sender as FrameworkElement, false);
-        string zoneTag = (sender as FrameworkElement)?.Tag as string ?? string.Empty;
-        MuxSubsRole? zoneRole = zoneTag.Equals("global-full", StringComparison.OrdinalIgnoreCase)
-            ? MuxSubsRole.Full
-            : zoneTag.Equals("global-signs", StringComparison.OrdinalIgnoreCase)
-                ? MuxSubsRole.Signs
-                : null;
-        bool isAudioMainZone = zoneTag.Equals("global-audio-main", StringComparison.OrdinalIgnoreCase);
-        bool isAudioExtraZone = zoneTag.Equals("global-audio-extra", StringComparison.OrdinalIgnoreCase);
-
-        try
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            if (e.DataView.Contains(StandardDataFormats.StorageItems))
+            e.Handled = true;
+            if (IsProcessing) return;
+
+            SetGlobalZoneHighlight(sender as FrameworkElement, false);
+            string zoneTag = (sender as FrameworkElement)?.Tag as string ?? string.Empty;
+            MuxSubsRole? zoneRole = zoneTag.Equals("global-full", StringComparison.OrdinalIgnoreCase)
+                ? MuxSubsRole.Full
+                : zoneTag.Equals("global-signs", StringComparison.OrdinalIgnoreCase)
+                    ? MuxSubsRole.Signs
+                    : null;
+            bool isAudioMainZone = zoneTag.Equals("global-audio-main", StringComparison.OrdinalIgnoreCase);
+            bool isAudioExtraZone = zoneTag.Equals("global-audio-extra", StringComparison.OrdinalIgnoreCase);
+
+            try
             {
-                var items = await e.DataView.GetStorageItemsAsync();
-                var paths = new List<string>();
-
-                foreach (var item in items)
+                if (e.DataView.Contains(StandardDataFormats.StorageItems))
                 {
-                    if (item is StorageFile file)
+                    var items = await e.DataView.GetStorageItemsAsync();
+                    var paths = new List<string>();
+
+                    foreach (var item in items)
                     {
-                        paths.Add(file.Path);
+                        if (item is StorageFile file)
+                        {
+                            paths.Add(file.Path);
+                        }
                     }
+
+                    AddFiles(paths);
+
+                    int attached = 0;
+                    var addedAudio = new List<FileQueueItem>();
+                    foreach (string path in paths)
+                    {
+                        var queueItem = Files.FirstOrDefault(f => f.FilePath.Equals(path, StringComparison.OrdinalIgnoreCase));
+                        if (queueItem == null) continue;
+
+                        string ext = Path.GetExtension(path).ToLowerInvariant();
+                        bool isSubs = AppConstants.SubtitleExtensions.Contains(ext);
+                        bool isAudio = AppConstants.AudioContainers.Contains(ext) || AppConstants.AudioStreams.Contains(ext);
+                        if (!isSubs && !isAudio) continue;
+
+                        if (isAudio && isAudioMainZone)
+                        {
+                            DemoteOtherAudioMains(queueItem);
+                            queueItem.MuxAudioMain = true;
+                        }
+                        else if (isAudio && isAudioExtraZone)
+                        {
+                            queueItem.MuxAudioMain = false;
+                        }
+
+                        if (isSubs && zoneRole != null)
+                        {
+                            queueItem.MuxRoleOverride = zoneRole;
+                        }
+
+                        if (isAudio)
+                        {
+                            addedAudio.Add(queueItem);
+                        }
+
+                        attached++;
+                    }
+
+                    SyncMuxingRows();
+                    _logService.Write("ui.files.dropped", LogLevel.Debug, LogStatus.Succeeded, $"В зону '{LogRedactor.CompactSafeToken(zoneTag)}' добавлено файлов: {attached}", source: SourceName, properties: LogProps.Create("Count", attached).With("Key", LogRedactor.CompactSafeToken(zoneTag)));
+
+                    await MaybeAskAudioTitleAsync(addedAudio);
                 }
-
-                AddFiles(paths);
-
-                int attached = 0;
-                var addedAudio = new List<FileQueueItem>();
-                foreach (string path in paths)
-                {
-                    var queueItem = Files.FirstOrDefault(f => f.FilePath.Equals(path, StringComparison.OrdinalIgnoreCase));
-                    if (queueItem == null) continue;
-
-                    string ext = Path.GetExtension(path).ToLowerInvariant();
-                    bool isSubs = AppConstants.SubtitleExtensions.Contains(ext);
-                    bool isAudio = AppConstants.AudioContainers.Contains(ext) || AppConstants.AudioStreams.Contains(ext);
-                    if (!isSubs && !isAudio) continue;
-
-                    if (isAudio && isAudioMainZone)
-                    {
-                        DemoteOtherAudioMains(queueItem);
-                        queueItem.MuxAudioMain = true;
-                    }
-                    else if (isAudio && isAudioExtraZone)
-                    {
-                        queueItem.MuxAudioMain = false;
-                    }
-
-                    if (isSubs && zoneRole != null)
-                    {
-                        queueItem.MuxRoleOverride = zoneRole;
-                    }
-
-                    if (isAudio)
-                    {
-                        addedAudio.Add(queueItem);
-                    }
-
-                    attached++;
-                }
-
-                SyncMuxingRows();
-                _logService.Write("ui.files.dropped", LogLevel.Debug, LogStatus.Succeeded, $"В зону '{LogRedactor.CompactSafeToken(zoneTag)}' добавлено файлов: {attached}", source: SourceName, properties: LogProps.Create("Count", attached).With("Key", LogRedactor.CompactSafeToken(zoneTag)));
-
-                await MaybeAskAudioTitleAsync(addedAudio);
             }
-        }
-        catch (Exception ex)
-        {
-            _logService.Write("ui.mkv_drop.reset_failed", LogLevel.Warning, LogStatus.Failed, "Файлы в зоне категорий сборки MKV не сброшены", ex, SourceName, properties: LogProps.Create("ErrorCode", "MKV_DROP_RESET_FAILED"));
-        }
+            catch (Exception ex)
+            {
+                _logService.Write("ui.mkv_drop.reset_failed", LogLevel.Warning, LogStatus.Failed, "Файлы в зоне категорий сборки MKV не сброшены", ex, SourceName, properties: LogProps.Create("ErrorCode", "MKV_DROP_RESET_FAILED"));
+            }
+        });
     }
 
     /// <summary>
@@ -1519,52 +1525,55 @@ public sealed partial class FileListControl : UserControl
         Clear();
     }
 
-    private async void AddFilesButton_Click(object sender, RoutedEventArgs e)
+    private void AddFilesButton_Click(object sender, RoutedEventArgs e)
     {
-        _logService.Write("ui.file_picker.opening", LogLevel.Debug, LogStatus.Running, "Открывается системный диалог выбора файлов с повышенными привилегиями", source: SourceName, properties: LogProps.Create("Control", "FilePicker").With("IsAdmin", true));
-
-        try
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            // Получаем HWND главного окна
-            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(App.CurrentMainWindow);
-            // Получаем WindowId из HWND
-            var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
+            _logService.Write("ui.file_picker.opening", LogLevel.Debug, LogStatus.Running, "Открывается системный диалог выбора файлов с повышенными привилегиями", source: SourceName, properties: LogProps.Create("Control", "FilePicker").With("IsAdmin", true));
 
-            // Инициализируем picker с WindowId
-            var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(windowId);
-
-            picker.ViewMode = Microsoft.Windows.Storage.Pickers.PickerViewMode.List;
-            picker.SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.ComputerFolder;
-
-            // Фильтры расширений
-            if (ActiveScript != null && ActiveScript.FileExtensions.Length > 0)
+            try
             {
-                foreach (var ext in ActiveScript.FileExtensions)
+                // Получаем HWND главного окна
+                var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(App.CurrentMainWindow);
+                // Получаем WindowId из HWND
+                var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
+
+                // Инициализируем picker с WindowId
+                var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(windowId);
+
+                picker.ViewMode = Microsoft.Windows.Storage.Pickers.PickerViewMode.List;
+                picker.SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.ComputerFolder;
+
+                // Фильтры расширений
+                if (ActiveScript != null && ActiveScript.FileExtensions.Length > 0)
                 {
-                    picker.FileTypeFilter.Add(ext);
+                    foreach (var ext in ActiveScript.FileExtensions)
+                    {
+                        picker.FileTypeFilter.Add(ext);
+                    }
+                }
+                else
+                {
+                    picker.FileTypeFilter.Add("*");
+                }
+
+                var files = await picker.PickMultipleFilesAsync();
+                if (files != null && files.Count > 0)
+                {
+                    _logService.Write("ui.file_picker.completed", LogLevel.Debug, LogStatus.Succeeded, $"В диалоге выбора файлов выбрано объектов: {files.Count}", source: SourceName, properties: LogProps.Create("Count", files.Count));
+                    var knownBefore = new HashSet<string>(Files.Select(f => f.FilePath), StringComparer.OrdinalIgnoreCase);
+                    AddFiles(files.Select(f => f.Path));
+                    var addedAudio = Files
+                        .Where(f => !knownBefore.Contains(f.FilePath) && IsAudioPath(f.FilePath))
+                        .ToList();
+                    await MaybeAskAudioTitleAsync(addedAudio);
                 }
             }
-            else
+            catch (Exception ex)
             {
-                picker.FileTypeFilter.Add("*");
+                _logService.Write("ui.file_picker.failed", LogLevel.Warning, LogStatus.Failed, "Системный диалог выбора файлов не открыт", ex, SourceName, properties: LogProps.Create("ErrorCode", "FILE_PICKER_FAILED").With("Control", "FilePicker"));
             }
-
-            var files = await picker.PickMultipleFilesAsync();
-            if (files != null && files.Count > 0)
-            {
-                _logService.Write("ui.file_picker.completed", LogLevel.Debug, LogStatus.Succeeded, $"В диалоге выбора файлов выбрано объектов: {files.Count}", source: SourceName, properties: LogProps.Create("Count", files.Count));
-                var knownBefore = new HashSet<string>(Files.Select(f => f.FilePath), StringComparer.OrdinalIgnoreCase);
-                AddFiles(files.Select(f => f.Path));
-                var addedAudio = Files
-                    .Where(f => !knownBefore.Contains(f.FilePath) && IsAudioPath(f.FilePath))
-                    .ToList();
-                await MaybeAskAudioTitleAsync(addedAudio);
-            }
-        }
-        catch (Exception ex)
-        {
-            _logService.Write("ui.file_picker.failed", LogLevel.Warning, LogStatus.Failed, "Системный диалог выбора файлов не открыт", ex, SourceName, properties: LogProps.Create("ErrorCode", "FILE_PICKER_FAILED").With("Control", "FilePicker"));
-        }
+        });
     }
 
     /// <summary>
@@ -1622,48 +1631,51 @@ public sealed partial class FileListControl : UserControl
         e.Handled = true;
     }
 
-    private async void RootGrid_Drop(object sender, DragEventArgs e)
+    private void RootGrid_Drop(object sender, DragEventArgs e)
     {
-        e.Handled = true;
-        ResetAllZoneHighlights();
-        if (IsProcessing) return;
-        try
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            if (e.DataView.Contains(StandardDataFormats.StorageItems))
-            {
-                var items = await e.DataView.GetStorageItemsAsync();
-                var paths = new List<string>();
-
-                foreach (var item in items)
-                {
-                    if (item is StorageFile file)
-                    {
-                        paths.Add(file.Path);
-                    }
-                }
-
-                var knownBefore = new HashSet<string>(Files.Select(f => f.FilePath), StringComparer.OrdinalIgnoreCase);
-                AddFiles(paths);
-                var addedAudio = Files
-                    .Where(f => !knownBefore.Contains(f.FilePath) && IsAudioPath(f.FilePath))
-                    .ToList();
-                await MaybeAskAudioTitleAsync(addedAudio);
-            }
-        }
-        catch (Exception ex)
-        {
-            string formatsList = string.Empty;
+            e.Handled = true;
+            ResetAllZoneHighlights();
+            if (IsProcessing) return;
             try
             {
-                formatsList = string.Join(", ", e.DataView.AvailableFormats);
-            }
-            catch
-            {
-                formatsList = "не удалось извлечь форматы";
-            }
+                if (e.DataView.Contains(StandardDataFormats.StorageItems))
+                {
+                    var items = await e.DataView.GetStorageItemsAsync();
+                    var paths = new List<string>();
 
-            _logService.Write("ui.files.drop_failed", LogLevel.Warning, LogStatus.Failed, $"Обработка перетаскивания файлов не выполнена, доступные форматы: {formatsList}", ex, SourceName, properties: LogProps.Create("ErrorCode", "FILE_DROP_FAILED").With("Reason", LogRedactor.CompactSafeToken(formatsList)));
-        }
+                    foreach (var item in items)
+                    {
+                        if (item is StorageFile file)
+                        {
+                            paths.Add(file.Path);
+                        }
+                    }
+
+                    var knownBefore = new HashSet<string>(Files.Select(f => f.FilePath), StringComparer.OrdinalIgnoreCase);
+                    AddFiles(paths);
+                    var addedAudio = Files
+                        .Where(f => !knownBefore.Contains(f.FilePath) && IsAudioPath(f.FilePath))
+                        .ToList();
+                    await MaybeAskAudioTitleAsync(addedAudio);
+                }
+            }
+            catch (Exception ex)
+            {
+                string formatsList = string.Empty;
+                try
+                {
+                    formatsList = string.Join(", ", e.DataView.AvailableFormats);
+                }
+                catch
+                {
+                    formatsList = "не удалось извлечь форматы";
+                }
+
+                _logService.Write("ui.files.drop_failed", LogLevel.Warning, LogStatus.Failed, $"Обработка перетаскивания файлов не выполнена, доступные форматы: {formatsList}", ex, SourceName, properties: LogProps.Create("ErrorCode", "FILE_DROP_FAILED").With("Reason", LogRedactor.CompactSafeToken(formatsList)));
+            }
+        });
     }
 
     /// <summary>
