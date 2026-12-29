@@ -1,10 +1,6 @@
 ﻿// -*- coding: utf-8 -*-
-using System.Diagnostics;
-using System.Globalization;
-
 using KTools_App.Core;
 using KTools_App.Diagnostics;
-using KTools_App.Models;
 using KTools_App.Services.Contracts;
 
 namespace KTools_App.Infrastructure;
@@ -12,12 +8,8 @@ namespace KTools_App.Infrastructure;
 /// <summary>
 /// Абстрактный базовый класс для безопасного асинхронного запуска дочерних консольных утилит.
 /// </summary>
-public abstract class AbstractProcessRunner
+public abstract class AbstractProcessRunner : ProcessRunnerBase
 {
-    /// <summary>
-    /// Сервис логирования.
-    /// </summary>
-    protected ILogService Log { get; }
     protected IPathManager PathManager { get; }
 
     /// <summary>
@@ -26,8 +18,8 @@ public abstract class AbstractProcessRunner
     /// <param name="logService">Сервис логирования.</param>
     /// <param name="pathManager">Менеджер путей.</param>
     protected AbstractProcessRunner(ILogService logService, IPathManager pathManager)
+        : base(logService)
     {
-        Log = logService ?? throw new ArgumentNullException(nameof(logService));
         PathManager = pathManager ?? throw new ArgumentNullException(nameof(pathManager));
     }
 
@@ -53,281 +45,19 @@ public abstract class AbstractProcessRunner
         TimeSpan? timeout = null)
     {
         // Невалидный лимит отклоняется сразу: ждать ноль секунд или вечность по ошибке нельзя.
-        if (timeout <= TimeSpan.Zero)
-        {
-            throw new ArgumentOutOfRangeException(nameof(timeout), "Лимит времени выполнения должен быть положительным");
-        }
+        ValidateTimeout(timeout);
 
         string tool = ProcessExecutionContext.NormalizeToolName(binaryName);
         ProcessExecutionContext baseContext = context ?? ProcessExecutionContext.Create(tool);
-        ProcessExecutionContext executionContext = string.IsNullOrWhiteSpace(expectedArtifact)
-            ? baseContext
-            : baseContext.WithExpectedArtifact(expectedArtifact);
-        string processId = ProcessExecutionContext.CreateProcessId();
+        ProcessExecutionContext executionContext = ApplyExpectedArtifact(baseContext, expectedArtifact);
         string binaryPath = string.IsNullOrWhiteSpace(explicitBinaryPath)
             ? PathManager.GetBinaryPath(binaryName)
             : explicitBinaryPath!;
 
-        if (!File.Exists(binaryPath))
+        Action<string, string, ProcessExecutionContext, string, LogContext>? outputSampleSink = null;
+        if (emitOutputSamples)
         {
-            ProcessResult missing = ProcessResult.NotStarted(
-                executionContext,
-                ProcessResult.ErrorBinaryMissing,
-                $"Отсутствует исполняемый файл внешней утилиты '{tool}'",
-                processId: processId);
-            WriteProcessEvent(
-                ProcessEventIds.StartFailed,
-                LogLevel.Error,
-                LogStatus.Failed,
-                missing.Message,
-                executionContext,
-                missing,
-                includeOutputTail: false,
-                extraProperties: BuildLaunchProperties(null, 0, ProcessExecutionContext.LabelDirectory(workingDir)));
-            return missing;
-        }
-
-        string commandLine = $"\"{binaryPath}\" {arguments}";
-        int argumentCount = ProcessExecutionContext.CountArguments(arguments);
-        string workingDirLabel = ProcessExecutionContext.LabelDirectory(workingDir);
-
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = binaryPath,
-            Arguments = arguments,
-            CreateNoWindow = true,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardOutputEncoding = ProcessOutputPolicy.ResolveEncoding(),
-            StandardErrorEncoding = ProcessOutputPolicy.ResolveEncoding(),
-            WorkingDirectory = workingDir ?? Path.GetDirectoryName(binaryPath) ?? AppContext.BaseDirectory
-        };
-
-        using var process = new Process { StartInfo = startInfo };
-        ProcessOutputBuffer stdoutBuffer = new() { Stream = "stdout" };
-        ProcessOutputBuffer stderrBuffer = new() { Stream = "stderr" };
-        ProcessOutputRateLimiter limiter = new();
-        var stopwatch = Stopwatch.StartNew();
-
-        try
-        {
-            process.Start();
-        }
-        catch (Exception ex)
-        {
-            stopwatch.Stop();
-            ProcessResult startFailure = ProcessResult.Failed(
-                executionContext,
-                ProcessResult.ErrorStartFailed,
-                $"Не удалось запустить внешний процесс '{tool}'",
-                processId,
-                pid: null,
-                exitCode: null,
-                durationMs: stopwatch.Elapsed.TotalMilliseconds,
-                exception: ex);
-            WriteProcessEvent(
-                ProcessEventIds.StartFailed,
-                LogLevel.Error,
-                LogStatus.Failed,
-                startFailure.Message,
-                executionContext,
-                startFailure,
-                exception: ex,
-                includeOutputTail: false,
-                extraProperties: BuildLaunchProperties(commandLine, argumentCount, workingDirLabel));
-            return startFailure;
-        }
-
-        ActiveProcessTracker.Register(process);
-        int osPid = SafePid(process);
-        LogContext logContext = executionContext.ToLogContext().WithProcess(processId);
-
-        WriteProcessEvent(
-            osPid > 0 ? ProcessEventIds.Started : ProcessEventIds.Launched,
-            LogLevel.Info,
-            LogStatus.Running,
-            $"Запущен внешний процесс '{tool}'",
-            executionContext,
-            result: null,
-            processId: processId,
-            pid: osPid,
-            extraProperties: BuildLaunchProperties(commandLine, argumentCount, workingDirLabel));
-
-        try
-        {
-            Task stdoutTask = PumpAsync(process.StandardOutput, "stdout", stdoutBuffer, onOutputLine, limiter, emitOutputSamples, executionContext, processId, logContext);
-            Task stderrTask = PumpAsync(process.StandardError, "stderr", stderrBuffer, onErrorLine, limiter, emitOutputSamples, executionContext, processId, logContext);
-
-            ProcessResult? cancelled = null;
-            try
-            {
-                if (timeout is null)
-                {
-                    await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-                    await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
-                }
-                else
-                {
-                    bool timedOut = await WaitForExitWithTimeoutAsync(process, stdoutTask, stderrTask, timeout.Value, cancellationToken).ConfigureAwait(false);
-                    if (timedOut)
-                    {
-                        cancelled = Terminate(
-                            process,
-                            executionContext,
-                            processId,
-                            osPid,
-                            stopwatch,
-                            stderrBuffer,
-                            expectedArtifact,
-                            timedOut: true);
-                    }
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                cancelled = Terminate(
-                    process,
-                    executionContext,
-                    processId,
-                    osPid,
-                    stopwatch,
-                    stderrBuffer,
-                    expectedArtifact);
-            }
-
-            stopwatch.Stop();
-            if (cancelled is not null)
-            {
-                // Срыв лимита времени виден отдельным событием: причина иная, чем у штатной отмены.
-                bool isTimeout = cancelled.ErrorCode == ProcessResult.ErrorTimeoutExceeded;
-                WriteProcessEvent(
-                    isTimeout
-                        ? ProcessEventIds.TimeoutExceeded
-                        : cancelled.TerminationVerified ? ProcessEventIds.Cancelled : ProcessEventIds.TerminationUnverified,
-                    isTimeout || !cancelled.TerminationVerified ? LogLevel.Warning : LogLevel.Info,
-                    cancelled.Status,
-                    cancelled.Message,
-                    executionContext,
-                    cancelled,
-                    includeOutputTail: true,
-                    extraProperties: BuildExitProperties(commandLine, argumentCount, workingDirLabel, limiter, exitCodeKnown: true));
-                return cancelled;
-            }
-
-            ProcessResult outcome = EvaluateOutcome(
-                process,
-                tool,
-                executionContext,
-                processId,
-                osPid,
-                stopwatch,
-                stdoutBuffer,
-                stderrBuffer,
-                expectedArtifact,
-                maxSuccessExitCode,
-                verifyParseResult);
-            WriteProcessEvent(
-                osPid > 0 && outcome.ExitCode.HasValue ? ProcessEventIds.Exit : ProcessEventIds.Completed,
-                ResolveExitLevel(outcome),
-                outcome.Status,
-                outcome.Message,
-                executionContext,
-                outcome,
-                exception: null,
-                includeOutputTail: true,
-                extraProperties: BuildExitProperties(
-                    commandLine,
-                    argumentCount,
-                    workingDirLabel,
-                    limiter,
-                    osPid > 0 && outcome.ExitCode.HasValue));
-            return outcome;
-        }
-        finally
-        {
-            ActiveProcessTracker.Unregister(process);
-        }
-    }
-
-    private async Task PumpAsync(
-        StreamReader reader,
-        string stream,
-        ProcessOutputBuffer buffer,
-        Action<string>? lineSink,
-        ProcessOutputRateLimiter limiter,
-        bool emitSamples,
-        ProcessExecutionContext context,
-        string processId,
-        LogContext logContext)
-    {
-        var accumulator = new System.Text.StringBuilder();
-        char[] chunk = new char[4096];
-
-        try
-        {
-            while (true)
-            {
-                int read = await reader.ReadAsync(chunk, 0, chunk.Length).ConfigureAwait(false);
-                if (read <= 0)
-                {
-                    break;
-                }
-
-                for (int index = 0; index < read; index++)
-                {
-                    char raw = chunk[index];
-                    if (raw is '\r' or '\n')
-                    {
-                        if (accumulator.Length > 0)
-                        {
-                            Emit(accumulator.ToString());
-                        }
-
-                        continue;
-                    }
-
-                    if (accumulator.Length < ProcessOutputPolicy.MaxRawLineLength)
-                    {
-                        accumulator.Append(raw);
-                    }
-                }
-            }
-
-            if (accumulator.Length > 0)
-            {
-                Emit(accumulator.ToString());
-            }
-        }
-        catch (Exception)
-        {
-        }
-
-        void Emit(string rawLine)
-        {
-            accumulator.Clear();
-
-            // Строка парсерам передаётся в исходном виде: mkvmerge --identify и
-            // другие потребители собирают из строк JSON либо разбирают значения,
-            // и любое нормализование (склейка пробелов, обрезка по длине) ломает
-            // разбор. Нормализованный вид используется только для буфера и лога.
-            try
-            {
-                lineSink?.Invoke(rawLine);
-            }
-            catch (Exception)
-            {
-            }
-
-            string line = ProcessOutputPolicy.NormalizeLine(rawLine);
-            if (line.Length == 0)
-            {
-                return;
-            }
-
-            buffer.Append(line);
-
-            if (emitSamples && limiter.TryAcquire())
+            outputSampleSink = (stream, line, sampleContext, processId, logContext) =>
             {
                 try
                 {
@@ -341,210 +71,137 @@ public abstract class AbstractProcessRunner
                         properties: new Dictionary<string, object?>(StringComparer.Ordinal)
                         {
                             ["ProcessId"] = processId,
-                            ["Tool"] = context.Tool,
+                            ["Tool"] = sampleContext.Tool,
                             ["Stage"] = stream
                         });
                 }
                 catch (Exception)
                 {
                 }
-            }
+            };
         }
+
+        return await ExecuteProcessAsync(new ProcessRunRequest
+        {
+            BinaryPath = binaryPath,
+            Arguments = arguments,
+            ArgumentList = null,
+            Tool = tool,
+            ExecutionContext = executionContext,
+            CommandLine = FormatCommandLine(binaryPath, arguments),
+            WorkingDir = workingDir,
+            ExpectedArtifact = expectedArtifact,
+            MaxSuccessExitCode = maxSuccessExitCode,
+            VerifyPostcondition = verifyParseResult,
+            Timeout = timeout,
+            CancellationToken = cancellationToken,
+            OnOutputLine = onOutputLine,
+            OnErrorLine = onErrorLine,
+            EmitOutputSamples = emitOutputSamples,
+            OnOutputSample = outputSampleSink
+        }).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Ожидает выхода процесса с ограничением по времени.
-    /// Возвращает true, если сработал лимит; отмена через токен пробрасывается исключением.
-    /// </summary>
-    private static async Task<bool> WaitForExitWithTimeoutAsync(
-        Process process,
-        Task stdoutTask,
-        Task stderrTask,
-        TimeSpan timeout,
-        CancellationToken cancellationToken)
+    /// <inheritdoc />
+    protected override void WriteStartFailedEvent(
+        ProcessResult result,
+        ProcessExecutionContext executionContext,
+        Exception? exception,
+        string? commandLine,
+        int argumentCount,
+        string workingDirLabel,
+        bool includeOutputTail)
     {
-        using var timeoutSource = new CancellationTokenSource(timeout);
-        using var linkedSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token);
-        try
-        {
-            await process.WaitForExitAsync(linkedSource.Token).ConfigureAwait(false);
-            await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
-            return false;
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            return true;
-        }
+        WriteProcessEvent(
+            ProcessEventIds.StartFailed,
+            LogLevel.Error,
+            LogStatus.Failed,
+            result.Message,
+            executionContext,
+            result,
+            exception: exception,
+            includeOutputTail: includeOutputTail,
+            extraProperties: BuildLaunchProperties(commandLine, argumentCount, workingDirLabel));
     }
 
-    private static ProcessResult Terminate(
-        Process process,
-        ProcessExecutionContext context,
-        string processId,
-        int osPid,
-        Stopwatch stopwatch,
-        ProcessOutputBuffer stderrBuffer,
-        string? expectedArtifact,
-        bool timedOut = false)
-    {
-        ProcessTerminationResult termination = ActiveProcessTracker.TerminateProcess(process, TimeSpan.FromSeconds(5));
-        stopwatch.Stop();
-
-        bool verified = termination.Verified;
-        int? exitCode = termination.ExitCode ?? SafeExitCode(process);
-        bool? outputExists = string.IsNullOrWhiteSpace(expectedArtifact) ? null : VerifyArtifact(expectedArtifact);
-        IReadOnlyList<string> stderrLines = stderrBuffer.Snapshot();
-
-        // Срыв лимита времени — отдельная причина остановки: процесс уже
-        // доказанно завершён через TerminateProcess, отличается только диагноз.
-        string message = timedOut
-            ? ProcessResult.MessageTimeoutExceeded
-            : verified ? ProcessResult.MessageCancelled : ProcessResult.MessageUnverifiedTermination;
-        string errorCode = timedOut
-            ? ProcessResult.ErrorTimeoutExceeded
-            : verified ? ProcessResult.ErrorCancelled : ProcessResult.ErrorTerminationUnverified;
-
-        return ProcessResult.Cancelled(
-            context,
-            message,
-            processId,
-            termination.Pid > 0 ? termination.Pid : osPid,
-            exitCode,
-            stopwatch.Elapsed.TotalMilliseconds,
-            outputExists,
-            stderrBuffer.BuildTail(),
-            stderrBuffer.Truncated,
-            ProcessOutputPolicy.CountWarnings(stderrLines),
-            ProcessOutputPolicy.CountErrors(stderrLines),
-            terminationVerified: verified,
-            errorCode: errorCode,
-            cleanupState: verified
-                ? (outputExists == false ? CleanupState.Partial : CleanupState.Completed)
-                : CleanupState.Partial,
-            outputMetrics: stderrBuffer.Metrics());
-    }
-
-    private static bool VerifyArtifact(string? expectedPath)
-    {
-        if (string.IsNullOrWhiteSpace(expectedPath))
-        {
-            return false;
-        }
-
-        try
-        {
-            return File.Exists(expectedPath) && new FileInfo(expectedPath).Length > 0;
-        }
-        catch (Exception)
-        {
-            return false;
-        }
-    }
-
-    private static ProcessResult EvaluateOutcome(
-        Process process,
+    /// <inheritdoc />
+    protected override void WriteLaunchEvent(
         string tool,
-        ProcessExecutionContext context,
+        ProcessExecutionContext executionContext,
         string processId,
         int osPid,
-        Stopwatch stopwatch,
-        ProcessOutputBuffer stdoutBuffer,
-        ProcessOutputBuffer stderrBuffer,
-        string? expectedArtifact,
-        int maxSuccessExitCode,
-        Func<bool>? verifyParseResult)
+        string commandLine,
+        int argumentCount,
+        string workingDirLabel)
     {
-        int? exitCode = SafeExitCode(process);
-        double durationMs = stopwatch.Elapsed.TotalMilliseconds;
-        IReadOnlyList<string> stderrLines = stderrBuffer.Snapshot();
-        string tail = stderrBuffer.BuildTail();
-        string combinedTail = tail.Length > 0 ? tail : stdoutBuffer.BuildTail();
-        bool truncated = stdoutBuffer.Truncated || stderrBuffer.Truncated;
-        int warnings = ProcessOutputPolicy.CountWarnings(stderrLines);
-        int errorLines = ProcessOutputPolicy.CountErrors(stderrLines);
-        bool? outputExists = string.IsNullOrWhiteSpace(expectedArtifact) ? null : VerifyArtifact(expectedArtifact);
-        ProcessOutputMetrics metrics = ProcessOutputMetrics.Combine(stdoutBuffer.Metrics(), stderrBuffer.Metrics());
+        WriteProcessEvent(
+            osPid > 0 ? ProcessEventIds.Started : ProcessEventIds.Launched,
+            LogLevel.Info,
+            LogStatus.Running,
+            $"Запущен внешний процесс '{tool}'",
+            executionContext,
+            result: null,
+            processId: processId,
+            pid: osPid,
+            extraProperties: BuildLaunchProperties(commandLine, argumentCount, workingDirLabel));
+    }
 
-        if (!exitCode.HasValue || exitCode.Value > Math.Max(0, maxSuccessExitCode))
-        {
-            return ProcessResult.Failed(
-                context,
-                ProcessResult.ErrorNonZeroExit,
-                string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Внешний процесс '{tool}' завершился с кодом возврата {(exitCode.HasValue ? exitCode.Value.ToString(CultureInfo.InvariantCulture) : "неизвестным")}"),
-                processId,
-                osPid,
-                exitCode,
-                durationMs,
-                outputExists,
-                combinedTail,
-                truncated,
-                warnings,
-                errorLines) with { OutputMetrics = metrics };
-        }
+    /// <inheritdoc />
+    protected override void WriteCancellationEvent(
+        bool timedOut,
+        bool verified,
+        ProcessResult cancelResult,
+        ProcessExecutionContext executionContext,
+        string commandLine,
+        int argumentCount,
+        string workingDirLabel,
+        ProcessOutputRateLimiter limiter)
+    {
+        WriteProcessEvent(
+            timedOut
+                ? ProcessEventIds.TimeoutExceeded
+                : verified ? ProcessEventIds.Cancelled : ProcessEventIds.TerminationUnverified,
+            timedOut || !verified ? LogLevel.Warning : LogLevel.Info,
+            cancelResult.Status,
+            cancelResult.Message,
+            executionContext,
+            cancelResult,
+            includeOutputTail: true,
+            extraProperties: BuildExitProperties(commandLine, argumentCount, workingDirLabel, limiter, exitCodeKnown: true));
+    }
 
-        if (outputExists == false)
-        {
-            return ProcessResult.Failed(
-                context,
-                ProcessResult.ErrorArtifactMissing,
-                ProcessResult.MessageArtifactMissing,
-                processId,
-                osPid,
-                exitCode,
-                durationMs,
-                false,
-                combinedTail,
-                truncated,
-                warnings,
-                errorLines) with { OutputMetrics = metrics };
-        }
+    /// <inheritdoc />
+    protected override void WriteExitEvent(
+        ProcessResult outcome,
+        int osPid,
+        int? exitCode,
+        ProcessExecutionContext executionContext,
+        string commandLine,
+        int argumentCount,
+        string workingDirLabel,
+        ProcessOutputRateLimiter limiter)
+    {
+        WriteProcessEvent(
+            osPid > 0 && outcome.ExitCode.HasValue ? ProcessEventIds.Exit : ProcessEventIds.Completed,
+            ResolveExitLevel(outcome),
+            outcome.Status,
+            outcome.Message,
+            executionContext,
+            outcome,
+            exception: null,
+            includeOutputTail: true,
+            extraProperties: BuildExitProperties(
+                commandLine,
+                argumentCount,
+                workingDirLabel,
+                limiter,
+                osPid > 0 && outcome.ExitCode.HasValue));
+    }
 
-        if (verifyParseResult is not null && !verifyParseResult())
-        {
-            return ProcessResult.Failed(
-                context,
-                ProcessResult.ErrorParseInvalid,
-                $"Внешний процесс '{tool}' завершился без кода ошибки, но результат разбора непригоден",
-                processId,
-                osPid,
-                exitCode,
-                durationMs,
-                outputExists,
-                combinedTail,
-                truncated,
-                warnings,
-                errorLines) with { OutputMetrics = metrics };
-        }
-
-        if (exitCode.Value > 0 || warnings > 0)
-        {
-            return ProcessResult.PartiallySucceeded(
-                context,
-                $"Внешний процесс '{tool}' завершён с предупреждениями",
-                processId,
-                osPid,
-                exitCode,
-                durationMs,
-                outputExists,
-                combinedTail,
-                truncated,
-                warnings,
-                errorLines) with { OutputMetrics = metrics };
-        }
-
-        return ProcessResult.Succeeded(
-            context,
-            processId,
-            osPid,
-            exitCode,
-            durationMs,
-            outputExists,
-            combinedTail,
-            truncated,
-            warnings,
-            errorLines) with { OutputMetrics = metrics };
+    /// <inheritdoc />
+    protected override string GetPostconditionFailureMessage(string tool)
+    {
+        return $"Внешний процесс '{tool}' завершился без кода ошибки, но результат разбора непригоден";
     }
 
     private static LogLevel ResolveExitLevel(ProcessResult result) => result.Status switch
@@ -674,34 +331,9 @@ public abstract class AbstractProcessRunner
                 Properties = properties,
                 Exception = exceptionInfo
             });
-
         }
         catch (Exception)
         {
-        }
-    }
-
-    private static int SafePid(Process process)
-    {
-        try
-        {
-            return process.Id;
-        }
-        catch (Exception)
-        {
-            return 0;
-        }
-    }
-
-    private static int? SafeExitCode(Process process)
-    {
-        try
-        {
-            return process.HasExited ? process.ExitCode : null;
-        }
-        catch (Exception)
-        {
-            return null;
         }
     }
 }
