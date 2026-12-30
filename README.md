@@ -73,8 +73,8 @@ KTools — настольное приложение для Windows, предн�
 ```bash
 git clone https://github.com/krnzhnr/k-tools.git
 cd k-tools
-dotnet build KTools.sln -c Debug -p:Platform=x64
-dotnet test KTools.sln -c Debug -p:Platform=x64
+dotnet build KTools.slnx -c Debug -p:Platform=x64
+dotnet test KTools.slnx -c Debug -p:Platform=x64
 ```
 
 Релизный установщик:
