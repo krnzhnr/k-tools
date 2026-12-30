@@ -13,11 +13,15 @@ namespace KTools_App.Infrastructure;
 public sealed class QaacRunner
 {
     private const string SourceName = nameof(QaacRunner);
+    private const string RuntimeDirectoryName = "KTools_Qaac_runtime";
+    private const string RuntimeDirectoryPrefix = "KTools_Qaac_";
+    private static readonly TimeSpan StaleRuntimeAge = TimeSpan.FromHours(24);
     private readonly ILogService _logService;
     private readonly IPathManager _pathManager;
 
     private static readonly object TempEnvLock = new();
     private static string? _cachedTempDir;
+    private static bool _processExitHookRegistered;
 
     /// <summary>
     /// Инициализирует новый экземпляр QaacRunner с внедрением зависимостей.
@@ -287,7 +291,9 @@ public sealed class QaacRunner
 
     /// <summary>
     /// Создаёт изолированную временную папку с копией QAAC и библиотеками Apple Application Support
-    /// для обхода ограничений AppContainer (WinUI 3 MSIX).
+    /// для обхода ограничений AppContainer (WinUI 3 MSIX). Папка одна на пользователя
+    /// (<see cref="RuntimeDirectoryName"/>), а при выходе из процесса удаляется: иначе
+    /// копия около 47 МБ оставалась бы в системном Temp после каждого запуска.
     /// </summary>
     /// <param name="qaacPath">Путь к установленному кодировщику QAAC64.</param>
     /// <param name="executionContext">Контекст выполнения операции.</param>
@@ -303,10 +309,25 @@ public sealed class QaacRunner
         {
             try
             {
+                // Папку кэша могли убрать извне (чистильщик Temp) — тогда готовим окружение заново.
+                if (!string.IsNullOrEmpty(_cachedTempDir) && !Directory.Exists(_cachedTempDir))
+                {
+                    _cachedTempDir = null;
+                }
+
                 if (string.IsNullOrEmpty(_cachedTempDir))
                 {
-                    _cachedTempDir = Path.Combine(Path.GetTempPath(), "KTools_Qaac_" + Guid.NewGuid().ToString("N"));
+                    CleanupStaleRuntimeDirectories();
+                    _cachedTempDir = Path.Combine(Path.GetTempPath(), RuntimeDirectoryName);
+                    // Папка с фиксированным именем могла остаться от аварийно завершённого
+                    // запуска (и даже с бинарями прежней версии) — начинаем с чистой копии.
+                    if (Directory.Exists(_cachedTempDir))
+                    {
+                        TryDeleteOwnRuntimeDirectory(_cachedTempDir);
+                    }
+
                     Directory.CreateDirectory(_cachedTempDir);
+                    RegisterProcessExitCleanup();
                 }
 
                 tempDir = _cachedTempDir;
@@ -377,10 +398,136 @@ public sealed class QaacRunner
                         ["Stage"] = "runtime_prepare",
                         ["ErrorCode"] = "runtime-prepare-failed"
                     });
+                // Неудачная подготовка не должна оставлять пустую папку в Temp:
+                // кэш сбрасывается, следующая попытка начнёт с чистого листа.
+                DropEmptyCachedRuntime();
                 // Фоллбэк: пробуем запуск из оригинальной папки
                 tempQaacPath = qaacPath;
                 tempDir = Path.GetDirectoryName(qaacPath) ?? AppContext.BaseDirectory;
             }
+        }
+    }
+
+    /// <summary>
+    /// Удаляет кэшированное временное окружение QAAC и забывает его путь: вызывается
+    /// при завершении процесса, чтобы копия qaac64 и библиотек Apple не оставалась в Temp.
+    /// </summary>
+    internal static void ReleaseCachedRuntime()
+    {
+        string? dir;
+        lock (TempEnvLock)
+        {
+            dir = _cachedTempDir;
+            _cachedTempDir = null;
+        }
+
+        if (!string.IsNullOrEmpty(dir))
+        {
+            TryDeleteOwnRuntimeDirectory(dir);
+        }
+    }
+
+    /// <summary>
+    /// Убирает осиротевшие временные окружения QAAC от прошлых запусков и аварийных
+    /// завершений: только папки с нашим префиксом в системном Temp, не фиксированную
+    /// текущую и не моложе суток (более свежую может держать другой процесс).
+    /// </summary>
+    internal static void CleanupStaleRuntimeDirectories()
+    {
+        try
+        {
+            foreach (string dir in Directory.EnumerateDirectories(Path.GetTempPath(), RuntimeDirectoryPrefix + "*"))
+            {
+                if (string.Equals(Path.GetFileName(dir), RuntimeDirectoryName, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (DateTime.UtcNow - Directory.GetLastWriteTimeUtc(dir) < StaleRuntimeAge)
+                {
+                    continue;
+                }
+
+                TryDeleteOwnRuntimeDirectory(dir);
+            }
+        }
+        catch (Exception)
+        {
+            // Уборка Temp вспомогательная: ошибка перечисления каталога не должна ломать кодирование.
+        }
+    }
+
+    /// <summary>
+    /// Регистрирует однократную уборку кэша при выходе из процесса.
+    /// </summary>
+    private static void RegisterProcessExitCleanup()
+    {
+        if (_processExitHookRegistered)
+        {
+            return;
+        }
+
+        _processExitHookRegistered = true;
+        AppDomain.CurrentDomain.ProcessExit += OnProcessExitCleanup;
+    }
+
+    private static void OnProcessExitCleanup(object? sender, EventArgs e)
+    {
+        ReleaseCachedRuntime();
+    }
+
+    /// <summary>
+    /// Сбрасывает кэш после неудачной подготовки окружения и удаляет только что
+    /// созданную пустую папку, чтобы она не осталась мусором в Temp.
+    /// </summary>
+    private static void DropEmptyCachedRuntime()
+    {
+        string? dir = _cachedTempDir;
+        _cachedTempDir = null;
+        if (string.IsNullOrEmpty(dir))
+        {
+            return;
+        }
+
+        try
+        {
+            if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())
+            {
+                Directory.Delete(dir);
+            }
+        }
+        catch (Exception)
+        {
+            // Остаток уберёт уборка осиротевших окружений при следующем запуске.
+        }
+    }
+
+    /// <summary>
+    /// Удаляет папку временного окружения QAAC, только если это наша папка внутри
+    /// системного Temp; установленные папки приложения не трогает.
+    /// </summary>
+    private static void TryDeleteOwnRuntimeDirectory(string dir)
+    {
+        try
+        {
+            string tempRoot = Path.GetTempPath();
+            string normalizedRoot = tempRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string normalizedDir = dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+            if (!normalizedDir.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase) ||
+                !Path.GetFileName(normalizedDir).StartsWith(RuntimeDirectoryPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            if (Directory.Exists(normalizedDir))
+            {
+                Directory.Delete(normalizedDir, true);
+            }
+        }
+        catch (Exception)
+        {
+            // Папку может держать параллельный процесс — уберём её при следующем запуске.
         }
     }
 

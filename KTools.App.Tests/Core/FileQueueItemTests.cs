@@ -1,4 +1,6 @@
 // -*- coding: utf-8 -*-
+using System.Globalization;
+
 using FluentAssertions;
 
 using KTools_App.Core;
@@ -26,6 +28,8 @@ public class FileQueueItemTests
 {
     /// <summary>
     /// Проверяет, что конструктор вычисляет FileSizeStr для существующего файла.
+    /// Размер форматируется в текущей культуре, поэтому тест явно задаёт ru-RU
+    /// и не зависит от локали машины и раннера.
     /// </summary>
     [TestMethod]
     public void Constructor_ExistingFile_ComputesFileSize()
@@ -33,14 +37,24 @@ public class FileQueueItemTests
         // Arrange
         using var temp = new TempDirectoryScope();
         string path = temp.CreateFile("video.mkv", new string('x', 5 * 1024 * 1024)); // 5 МБ
+        CultureInfo originalCulture = Thread.CurrentThread.CurrentCulture;
 
-        // Act
-        var item = new FileQueueItem(path);
+        try
+        {
+            Thread.CurrentThread.CurrentCulture = CultureInfo.GetCultureInfo("ru-RU");
 
-        // Assert
-        item.FilePath.Should().Be(path);
-        item.FileName.Should().Be("video.mkv");
-        item.FileSizeStr.Should().StartWith("5,00").And.EndWith("МБ");
+            // Act
+            var item = new FileQueueItem(path);
+
+            // Assert
+            item.FilePath.Should().Be(path);
+            item.FileName.Should().Be("video.mkv");
+            item.FileSizeStr.Should().StartWith("5,00").And.EndWith("МБ");
+        }
+        finally
+        {
+            Thread.CurrentThread.CurrentCulture = originalCulture;
+        }
     }
 
     /// <summary>
