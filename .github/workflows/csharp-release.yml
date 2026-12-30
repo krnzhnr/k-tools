@@ -108,8 +108,15 @@ jobs:
         if match_full:
             header = match_full.group(0)
             start_idx = changelog.find(header) + len(header)
-            next_match = re.search(r"^#\s+[^#]", changelog[start_idx:], re.MULTILINE)
-            notes = changelog[start_idx : start_idx + next_match.start()].strip() if next_match else changelog[start_idx:].strip()
+            # Остаток строки заголовка (« — YYYY-MM-DD» у выпущенного блока)
+            # отрезаем: дата выхода живёт строго в CHANGELOG.md и в тело
+            # релизных заметок не попадает.
+            rest = changelog[start_idx:]
+            newline = rest.find("\n")
+            if newline >= 0 and rest[:newline].strip():
+                rest = rest[newline:]
+            next_match = re.search(r"^#\s+[^#]", rest, re.MULTILINE)
+            notes = rest[:next_match.start()].strip() if next_match else rest.strip()
             open("release_notes.md", "w", encoding="utf-8").write(notes)
         else:
             open("release_notes.md", "w", encoding="utf-8").write("Автоматическая сборка KTools.")

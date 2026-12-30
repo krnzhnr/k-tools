@@ -77,6 +77,11 @@ def extract_release_notes_section() -> str:
     header = match.group(0)
     start = content.find(header) + len(header)
     rest = content[start:]
+    # Остаток строки заголовка (« — YYYY-MM-DD» у выпущенного блока) отрезаем:
+    # дата выхода живёт строго в CHANGELOG.md и в тело заметок не попадает.
+    newline = rest.find("\n")
+    if newline >= 0 and rest[:newline].strip():
+        rest = rest[newline:]
     next_match = re.search(r"^#\s+[^#]", rest, re.MULTILINE)
     section = rest[:next_match.start()] if next_match else rest
     return (header + "\n" + section).strip() + "\n"
