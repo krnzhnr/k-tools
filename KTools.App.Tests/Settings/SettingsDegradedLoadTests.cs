@@ -500,6 +500,8 @@ public class SettingsDegradedLoadTests
     /// <summary>
     /// Проверяет, что Dispose ждёт завершения уже начавшейся записи
     /// и только затем освобождает внутренние блокировки.
+    /// Старт потока Dispose подтверждается отдельным событием, а на снятие гейта
+    /// даётся запас времени: тест не зависит от скорости планировщика на CI.
     /// </summary>
     [TestMethod]
     public void Dispose_WithPersistInFlight_WaitsForGateBeforeReleasingLock()
@@ -513,20 +515,23 @@ public class SettingsDegradedLoadTests
             .GetField("_persistInFlight", BindingFlags.NonPublic | BindingFlags.Instance)!;
         gate.SetValue(manager, 1);
 
-        using var completed = new ManualResetEventSlim(false);
+        using var disposeStarted = new ManualResetEventSlim(false);
         Task dispose = Task.Run(() =>
         {
+            disposeStarted.Set();
             manager.Dispose();
-            completed.Set();
         });
 
         // Assert
-        completed.Wait(PersistGateFieldWaitMilliseconds).Should().BeFalse(
+        disposeStarted.Wait(TimeSpan.FromSeconds(10)).Should().BeTrue(
+            "поток Dispose должен успеть стартовать");
+        dispose.Wait(PersistGateFieldWaitMilliseconds).Should().BeFalse(
             "освобождение не должно завершаться, пока идёт запись");
 
         // Act
         gate.SetValue(manager, 0);
-        completed.Wait(PersistGateFieldWaitMilliseconds).Should().BeTrue();
+        dispose.Wait(TimeSpan.FromSeconds(10)).Should().BeTrue(
+            "после снятия гейта освобождение должно завершиться");
 
         // Assert
         dispose.IsCompletedSuccessfully.Should().BeTrue();
