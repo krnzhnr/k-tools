@@ -1,4 +1,4 @@
-﻿// -*- coding: utf-8 -*-
+// -*- coding: utf-8 -*-
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
@@ -8,7 +8,6 @@ using KTools_App.Diagnostics;
 using KTools_App.Scripts;
 using KTools_App.Services.Contracts;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -83,6 +82,7 @@ public sealed partial class StreamReplaceControl : UserControl
 
     private readonly ILogService _logService;
     private readonly IMediaProbeService _mediaProbeService;
+    private readonly ISettingsManager _settingsManager;
 
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcherQueue =
         Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
@@ -107,12 +107,19 @@ public sealed partial class StreamReplaceControl : UserControl
     }
 
     /// <summary>
-    /// Инициализирует новый экземпляр StreamReplaceControl.
+    /// Инициализирует контрол замены дорожек зависимостями, переданными рабочей панелью.
     /// </summary>
-    public StreamReplaceControl()
+    /// <param name="logService">Журнал приложения.</param>
+    /// <param name="mediaProbeService">Служба зондирования медиаконтейнеров.</param>
+    /// <param name="settingsManager">Менеджер настроек приложения.</param>
+    public StreamReplaceControl(
+        ILogService logService,
+        IMediaProbeService mediaProbeService,
+        ISettingsManager settingsManager)
     {
-        _logService = App.Services.GetRequiredService<ILogService>();
-        _mediaProbeService = App.Services.GetRequiredService<IMediaProbeService>();
+        _logService = logService ?? throw new ArgumentNullException(nameof(logService));
+        _mediaProbeService = mediaProbeService ?? throw new ArgumentNullException(nameof(mediaProbeService));
+        _settingsManager = settingsManager ?? throw new ArgumentNullException(nameof(settingsManager));
 
         InitializeComponent();
         ReplacementFilesListView.ItemsSource = _replacementFiles;
@@ -628,40 +635,43 @@ public sealed partial class StreamReplaceControl : UserControl
     /// <summary>
     /// Обработчик кнопки «Добавить файлы...» для файлов-замен.
     /// </summary>
-    private async void AddReplacementButton_Click(object sender, RoutedEventArgs e)
+    private void AddReplacementButton_Click(object sender, RoutedEventArgs e)
     {
-        _logService.Write("ui.file_picker.opening", LogLevel.Debug, LogStatus.Running, "Открывается системный диалог выбора файлов-замен", source: SourceName, properties: LogProps.Create("Control", "ReplacementPicker"));
-        try
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(App.CurrentMainWindow);
-            var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
-            var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(windowId);
-
-            picker.ViewMode = Microsoft.Windows.Storage.Pickers.PickerViewMode.List;
-            picker.SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.ComputerFolder;
-
-            // Разрешаем любые форматы аудио, видео и субтитров
-            var allExts = AppConstants.VideoContainers
-                .Concat(AppConstants.AudioContainers)
-                .Concat(AppConstants.AudioStreams)
-                .Concat(AppConstants.SubtitleExtensions)
-                .Distinct();
-
-            foreach (var ext in allExts)
+            _logService.Write("ui.file_picker.opening", LogLevel.Debug, LogStatus.Running, "Открывается системный диалог выбора файлов-замен", source: SourceName, properties: LogProps.Create("Control", "ReplacementPicker"));
+            try
             {
-                picker.FileTypeFilter.Add(ext);
-            }
+                var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(App.CurrentMainWindow);
+                var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
+                var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(windowId);
 
-            var files = await picker.PickMultipleFilesAsync();
-            if (files != null && files.Count > 0)
-            {
-                AddReplacementFiles(files.Select(f => f.Path));
+                picker.ViewMode = Microsoft.Windows.Storage.Pickers.PickerViewMode.List;
+                picker.SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.ComputerFolder;
+
+                // Разрешаем любые форматы аудио, видео и субтитров
+                var allExts = AppConstants.VideoContainers
+                    .Concat(AppConstants.AudioContainers)
+                    .Concat(AppConstants.AudioStreams)
+                    .Concat(AppConstants.SubtitleExtensions)
+                    .Distinct();
+
+                foreach (var ext in allExts)
+                {
+                    picker.FileTypeFilter.Add(ext);
+                }
+
+                var files = await picker.PickMultipleFilesAsync();
+                if (files != null && files.Count > 0)
+                {
+                    AddReplacementFiles(files.Select(f => f.Path));
+                }
             }
-        }
-        catch (Exception ex)
-        {
-            _logService.Write("ui.file_picker.failed", LogLevel.Warning, LogStatus.Failed, "Файлы-замены не выбраны", ex, SourceName, properties: LogProps.Create("ErrorCode", "REPLACEMENT_PICKER_FAILED").With("Control", "ReplacementPicker"));
-        }
+            catch (Exception ex)
+            {
+                _logService.Write("ui.file_picker.failed", LogLevel.Warning, LogStatus.Failed, "Файлы-замены не выбраны", ex, SourceName, properties: LogProps.Create("ErrorCode", "REPLACEMENT_PICKER_FAILED").With("Control", "ReplacementPicker"));
+            }
+        });
     }
 
     /// <summary>
@@ -817,46 +827,49 @@ public sealed partial class StreamReplaceControl : UserControl
         SetDropTargetHighlight(false);
     }
 
-    private async void ReplacementCard_Drop(object sender, DragEventArgs e)
+    private void ReplacementCard_Drop(object sender, DragEventArgs e)
     {
-        e.Handled = true;
-        SetDropTargetHighlight(false);
-
-        if (e.DataView.Contains(StandardDataFormats.StorageItems))
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            var deferral = e.GetDeferral();
-            try
-            {
-                var items = await e.DataView.GetStorageItemsAsync();
-                var paths = new List<string>();
+            e.Handled = true;
+            SetDropTargetHighlight(false);
 
-                foreach (var item in items)
+            if (e.DataView.Contains(StandardDataFormats.StorageItems))
+            {
+                var deferral = e.GetDeferral();
+                try
                 {
-                    if (item is StorageFile file)
+                    var items = await e.DataView.GetStorageItemsAsync();
+                    var paths = new List<string>();
+
+                    foreach (var item in items)
                     {
-                        paths.Add(file.Path);
+                        if (item is StorageFile file)
+                        {
+                            paths.Add(file.Path);
+                        }
+                        else if (item is StorageFolder folder)
+                        {
+                            var files = await folder.GetFilesAsync();
+                            paths.AddRange(files.Select(f => f.Path));
+                        }
                     }
-                    else if (item is StorageFolder folder)
+
+                    if (paths.Count > 0)
                     {
-                        var files = await folder.GetFilesAsync();
-                        paths.AddRange(files.Select(f => f.Path));
+                        AddReplacementFiles(paths);
                     }
                 }
-
-                if (paths.Count > 0)
+                catch (Exception ex)
                 {
-                    AddReplacementFiles(paths);
+                    _logService.Write("ui.stream_replace.drop_failed", LogLevel.Warning, LogStatus.Failed, "Обработка перетащенных файлов-замен не выполнена", ex, SourceName, properties: LogProps.Create("ErrorCode", "STREAM_REPLACE_DROP_FAILED"));
+                }
+                finally
+                {
+                    deferral.Complete();
                 }
             }
-            catch (Exception ex)
-            {
-                _logService.Write("ui.stream_replace.drop_failed", LogLevel.Warning, LogStatus.Failed, "Обработка перетащенных файлов-замен не выполнена", ex, SourceName, properties: LogProps.Create("ErrorCode", "STREAM_REPLACE_DROP_FAILED"));
-            }
-            finally
-            {
-                deferral.Complete();
-            }
-        }
+        });
     }
     #endregion
 
@@ -899,54 +912,57 @@ public sealed partial class StreamReplaceControl : UserControl
         SetTargetDropHighlight(false);
     }
 
-    private async void TargetCard_Drop(object sender, DragEventArgs e)
+    private void TargetCard_Drop(object sender, DragEventArgs e)
     {
-        e.Handled = true;
-        SetTargetDropHighlight(false);
-
-        if (e.DataView.Contains(StandardDataFormats.StorageItems) && _files != null)
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            var deferral = e.GetDeferral();
-            try
+            e.Handled = true;
+            SetTargetDropHighlight(false);
+
+            if (e.DataView.Contains(StandardDataFormats.StorageItems) && _files != null)
             {
-                var items = await e.DataView.GetStorageItemsAsync();
-                var paths = new List<string>();
-
-                foreach (var item in items)
+                var deferral = e.GetDeferral();
+                try
                 {
-                    if (item is StorageFile file)
-                    {
-                        paths.Add(file.Path);
-                    }
-                    else if (item is StorageFolder folder)
-                    {
-                        var files = await folder.GetFilesAsync();
-                        paths.AddRange(files.Select(f => f.Path));
-                    }
-                }
+                    var items = await e.DataView.GetStorageItemsAsync();
+                    var paths = new List<string>();
 
-                if (paths.Count > 0)
-                {
-                    foreach (var path in paths)
+                    foreach (var item in items)
                     {
-                        if (!_files.Any(f => f.FilePath.Equals(path, StringComparison.OrdinalIgnoreCase)))
+                        if (item is StorageFile file)
                         {
-                            var item = new FileQueueItem(path, App.Services.GetService<ISettingsManager>());
-                            _files.Add(item);
+                            paths.Add(file.Path);
+                        }
+                        else if (item is StorageFolder folder)
+                        {
+                            var files = await folder.GetFilesAsync();
+                            paths.AddRange(files.Select(f => f.Path));
                         }
                     }
-                    _logService.Write("ui.files.dropped", LogLevel.Debug, LogStatus.Succeeded, $"Перетаскиванием добавлено исходных файлов: {paths.Count}", source: SourceName, properties: LogProps.Create("Count", paths.Count));
+
+                    if (paths.Count > 0)
+                    {
+                        foreach (var path in paths)
+                        {
+                            if (!_files.Any(f => f.FilePath.Equals(path, StringComparison.OrdinalIgnoreCase)))
+                            {
+                                var item = new FileQueueItem(path, _settingsManager);
+                                _files.Add(item);
+                            }
+                        }
+                        _logService.Write("ui.files.dropped", LogLevel.Debug, LogStatus.Succeeded, $"Перетаскиванием добавлено исходных файлов: {paths.Count}", source: SourceName, properties: LogProps.Create("Count", paths.Count));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logService.Write("ui.files.drop_failed", LogLevel.Warning, LogStatus.Failed, "Обработка перетащенных исходных файлов не выполнена", ex, SourceName, properties: LogProps.Create("ErrorCode", "SOURCE_DROP_FAILED"));
+                }
+                finally
+                {
+                    deferral.Complete();
                 }
             }
-            catch (Exception ex)
-            {
-                _logService.Write("ui.files.drop_failed", LogLevel.Warning, LogStatus.Failed, "Обработка перетащенных исходных файлов не выполнена", ex, SourceName, properties: LogProps.Create("ErrorCode", "SOURCE_DROP_FAILED"));
-            }
-            finally
-            {
-                deferral.Complete();
-            }
-        }
+        });
     }
 
     #endregion

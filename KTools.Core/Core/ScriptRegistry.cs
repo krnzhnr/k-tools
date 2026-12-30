@@ -1,8 +1,6 @@
-﻿// -*- coding: utf-8 -*-
+// -*- coding: utf-8 -*-
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
-
-using Microsoft.Extensions.DependencyInjection;
 
 namespace KTools_App.Core;
 
@@ -14,22 +12,30 @@ public sealed class ScriptRegistry : IScriptRegistry
 {
     private const string SourceName = nameof(ScriptRegistry);
 
-    private readonly IServiceProvider _serviceProvider;
+    private readonly IEnumerable<AbstractScript> _registeredScripts;
     private readonly ISettingsManager _settingsManager;
     private readonly ILogService _logService;
 
     // Ленивое хранилище скриптов: построение выполняется один раз при первом
     // доступе к Scripts / GetScriptByName, потокобезопасно. Создание реестра
-    // в DI не создаёт ни одного скрипта и не обращается к диску.
+    // в DI не обращается к диску.
     private readonly Lazy<List<AbstractScript>> _scripts;
 
     /// <summary>
     /// Инициализирует новый экземпляр класса ScriptRegistry с внедрением зависимостей.
-    /// Скрипты не создаются в конструкторе: построение отложено до первого доступа.
+    /// Скрипты приходят из DI единым набором <see cref="AbstractScript"/>
+    /// (регистрация по каталогу <see cref="ScriptCatalog"/>); настройки
+    /// по умолчанию инициализируются отложенно при первом доступе.
     /// </summary>
-    public ScriptRegistry(IServiceProvider serviceProvider, ISettingsManager settingsManager, ILogService logService)
+    /// <param name="scripts">Все зарегистрированные в DI скрипты обработки.</param>
+    /// <param name="settingsManager">Менеджер настроек приложения.</param>
+    /// <param name="logService">Журнал приложения.</param>
+    public ScriptRegistry(
+        IEnumerable<AbstractScript> scripts,
+        ISettingsManager settingsManager,
+        ILogService logService)
     {
-        _serviceProvider = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
+        _registeredScripts = scripts ?? throw new ArgumentNullException(nameof(scripts));
         _settingsManager = settingsManager ?? throw new ArgumentNullException(nameof(settingsManager));
         _logService = logService ?? throw new ArgumentNullException(nameof(logService));
         _scripts = new Lazy<List<AbstractScript>>(BuildScripts, LazyThreadSafetyMode.ExecutionAndPublication);
@@ -136,8 +142,9 @@ public sealed class ScriptRegistry : IScriptRegistry
 
     /// <summary>
     /// Лениво строит полный список скриптов при первом доступе.
-    /// Точка регистрации новых скриптов: каждый новый скрипт добавляется здесь
-    /// через _serviceProvider.GetRequiredService. Вызывается один раз фабрикой
+    /// Набор скриптов получен из DI (<see cref="IEnumerable{AbstractScript}"/>):
+    /// состав и порядок задаёт регистрация по каталогу <see cref="ScriptCatalog"/>.
+    /// Вызывается один раз фабрикой
     /// ленивого хранилища, поэтому повторные доступы работу не повторяют.
     /// Инициализация настроек по умолчанию отложена до этого же прохода и не
     /// требует Persisted=true: отложенный исход принимается через
@@ -149,30 +156,9 @@ public sealed class ScriptRegistry : IScriptRegistry
     {
         // Создаём локальный список: поле публикуется только после полной сборки,
         // поэтому наблюдатели никогда не видят частично построенный реестр.
-        List<AbstractScript> scripts = new(AppConstants.ScriptCount);
-
-        // Получаем зарегистрированные скрипты через IServiceProvider
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.MetadataCleanupScript>());
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.VideoEncodingScript>());
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.ContainerConversionScript>());
-
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.AudioEncodingScript>());
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.AudioDownmixScript>());
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.AudioSpeedScript>());
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.AudioChannelsScript>());
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.AudioShiftScript>());
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.AudioTransplantScript>());
-
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.MkvAssemblyScript>());
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.StreamManagementScript>());
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.StreamReplacementScript>());
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.TrackExtractorScript>());
-
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.SubtitlesConvertScript>());
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.SubtitleShiftScript>());
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.SpeechRecognitionScript>());
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.MediaDownloaderScript>());
-        scripts.Add(_serviceProvider.GetRequiredService<Scripts.BitrateViewerScript>());
+        // Состав и порядок скриптов приходят из DI: они зарегистрированы
+        // по единому каталогу ScriptCatalog.
+        List<AbstractScript> scripts = new(_registeredScripts);
 
         // Инициализируем настройки скриптов по умолчанию в памяти при первом доступе.
         // Результат обязательно потребляется: ошибка не остаётся молчаливой.

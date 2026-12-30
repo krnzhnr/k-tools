@@ -355,6 +355,15 @@ public class XamlContractTests
             "AttentionValueInfoBadgeStyle", "ButtonPadding", "UseSystemFocusVisuals"
         };
 
+        // Кисти новогодних градиентов кнопок регистрируются в коде, а не в XAML:
+        // WorkPanel.xaml.cs кладёт их в Page.Resources по этим ключам из
+        // HolidayOverlayControl.CreateHolidayActionBrushes (от системного акцентного цвета).
+        var codeRegisteredKeys = new HashSet<string>
+        {
+            "HolidayActionBackgroundBrush", "HolidayActionPointerOverBrush",
+            "HolidayActionPressedBrush", "HolidayActionDisabledBrush"
+        };
+
         var violations = new List<string>();
 
         foreach ((string path, string content) in LoadAllXaml())
@@ -367,7 +376,7 @@ public class XamlContractTests
             foreach (Match m in Regex.Matches(content, @"\{StaticResource\s+(?<key>\w+)\}"))
             {
                 string key = m.Groups["key"].Value;
-                if (globalKeys.Contains(key) || localKeys.Contains(key) || systemStyles.Contains(key))
+                if (globalKeys.Contains(key) || localKeys.Contains(key) || systemStyles.Contains(key) || codeRegisteredKeys.Contains(key))
                 {
                     continue;
                 }

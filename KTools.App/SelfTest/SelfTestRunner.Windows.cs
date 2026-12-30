@@ -177,7 +177,7 @@ internal static partial class SelfTestRunner
         bool closed = false;
         try
         {
-            var bitrateWindow = new BitrateViewerWindow(data);
+            var bitrateWindow = new BitrateViewerWindow(data, PageContext.SettingsManager, PageContext.LogService);
             viewer = bitrateWindow;
             bitrateWindow.Closed += (_, _) => closed = true;
             bitrateWindow.Activate();
@@ -254,7 +254,7 @@ internal static partial class SelfTestRunner
         bool closed = false;
         try
         {
-            var windowLocal = AudioSyncWindow.CreateForSelfTest(wavPaths[0], 0, wavPaths[1], 0);
+            var windowLocal = new AudioSyncWindow(PageContext.CreateAudioWaveformService(), wavPaths[0], 0, wavPaths[1], 0);
             syncWindow = windowLocal;
             windowLocal.Closed += (_, _) => closed = true;
             windowLocal.Activate();
@@ -392,7 +392,7 @@ internal static partial class SelfTestRunner
         bool closed = false;
         try
         {
-            var whatsNewDialog = new WhatsNewDialog(notes);
+            var whatsNewDialog = new WhatsNewDialog(notes, PageContext.SettingsViewModel, PageContext.LogService);
             dialog = whatsNewDialog;
             whatsNewDialog.Opened += (_, _) => opened = true;
             whatsNewDialog.Closed += (_, _) => closed = true;

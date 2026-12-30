@@ -1,8 +1,6 @@
 // -*- coding: utf-8 -*-
 using System.Collections.ObjectModel;
 
-using CommunityToolkit.Mvvm.Messaging;
-
 using FluentAssertions;
 
 using KTools_App.Core;
@@ -15,12 +13,15 @@ using Moq;
 namespace KTools_App.Tests.ViewModels;
 
 /// <summary>
-/// Юнит-тесты запоминаемого выходного пути (ишью #42, поскриптовый скоуп:
-/// отдельный запоминаемый путь для каждого скрипта, legacy-ключ — только миграция).
+/// Юнит-тесты закрепляемого выходного пути (ишью #42, per-script скоуп:
+/// отдельный закреплённый путь для каждого скрипта, legacy-ключ — только миграция).
 /// Хранение — напрямую через ISettingsManager (группа
 /// <see cref="WorkPanelViewModel.DefaultOutputPathSettingsGroup"/>,
-/// per-script ключ <see cref="WorkPanelViewModel.GetScriptOutputPathKey"/>),
-/// без типизированных свойств (файлы настроек заняты другим агентом).
+/// per-script ключи <see cref="WorkPanelViewModel.GetScriptOutputPathKey"/> и
+/// <see cref="WorkPanelViewModel.GetScriptOutputPathPinnedKey"/>).
+/// Закрепление управляется кнопкой-иголкой у поля ввода (IsOutputPathPinned);
+/// глобальный переключатель «Запоминать выходные пути» упразднён, его legacy-ключ
+/// читается только миграцией начального состояния пина.
 /// Все комментарии выполнены на русском языке.
 /// </summary>
 [TestClass]
@@ -38,16 +39,34 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
         WorkPanelViewModel.DefaultOutputPathSettingsGroup + "/" + WorkPanelViewModel.GetScriptOutputPathKey(StubScript.DefaultName);
 
     /// <summary>
+    /// Ключ per-script закрепления скрипта по умолчанию.
+    /// </summary>
+    private static string PinnedSettingsKey =>
+        WorkPanelViewModel.DefaultOutputPathSettingsGroup + "/" + WorkPanelViewModel.GetScriptOutputPathPinnedKey(StubScript.DefaultName);
+
+    /// <summary>
     /// Ключ per-script пути второго скрипта.
     /// </summary>
     private static string OtherSettingsKey =>
         WorkPanelViewModel.DefaultOutputPathSettingsGroup + "/" + WorkPanelViewModel.GetScriptOutputPathKey(OtherScriptName);
 
     /// <summary>
+    /// Ключ per-script закрепления второго скрипта.
+    /// </summary>
+    private static string OtherPinnedSettingsKey =>
+        WorkPanelViewModel.DefaultOutputPathSettingsGroup + "/" + WorkPanelViewModel.GetScriptOutputPathPinnedKey(OtherScriptName);
+
+    /// <summary>
     /// Legacy-ключ старого общего пути (только чтение при миграции).
     /// </summary>
     private static string LegacySettingsKey =>
         WorkPanelViewModel.DefaultOutputPathSettingsGroup + "/" + WorkPanelViewModel.DefaultOutputPathSettingsKey;
+
+    /// <summary>
+    /// Legacy-ключ старого глобального переключателя запоминания (только чтение при миграции пина).
+    /// </summary>
+    private static string LegacyRememberKey =>
+        WorkPanelViewModel.DefaultOutputPathSettingsGroup + "/" + WorkPanelViewModel.LegacyRememberOutputPathsSettingsKey;
 
     /// <summary>
     /// Создаёт мок настроек со словарным хранилищем строковых значений.
@@ -65,7 +84,21 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
         mock.Setup(m => m.SetSetting(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
             .Returns<string, string, string>((group, key, value) =>
             {
-                store[group + "/" + key] = value;
+                if (value is null)
+                {
+                    store.Remove(group + "/" + key);
+                }
+                else
+                {
+                    store[group + "/" + key] = value;
+                }
+
+                return PersistenceResult.Succeeded(new[] { group + "/" + key });
+            });
+        mock.Setup(m => m.SetSetting(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>()))
+            .Returns<string, string, bool>((group, key, value) =>
+            {
+                store[group + "/" + key] = value.ToString();
                 return PersistenceResult.Succeeded(new[] { group + "/" + key });
             });
         mock.SetupProperty(m => m.UseAutoSubfolder, false);
@@ -93,10 +126,10 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
     }
 
     /// <summary>
-    /// Проверяет, что смена выходного пути сохраняется в per-script ключ настроек.
+    /// Проверяет, что закрепление пишется в per-script ключ и путь сохраняется на диск.
     /// </summary>
     [TestMethod]
-    public void OutputPath_ExistingFolderSet_PersistsToSettings()
+    public void IsOutputPathPinned_Enabled_PersistsPathAndPin()
     {
         // Arrange — существующая папка и пустое хранилище
         using var dir = new TempDirectoryScope();
@@ -107,12 +140,14 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
         var script = CreateScript(settingsMock.Object, log);
         vm.Initialize(script, new ObservableCollection<FileQueueItem>());
 
-        // Act — смена пути (единая точка для Обзор/перетаскивание/ручной ввод)
+        // Act — путь выбран, затем включено закрепление
         vm.OutputPath = dir.RootPath;
+        vm.IsOutputPathPinned = true;
 
-        // Assert — значение сохранено в per-script ключ и синхронизировано с памятью скрипта
-        store.Should().ContainKey(SettingsKey, "смена выходного пути обязана сохраняться в per-script ключ");
+        // Assert — значение сохранено в per-script ключ и флаг закрепления записан
+        store.Should().ContainKey(SettingsKey, "закрепление обязано сохранять текущий путь в per-script ключ");
         store[SettingsKey].Should().Be(dir.RootPath);
+        store[PinnedSettingsKey].Should().Be("True", "флаг закрепления пишется отдельным per-script ключом");
         script.SavedOutputPath.Should().Be(dir.RootPath, "память скрипта синхронизируется с путём");
     }
 
@@ -123,7 +158,7 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
     [TestMethod]
     public void RestoreState_ScriptsWithDifferentNames_PathsAreIsolated()
     {
-        // Arrange — у скрипта А сохранён существующий путь
+        // Arrange — у скрипта А закреплён сохранённый путь
         using var dirA = new TempDirectoryScope();
         using var dirB = new TempDirectoryScope();
         var store = new Dictionary<string, object?>(StringComparer.Ordinal);
@@ -132,6 +167,7 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
         var vmA = CreateViewModel(settingsMock.Object, log);
         vmA.Initialize(CreateScript(settingsMock.Object, log), new ObservableCollection<FileQueueItem>());
         vmA.OutputPath = dirA.RootPath;
+        vmA.IsOutputPathPinned = true;
         vmA.OutputPath.Should().Be(dirA.RootPath, "предусловие: путь скрипта А сохранён");
 
         // Act — активация скрипта Б с другим именем на том же хранилище
@@ -141,12 +177,14 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
         // Assert — чужой путь не подставляется
         vmB.OutputPath.Should().BeEmpty("путь скрипта А изолирован и не виден скрипту Б");
 
-        // Act — скрипт Б выбирает свой путь
+        // Act — скрипт Б выбирает свой путь и закрепляет
         vmB.OutputPath = dirB.RootPath;
+        vmB.IsOutputPathPinned = true;
 
         // Assert — ключи независимы
         store[OtherSettingsKey].Should().Be(dirB.RootPath, "путь скрипта Б пишется в собственный ключ");
         store[SettingsKey].Should().Be(dirA.RootPath, "ключ скрипта А не тронут выбором скрипта Б");
+        store[OtherPinnedSettingsKey].Should().Be("True", "флаг скрипта Б пишется в собственный ключ");
     }
 
     /// <summary>
@@ -171,8 +209,9 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
         // Act — активация скрипта
         vm.Initialize(CreateScript(settingsMock.Object, log), new ObservableCollection<FileQueueItem>());
 
-        // Assert — legacy-значение подхвачено
+        // Assert — legacy-значение подхвачено: сохранённый путь означает закрепление (статус-кво)
         vm.OutputPath.Should().Be(dir.RootPath, "старое общее значение мигрирует в скрипт");
+        vm.IsOutputPathPinned.Should().BeTrue("сохранённый путь на старой установке трактуется как закреплённый");
 
         // Act — смена пути
         vm.OutputPath = second;
@@ -204,22 +243,25 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
         // Act
         vm.Initialize(CreateScript(settingsMock.Object, log), new ObservableCollection<FileQueueItem>());
 
-        // Assert — битый путь не подставляется, молча дефолт
+        // Assert — битый путь не подставляется, молча дефолт; закрепление при этом включено
         vm.OutputPath.Should().BeEmpty("несуществующий путь не подставляется, откат к папке исходников");
+        vm.IsOutputPathPinned.Should().BeTrue("сохранённый путь означает закрепление даже при временно недоступной папке");
         store[SettingsKey].Should().Be(doomed, "временная недоступность папки не стирает сохранённое значение");
     }
 
     /// <summary>
-    /// Проверяет, что очистка пути пользователем затирает сохранённое значение и не воскрешается.
+    /// Проверяет, что очистка пути пользователем затирает сохранённое значение,
+    /// снимает закрепление и не воскрешается.
     /// </summary>
     [TestMethod]
-    public void OutputPath_ClearedByUser_ClearsPersistedValue()
+    public void OutputPath_ClearedByUser_ClearsPersistedValueAndPin()
     {
-        // Arrange — путь сохранён и восстановлен
+        // Arrange — путь закреплён и восстановлен
         using var dir = new TempDirectoryScope();
         var store = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            [SettingsKey] = dir.RootPath
+            [SettingsKey] = dir.RootPath,
+            [PinnedSettingsKey] = "True"
         };
         var settingsMock = CreateStoreSettingsMock(store);
         var log = MockBuilders.CreateLogServiceMock().Object;
@@ -230,8 +272,10 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
         // Act — пользователь очистил поле
         vm.OutputPath = string.Empty;
 
-        // Assert — сохранённое затёрто
-        store[SettingsKey].Should().Be(string.Empty, "очистка пути затирает сохранённое значение");
+        // Assert — сохранённое затёрто пустой записью, закрепление снято
+        store[SettingsKey].Should().Be(string.Empty, "очистка пути затирает сохранённое значение пустой записью — маркером «явно очищено»");
+        store[PinnedSettingsKey].Should().Be("False", "очистка поля снимает закрепление");
+        vm.IsOutputPathPinned.Should().BeFalse("очистка поля снимает закрепление в модели");
 
         // Act — активация другого скрипта с «протухшей» памятью
         var staleScript = CreateScript(settingsMock.Object, log);
@@ -241,6 +285,7 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
 
         // Assert — очищенный путь не воскрешается из памяти скрипта
         vm2.OutputPath.Should().BeEmpty("очищенный путь не воскрешается при следующем заходе");
+        vm2.IsOutputPathPinned.Should().BeFalse("снятое очисткой закрепление не воскрешается");
     }
 
     /// <summary>
@@ -262,19 +307,20 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
 
         // Assert — поведение в памяти сохранено для обратной совместимости
         vm.OutputPath.Should().Be("C:\\output\\results", "без записи в настройках действует прежнее поведение в памяти");
+        vm.IsOutputPathPinned.Should().BeFalse("на новой установке закрепление выключено");
     }
 
     /// <summary>
-    /// Запоминание выключено: смена пути не пишется в настройки, но живёт в памяти скрипта.
+    /// Закрепление выключено: смена пути не пишется в настройки, но живёт в памяти скрипта.
     /// </summary>
     [TestMethod]
-    public void OutputPath_WhenRememberingDisabled_DoesNotPersist()
+    public void OutputPath_WhenUnpinned_DoesNotPersist()
     {
-        // Arrange — тогл «Запоминать выходные пути» выключен
+        // Arrange — закрепление выключено (явно)
         using var dir = new TempDirectoryScope();
         var store = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            [WorkPanelViewModel.DefaultOutputPathSettingsGroup + "/" + WorkPanelViewModel.RememberOutputPathsSettingsKey] = false
+            [PinnedSettingsKey] = "False"
         };
         var settingsMock = CreateStoreSettingsMock(store);
         var log = MockBuilders.CreateLogServiceMock().Object;
@@ -286,22 +332,22 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
         vm.OutputPath = dir.RootPath;
 
         // Assert — в настройки не пишем, внутрисессионная память работает
-        store.Should().NotContainKey(SettingsKey, "при выключенном тогле путь не сохраняется");
+        store.Should().NotContainKey(SettingsKey, "без закрепления путь не сохраняется");
         script.SavedOutputPath.Should().Be(dir.RootPath, "внутрисессионная память скрипта остаётся");
     }
 
     /// <summary>
-    /// Запоминание выключено: сохранённый ранее путь не подставляется при активации скрипта.
+    /// Закрепление выключено: сохранённый ранее путь не подставляется при активации скрипта.
     /// </summary>
     [TestMethod]
-    public void RestoreState_WhenRememberingDisabled_IgnoresPersistedPath()
+    public void RestoreState_WhenUnpinned_IgnoresPersistedPath()
     {
-        // Arrange — в настройках есть путь, но тогл выключен
+        // Arrange — в настройках есть путь, но закрепление выключено
         using var dir = new TempDirectoryScope();
         var store = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             [SettingsKey] = dir.RootPath,
-            [WorkPanelViewModel.DefaultOutputPathSettingsGroup + "/" + WorkPanelViewModel.RememberOutputPathsSettingsKey] = false
+            [PinnedSettingsKey] = "False"
         };
         var settingsMock = CreateStoreSettingsMock(store);
         var log = MockBuilders.CreateLogServiceMock().Object;
@@ -311,22 +357,23 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
         vm.Initialize(CreateScript(settingsMock.Object, log), new ObservableCollection<FileQueueItem>());
 
         // Assert — чистый дефолт, сохранённое не тронуто
-        vm.OutputPath.Should().BeEmpty("при выключенном тогле путь из настроек не восстанавливается");
-        store[SettingsKey].Should().Be(dir.RootPath, "выключение тогла не стирает ранее сохранённый путь");
+        vm.OutputPath.Should().BeEmpty("без закрепления путь из настроек не восстанавливается");
+        vm.IsOutputPathPinned.Should().BeFalse("предусловие: закрепление выключено");
+        store[SettingsKey].Should().Be(dir.RootPath, "снятие закрепления не стирает ранее сохранённый путь");
     }
 
     /// <summary>
-    /// Запоминание выключено: путь из памяти скрипта подставляется — тогл
+    /// Закрепление выключено: путь из памяти скрипта подставляется — пин
     /// управляет только записью на диск, внутрисессионное поведение от него
     /// не зависит.
     /// </summary>
     [TestMethod]
-    public void RestoreState_WhenRememberingDisabled_RestoresInMemoryPath()
+    public void RestoreState_WhenUnpinned_RestoresInMemoryPath()
     {
-        // Arrange — в памяти скрипта остался путь, тогл выключен
+        // Arrange — в памяти скрипта остался путь, закрепление выключено
         var store = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            [WorkPanelViewModel.DefaultOutputPathSettingsGroup + "/" + WorkPanelViewModel.RememberOutputPathsSettingsKey] = false
+            [PinnedSettingsKey] = "False"
         };
         var settingsMock = CreateStoreSettingsMock(store);
         var log = MockBuilders.CreateLogServiceMock().Object;
@@ -337,19 +384,19 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
         // Act
         vm.Initialize(script, new ObservableCollection<FileQueueItem>());
 
-        // Assert — путь живёт в рамках сессии независимо от тогла
-        vm.OutputPath.Should().Be("C:/out/data", "выключенный тогл не отменяет внутрисессионный путь скрипта");
+        // Assert — путь живёт в рамках сессии независимо от пина
+        vm.OutputPath.Should().Be("C:/out/data", "выключенный пин не отменяет внутрисессионный путь скрипта");
         script.SavedOutputPath.Should().Be("C:/out/data", "память скрипта сохраняется для следующих входов");
     }
 
     /// <summary>
-    /// Переключение тогла не трогает текущий путь: выключение лишь прекращает
-    /// запись на диск, включение запоминает текущий путь.
+    /// Переключение закрепления не трогает текущий путь: включение пина
+    /// запоминает текущий путь на диск, снятие лишь прекращает запись.
     /// </summary>
     [TestMethod]
-    public void RememberingDisabledMessage_KeepsCurrentOutputPath()
+    public void IsOutputPathPinned_Toggled_KeepsCurrentOutputPath()
     {
-        // Arrange — запоминание включено, путь установлен
+        // Arrange — путь установлен без закрепления
         using var dir = new TempDirectoryScope();
         var store = new Dictionary<string, object?>(StringComparer.Ordinal);
         var settingsMock = CreateStoreSettingsMock(store);
@@ -358,21 +405,73 @@ public class WorkPanelOutputPathPersistenceTests : IsolatedMessengerTestBase
         vm.Initialize(CreateScript(settingsMock.Object, log), new ObservableCollection<FileQueueItem>());
         vm.OutputPath = dir.RootPath;
         vm.OutputPath.Should().Be(dir.RootPath, "предусловие: путь выбран");
+        store.Should().NotContainKey(SettingsKey, "предусловие: без пина путь не записан");
 
-        // Act — тогл выключен (значение записано, затем приходит уведомление)
-        store[WorkPanelViewModel.DefaultOutputPathSettingsGroup + "/" + WorkPanelViewModel.RememberOutputPathsSettingsKey] = false;
-        CommunityToolkit.Mvvm.Messaging.WeakReferenceMessenger.Default
-            .Send(new OutputPathRememberingChangedMessage(false));
-
-        // Assert — путь в поле остаётся, файлы идут туда до выхода из сессии
-        vm.OutputPath.Should().Be(dir.RootPath, "выключение запоминания не стирает текущий путь");
-
-        // Act — тогл включён: текущий путь сразу запоминается на диск
-        store[WorkPanelViewModel.DefaultOutputPathSettingsGroup + "/" + WorkPanelViewModel.RememberOutputPathsSettingsKey] = true;
-        CommunityToolkit.Mvvm.Messaging.WeakReferenceMessenger.Default
-            .Send(new OutputPathRememberingChangedMessage(true));
+        // Act — пин включён: текущий путь сразу запоминается на диск
+        vm.IsOutputPathPinned = true;
 
         // Assert
-        store[SettingsKey].Should().Be(dir.RootPath, "включение запоминания записывает текущий путь");
+        store[SettingsKey].Should().Be(dir.RootPath, "включение закрепления записывает текущий путь");
+        store[PinnedSettingsKey].Should().Be("True", "включение закрепления пишет флаг");
+
+        // Act — пин снят: путь в поле остаётся, запись на диск прекращается
+        vm.IsOutputPathPinned = false;
+
+        // Assert
+        vm.OutputPath.Should().Be(dir.RootPath, "снятие закрепления не стирает текущий путь");
+        store[PinnedSettingsKey].Should().Be("False", "снятие закрепления пишет флаг false");
+        store[SettingsKey].Should().Be(dir.RootPath, "снятие закрепления не стирает ранее записанный путь");
+    }
+
+    /// <summary>
+    /// Миграция со старого глобального переключателя: явно выключенное значение
+    /// переносится на пин скрипта — сохранённый путь не восстанавливается.
+    /// </summary>
+    [TestMethod]
+    public void RestoreState_LegacyGlobalDisabled_MigratesPinOff()
+    {
+        // Arrange — старый глобальный переключатель явно выключен, путь сохранён
+        using var dir = new TempDirectoryScope();
+        var store = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            [SettingsKey] = dir.RootPath,
+            [LegacyRememberKey] = "False"
+        };
+        var settingsMock = CreateStoreSettingsMock(store);
+        var log = MockBuilders.CreateLogServiceMock().Object;
+        var vm = CreateViewModel(settingsMock.Object, log);
+
+        // Act
+        vm.Initialize(CreateScript(settingsMock.Object, log), new ObservableCollection<FileQueueItem>());
+
+        // Assert — пин выключен миграцией, путь не подставляется
+        vm.IsOutputPathPinned.Should().BeFalse("явно выключенный глобальный переключатель мигрирует в выключенный пин");
+        vm.OutputPath.Should().BeEmpty("при мигрированно выключенном пине путь из настроек не восстанавливается");
+    }
+
+    /// <summary>
+    /// Миграция со старого глобального переключателя: явно включённое значение
+    /// переносится на пин скрипта — сохранённый путь восстанавливается.
+    /// </summary>
+    [TestMethod]
+    public void RestoreState_LegacyGlobalEnabled_MigratesPinOn()
+    {
+        // Arrange — старый глобальный переключатель явно включён, путь сохранён
+        using var dir = new TempDirectoryScope();
+        var store = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            [SettingsKey] = dir.RootPath,
+            [LegacyRememberKey] = "True"
+        };
+        var settingsMock = CreateStoreSettingsMock(store);
+        var log = MockBuilders.CreateLogServiceMock().Object;
+        var vm = CreateViewModel(settingsMock.Object, log);
+
+        // Act
+        vm.Initialize(CreateScript(settingsMock.Object, log), new ObservableCollection<FileQueueItem>());
+
+        // Assert — пин включён миграцией, путь подставляется
+        vm.IsOutputPathPinned.Should().BeTrue("явно включённый глобальный переключатель мигрирует в включённый пин");
+        vm.OutputPath.Should().Be(dir.RootPath, "при мигрированно включённом пине путь восстанавливается");
     }
 }

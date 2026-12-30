@@ -8,7 +8,6 @@ using KTools_App.Models;
 using KTools_App.Services.Contracts;
 using KTools_App.ViewModels;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 
 namespace KTools_App.UI.Pages;
@@ -55,37 +54,52 @@ public sealed class SubtitlePreviewWindow : Window
         IntPtr lParam);
 
     private readonly SubclassProc? _subclassProcDelegate;
+    private readonly ISettingsManager _settingsManager;
+    private readonly ILogService _logService;
 
     /// <summary>
     /// Смоук-хук (шаг subtitle-preview): создаёт модель представления предпросмотра
-    /// с теми же зависимостями из корня композиции, что и рабочая панель перед
-    /// открытием окна. Живёт в UI-слое, где прямое обращение к локатору допустимо.
+    /// с теми же зависимостями, что и рабочая панель перед открытием окна.
     /// </summary>
     /// <param name="filterState">Состояние фильтрации скрипта субтитров.</param>
     /// <param name="settingsGroupName">Группа настроек скрипта.</param>
     /// <param name="settingsManager">Менеджер настроек приложения.</param>
+    /// <param name="assParser">Парсер ASS-субтитров.</param>
+    /// <param name="logService">Журнал приложения.</param>
     /// <returns>Новая модель представления окна предпросмотра.</returns>
     internal static SubtitlePreviewViewModel CreateViewModelForSelfTest(
         SubtitleFilterState filterState,
         string settingsGroupName,
-        ISettingsManager settingsManager)
+        ISettingsManager settingsManager,
+        IAssParser assParser,
+        ILogService logService)
         => new(
             filterState,
             settingsGroupName,
-            App.Services.GetRequiredService<IAssParser>(),
+            assParser,
             settingsManager,
-            App.Services.GetRequiredService<ILogService>());
+            logService);
 
     /// <summary>
     /// Инициализирует новый экземпляр класса SubtitlePreviewWindow.
     /// </summary>
-    public SubtitlePreviewWindow(SubtitlePreviewViewModel viewModel)
+    /// <param name="viewModel">Модель представления предпросмотра.</param>
+    /// <param name="assParser">Парсер ASS-субтитров.</param>
+    /// <param name="settingsManager">Менеджер настроек приложения.</param>
+    /// <param name="logService">Журнал приложения.</param>
+    public SubtitlePreviewWindow(
+        SubtitlePreviewViewModel viewModel,
+        IAssParser assParser,
+        ISettingsManager settingsManager,
+        ILogService logService)
     {
+        _settingsManager = settingsManager ?? throw new ArgumentNullException(nameof(settingsManager));
+        _logService = logService ?? throw new ArgumentNullException(nameof(logService));
         Title = "Предпросмотр субтитров и настройка фильтров";
 
         // В качестве содержимого устанавливаем страницу,
         // чтобы избежать ошибок приведения типов XAML-компилятора к FrameworkElement.
-        var page = new SubtitlePreviewPage(viewModel);
+        var page = new SubtitlePreviewPage(viewModel, assParser);
         page.OwnerWindow = this;
         Content = page;
 
@@ -96,7 +110,7 @@ public sealed class SubtitlePreviewWindow : Window
         // Применение сохраненной темы оформления
         try
         {
-            string theme = App.Services.GetRequiredService<ISettingsManager>().Theme;
+            string theme = _settingsManager.Theme;
             if (Content is FrameworkElement rootElement)
             {
                 rootElement.RequestedTheme = theme.ToLowerInvariant() switch
@@ -109,7 +123,7 @@ public sealed class SubtitlePreviewWindow : Window
         }
         catch (Exception ex)
         {
-            App.Services.GetRequiredService<ILogService>().Write(
+            _logService.Write(
                 "subtitle_preview.theme_failed",
                 LogLevel.Warning,
                 LogStatus.PartiallySucceeded,
@@ -126,7 +140,7 @@ public sealed class SubtitlePreviewWindow : Window
         // Применение эффекта фона (Mica или Acrylic)
         try
         {
-            string backdrop = App.Services.GetRequiredService<ISettingsManager>().BackdropType;
+            string backdrop = _settingsManager.BackdropType;
             if (backdrop.Equals("Acrylic", StringComparison.OrdinalIgnoreCase))
             {
                 SystemBackdrop = new Microsoft.UI.Xaml.Media.DesktopAcrylicBackdrop();
@@ -138,7 +152,7 @@ public sealed class SubtitlePreviewWindow : Window
         }
         catch (Exception ex)
         {
-            App.Services.GetRequiredService<ILogService>().Write(
+            _logService.Write(
                 "subtitle_preview.backdrop_failed",
                 LogLevel.Warning,
                 LogStatus.PartiallySucceeded,
@@ -188,7 +202,7 @@ public sealed class SubtitlePreviewWindow : Window
             }
             catch (Exception ex)
             {
-                App.Services.GetRequiredService<ILogService>().Write(
+                _logService.Write(
                     "subtitle_preview.handler_failed",
                     LogLevel.Warning,
                     LogStatus.PartiallySucceeded,

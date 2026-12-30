@@ -123,10 +123,12 @@ internal static partial class SelfTestRunner
             var viewModel = SubtitlePreviewWindow.CreateViewModelForSelfTest(
                 filterState,
                 settingsGroup,
-                settingsManager);
+                settingsManager,
+                PageContext.CreateAssParser(),
+                PageContext.LogService);
             await viewModel.LoadDataAsync(new[] { srtPath, assPath });
 
-            previewWindow = new SubtitlePreviewWindow(viewModel);
+            previewWindow = new SubtitlePreviewWindow(viewModel, PageContext.CreateAssParser(), settingsManager, PageContext.LogService);
             previewWindow.Closed += (_, _) => previewWindowClosed = true;
             previewWindow.Activate();
 

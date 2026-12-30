@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 
 using CommunityToolkit.Mvvm.Messaging;
 
@@ -8,6 +8,7 @@ using KTools_App.Encoders;
 using KTools_App.Infrastructure;
 using KTools_App.Services.Contracts;
 using KTools_App.Services.Implementations;
+using KTools_App.UI;
 using KTools_App.ViewModels;
 
 using Microsoft.Extensions.DependencyInjection;
@@ -56,6 +57,7 @@ public partial class App : Application
 
     private static ILogService? _logService;
     private static ISettingsManager? _settingsManager;
+    private static Task? _settingsInitializationTask;
     private static CrashCoordinator? _crashCoordinator;
     private static int _servicesDisposed;
     private static readonly object ArgsWatcherGate = new();
@@ -157,9 +159,11 @@ public partial class App : Application
                 // При сбое мигратор включает legacy-режим, приложение стартует «по-старому».
                 // Ишью 142: конструктор настроек чистый, чтение диска и настройка журнала —
                 // явным вызовом InitializeAsync после миграции (метод завершается синхронно).
+                // C2: задача инициализации стартует здесь и асинхронно ожидается в OnLaunched
+                // до первого кадра, чтобы не блокировать UI-поток синхронным ожиданием.
                 Services.GetRequiredService<IUserDataMigrator>().EnsureMigrated();
                 _settingsManager = Services.GetRequiredService<ISettingsManager>();
-                _settingsManager.InitializeAsync().GetAwaiter().GetResult();
+                _settingsInitializationTask = _settingsManager.InitializeAsync();
                 return _settingsManager;
             });
     }
@@ -836,25 +840,12 @@ public partial class App : Application
         services.AddSingleton<IWhisperModelManager, WhisperModelManager>();
         services.AddSingleton<IWhisperRunner, WhisperRunner>();
 
-        // Регистрация скриптов обработки медиа
-        services.AddTransient<Scripts.MetadataCleanupScript>();
-        services.AddTransient<Scripts.VideoEncodingScript>();
-        services.AddTransient<Scripts.ContainerConversionScript>();
-        services.AddTransient<Scripts.AudioEncodingScript>();
-        services.AddTransient<Scripts.AudioDownmixScript>();
-        services.AddTransient<Scripts.AudioSpeedScript>();
-        services.AddTransient<Scripts.AudioChannelsScript>();
-        services.AddTransient<Scripts.AudioTransplantScript>();
-        services.AddTransient<Scripts.BitrateViewerScript>();
-        services.AddTransient<Scripts.MediaDownloaderScript>();
-        services.AddTransient<Scripts.MkvAssemblyScript>();
-        services.AddTransient<Scripts.StreamManagementScript>();
-        services.AddTransient<Scripts.StreamReplacementScript>();
-        services.AddTransient<Scripts.TrackExtractorScript>();
-        services.AddTransient<Scripts.SubtitlesConvertScript>();
-        services.AddTransient<Scripts.AudioShiftScript>();
-        services.AddTransient<Scripts.SubtitleShiftScript>();
-        services.AddTransient<Scripts.SpeechRecognitionScript>();
+        // Регистрация скриптов обработки медиа из единого каталога
+        foreach (Type scriptType in ScriptCatalog.ScriptTypes)
+        {
+            services.AddTransient(typeof(AbstractScript), scriptType);
+        }
+        services.AddTransient<AbstractScript, Scripts.BitrateViewerScript>();
 
         // 2. Регистрация служб приложения
         services.AddSingleton<INavigationService, NavigationService>();
@@ -875,6 +866,32 @@ public partial class App : Application
         services.AddTransient<TrackSelectionViewModel>();
         services.AddTransient<ScriptSettingsViewModel>();
 
+        // 4. Фабрики и явный контекст зависимостей UI-слоя: страницы, создаваемые
+        // фреймом WinUI (без конструктора с параметрами), получают его в параметре
+        // навигации. Ленивые фабрики сохраняют прежний момент создания зависимостей
+        // и разрывают возможные циклы DI (DialogService ↔ SettingsViewModel).
+        services.AddSingleton<Func<SettingsViewModel>>(provider => () => provider.GetRequiredService<SettingsViewModel>());
+        services.AddSingleton<UiPageContext>(provider => new UiPageContext
+        {
+            LogService = provider.GetRequiredService<ILogService>(),
+            SettingsManager = provider.GetRequiredService<ISettingsManager>(),
+            DialogService = provider.GetRequiredService<IDialogService>(),
+            PathManager = provider.GetRequiredService<IPathManager>(),
+            MediaProbeService = provider.GetRequiredService<IMediaProbeService>(),
+            DependencyManager = provider.GetRequiredService<IDependencyManager>(),
+            SettingsViewModel = provider.GetRequiredService<SettingsViewModel>(),
+            CreateHomeViewModel = () => provider.GetRequiredService<HomeViewModel>(),
+            CreateLogViewModel = () => provider.GetRequiredService<LogViewModel>(),
+            CreateWorkPanelViewModel = () => provider.GetRequiredService<WorkPanelViewModel>(),
+            CreateTrackSelectionViewModel = () => provider.GetRequiredService<TrackSelectionViewModel>(),
+            CreateScriptSettingsViewModel = () => provider.GetRequiredService<ScriptSettingsViewModel>(),
+            CreateDependencySetupViewModel = () => provider.GetRequiredService<DependencySetupViewModel>(),
+            CreateAssParser = () => provider.GetRequiredService<IAssParser>(),
+            CreateAudioWaveformService = () => provider.GetRequiredService<IAudioWaveformService>(),
+            CreateWhisperModelManager = () => provider.GetRequiredService<IWhisperModelManager>(),
+            CreateHardwareCapabilityCache = () => provider.GetRequiredService<IHardwareCapabilityCache>(),
+        });
+
 #if DEBUG
         // Ишью 139: в диагностической сборке граф DI проверяется при построении:
         // захват scoped-служб синглтонами из корня падает сразу, а не в рантайме.
@@ -891,11 +908,18 @@ public partial class App : Application
     /// Вызывается при запуске приложения.
     /// Инициализирует логирование, настройки и главное окно.
     /// </summary>
-    protected override void OnLaunched(
+    protected override async void OnLaunched(
         LaunchActivatedEventArgs args)
     {
         try
         {
+            // C2: инициализация настроек завершается до первого кадра и первого
+            // бизнес-события; задача стартует в конструкторе, ожидание асинхронное.
+            if (_settingsInitializationTask is not null)
+            {
+                await _settingsInitializationTask;
+            }
+
             // Инициализируем логирование при старте приложения
             ILogService logService = InitializeStartupLogging();
 
@@ -1170,7 +1194,8 @@ public partial class App : Application
             window,
             Services.GetRequiredService<IScriptRegistry>(),
             Services.GetRequiredService<INavigationService>(),
-            Services.GetRequiredService<ISettingsManager>());
+            Services.GetRequiredService<ISettingsManager>(),
+            Services.GetRequiredService<UiPageContext>());
     }
 
     /// <summary>
@@ -1692,7 +1717,7 @@ public partial class App : Application
     /// <param name="cancellationToken">Токен отмены при закрытии приложения.</param>
     private static void QueueStaleCopyCheckInBackground(CancellationToken cancellationToken)
     {
-        if (IsDiagnosticBuild)
+        if (IsDiagnosticBuild || BuildInfo.IsSecondaryCopyAllowed)
         {
             return;
         }

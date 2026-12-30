@@ -1,14 +1,14 @@
-﻿// -*- coding: utf-8 -*-
+// -*- coding: utf-8 -*-
 using KTools_App.Core;
 using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
 using KTools_App.UI.Controls;
 using KTools_App.ViewModels;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Navigation;
 
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage;
@@ -23,11 +23,12 @@ namespace KTools_App.UI.Pages;
 public sealed partial class HomePage : Page
 {
     private const string SourceName = nameof(HomePage);
+    private ILogService _logService = null!;
 
     /// <summary>
     /// Предоставляет доступ к модели представления домашней страницы.
     /// </summary>
-    public HomeViewModel ViewModel { get; }
+    public HomeViewModel ViewModel { get; private set; } = null!;
 
     /// <summary>
     /// Счётчик событий перетаскивания: отсекает устаревшие асинхронные проверки
@@ -42,12 +43,26 @@ public sealed partial class HomePage : Page
     private Button? _highlightedCard;
 
     /// <summary>
-    /// Инициализирует новый экземпляр HomePage, разрешая зависимости через DI.
+    /// Инициализирует новый экземпляр HomePage. Зависимости и модель представления
+    /// приходят из параметра навигации в <see cref="OnNavigatedTo"/>: страница
+    /// создаётся фреймом WinUI без конструктора с параметрами.
     /// </summary>
     public HomePage()
     {
-        ViewModel = App.Services.GetRequiredService<HomeViewModel>();
         InitializeComponent();
+    }
+
+    /// <summary>
+    /// Применяет сервисы UI-слоя из параметра навигации.
+    /// </summary>
+    protected override void OnNavigatedTo(NavigationEventArgs e)
+    {
+        base.OnNavigatedTo(e);
+        if (e.Parameter is PageNavigationParameter navigation)
+        {
+            ViewModel = navigation.Context.CreateHomeViewModel();
+            _logService = navigation.Context.LogService;
+        }
     }
 
     /// <summary>
@@ -67,74 +82,77 @@ public sealed partial class HomePage : Page
     /// Принимает только совместимые по расширению файлы доступного скрипта,
     /// подсвечивает карточку пунктирным оверлеем и показывает подпись «Добавить в ...».
     /// </summary>
-    private async void Card_DragOver(object sender, DragEventArgs e)
+    private void Card_DragOver(object sender, DragEventArgs e)
     {
-        // Отложенное завершение: состав пакета читается асинхронно,
-        // система считывает AcceptedOperation только после Complete().
-        var deferral = e.GetDeferral();
-        int seq = ++_cardDragSeq;
-        try
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            if (sender is not Button button || button.DataContext is not ScriptInfo scriptInfo)
+            // Отложенное завершение: состав пакета читается асинхронно,
+            // система считывает AcceptedOperation только после Complete().
+            var deferral = e.GetDeferral();
+            int seq = ++_cardDragSeq;
+            try
             {
-                e.AcceptedOperation = DataPackageOperation.None;
-                e.Handled = true;
-                return;
-            }
+                if (sender is not Button button || button.DataContext is not ScriptInfo scriptInfo)
+                {
+                    e.AcceptedOperation = DataPackageOperation.None;
+                    e.Handled = true;
+                    return;
+                }
 
-            var script = ViewModel.ResolveDropScript(scriptInfo);
-            if (script == null || !e.DataView.Contains(StandardDataFormats.StorageItems))
-            {
-                if (seq == _cardDragSeq)
+                var script = ViewModel.ResolveDropScript(scriptInfo);
+                if (script == null || !e.DataView.Contains(StandardDataFormats.StorageItems))
+                {
+                    if (seq == _cardDragSeq)
+                    {
+                        e.AcceptedOperation = DataPackageOperation.None;
+                        SetCardDropHighlight(button, false);
+                    }
+
+                    e.Handled = true;
+                    return;
+                }
+
+                var items = await e.DataView.GetStorageItemsAsync();
+                if (seq != _cardDragSeq)
+                {
+                    // Устаревшее событие: указатель уже перешёл на другую карточку.
+                    return;
+                }
+
+                var compatible = ViewModel.FilterDropPaths(script, items.OfType<StorageFile>().Select(f => f.Path));
+                if (compatible.Count > 0)
+                {
+                    e.AcceptedOperation = DataPackageOperation.Copy;
+                    e.DragUIOverride.IsCaptionVisible = true;
+                    e.DragUIOverride.Caption = $"Добавить в {script.Name}";
+                    SetCardDropHighlight(button, true);
+                }
+                else
                 {
                     e.AcceptedOperation = DataPackageOperation.None;
                     SetCardDropHighlight(button, false);
                 }
 
                 e.Handled = true;
-                return;
             }
-
-            var items = await e.DataView.GetStorageItemsAsync();
-            if (seq != _cardDragSeq)
+            catch (Exception ex)
             {
-                // Устаревшее событие: указатель уже перешёл на другую карточку.
-                return;
-            }
-
-            var compatible = ViewModel.FilterDropPaths(script, items.OfType<StorageFile>().Select(f => f.Path));
-            if (compatible.Count > 0)
-            {
-                e.AcceptedOperation = DataPackageOperation.Copy;
-                e.DragUIOverride.IsCaptionVisible = true;
-                e.DragUIOverride.Caption = $"Добавить в {script.Name}";
-                SetCardDropHighlight(button, true);
-            }
-            else
-            {
+                _logService.Write(
+                    "ui.home.card_drag.failed",
+                    LogLevel.Debug,
+                    LogStatus.Skipped,
+                    "Проверка совместимости перетаскиваемых файлов с карточкой не выполнена",
+                    ex,
+                    SourceName,
+                    properties: LogProps.Create("ErrorCode", "CARD_DRAG_CHECK_FAILED"));
                 e.AcceptedOperation = DataPackageOperation.None;
-                SetCardDropHighlight(button, false);
+                e.Handled = true;
             }
-
-            e.Handled = true;
-        }
-        catch (Exception ex)
-        {
-            App.Services.GetRequiredService<ILogService>().Write(
-                "ui.home.card_drag.failed",
-                LogLevel.Debug,
-                LogStatus.Skipped,
-                "Проверка совместимости перетаскиваемых файлов с карточкой не выполнена",
-                ex,
-                SourceName,
-                properties: LogProps.Create("ErrorCode", "CARD_DRAG_CHECK_FAILED"));
-            e.AcceptedOperation = DataPackageOperation.None;
-            e.Handled = true;
-        }
-        finally
-        {
-            deferral.Complete();
-        }
+            finally
+            {
+                deferral.Complete();
+            }
+        });
     }
 
     /// <summary>
@@ -154,63 +172,66 @@ public sealed partial class HomePage : Page
     /// Обработчик сброса файлов на карточку: запоминает совместимые пути для скрипта
     /// и сразу открывает его рабочую панель, которая подхватит файлы в очередь.
     /// </summary>
-    private async void Card_Drop(object sender, DragEventArgs e)
+    private void Card_Drop(object sender, DragEventArgs e)
     {
-        e.Handled = true;
-
-        // Отменяем незавершённые проверки DragOver и гасим любую подсветку.
-        ++_cardDragSeq;
-        SetCardDropHighlight(null, false);
-
-        try
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            if (sender is not Button button || button.DataContext is not ScriptInfo scriptInfo)
+            e.Handled = true;
+
+            // Отменяем незавершённые проверки DragOver и гасим любую подсветку.
+            ++_cardDragSeq;
+            SetCardDropHighlight(null, false);
+
+            try
             {
-                return;
-            }
+                if (sender is not Button button || button.DataContext is not ScriptInfo scriptInfo)
+                {
+                    return;
+                }
 
-            if (!e.DataView.Contains(StandardDataFormats.StorageItems))
+                if (!e.DataView.Contains(StandardDataFormats.StorageItems))
+                {
+                    return;
+                }
+
+                var items = await e.DataView.GetStorageItemsAsync();
+
+                // Папки игнорируются, как во внутренней дроп-зоне списка файлов:
+                // принимаются только файлы.
+                var paths = items.OfType<StorageFile>().Select(f => f.Path).ToList();
+                if (paths.Count == 0)
+                {
+                    return;
+                }
+
+                if (!ViewModel.TryStageCardDrop(scriptInfo, paths))
+                {
+                    return;
+                }
+
+                _logService.Write(
+                    "ui.home.card_drop.staged",
+                    LogLevel.Debug,
+                    LogStatus.Succeeded,
+                    $"Файлы сброшены на карточку «{scriptInfo.Name}»: совместимые пути запомнены, открывается рабочая панель",
+                    source: SourceName,
+                    properties: LogProps
+                        .Create("Count", paths.Count)
+                        .With("Page", nameof(HomePage)));
+                ViewModel.NavigateToScriptCommand.Execute(scriptInfo);
+            }
+            catch (Exception ex)
             {
-                return;
+                _logService.Write(
+                    "ui.home.card_drop.failed",
+                    LogLevel.Warning,
+                    LogStatus.Failed,
+                    "Не удалось обработать файлы, сброшенные на карточку скрипта",
+                    ex,
+                    SourceName,
+                    properties: LogProps.Create("ErrorCode", "CARD_DROP_FAILED"));
             }
-
-            var items = await e.DataView.GetStorageItemsAsync();
-
-            // Папки игнорируются, как во внутренней дроп-зоне списка файлов:
-            // принимаются только файлы.
-            var paths = items.OfType<StorageFile>().Select(f => f.Path).ToList();
-            if (paths.Count == 0)
-            {
-                return;
-            }
-
-            if (!ViewModel.TryStageCardDrop(scriptInfo, paths))
-            {
-                return;
-            }
-
-            App.Services.GetRequiredService<ILogService>().Write(
-                "ui.home.card_drop.staged",
-                LogLevel.Debug,
-                LogStatus.Succeeded,
-                $"Файлы сброшены на карточку «{scriptInfo.Name}»: совместимые пути запомнены, открывается рабочая панель",
-                source: SourceName,
-                properties: LogProps
-                    .Create("Count", paths.Count)
-                    .With("Page", nameof(HomePage)));
-            ViewModel.NavigateToScriptCommand.Execute(scriptInfo);
-        }
-        catch (Exception ex)
-        {
-            App.Services.GetRequiredService<ILogService>().Write(
-                "ui.home.card_drop.failed",
-                LogLevel.Warning,
-                LogStatus.Failed,
-                "Не удалось обработать файлы, сброшенные на карточку скрипта",
-                ex,
-                SourceName,
-                properties: LogProps.Create("ErrorCode", "CARD_DROP_FAILED"));
-        }
+        });
     }
 
     /// <summary>

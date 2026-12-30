@@ -83,6 +83,9 @@ public sealed partial class LogService
         _writerThreadId = Environment.CurrentManagedThreadId;
         try
         {
+            // C2: синхронное ожидание оставлено намеренно — WriterLoop работает
+            // на выделенном фоновом потоке писателя (не UI), ждёт элементы канала
+            // до shutdown-токена и синхронно закрывает файл в finally-пути.
             ChannelReader<LogWorkItem> reader = _queue.Reader;
             while (reader.WaitToReadAsync(_shutdown.Token).AsTask().GetAwaiter().GetResult())
             {

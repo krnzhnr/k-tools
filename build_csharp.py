@@ -36,11 +36,15 @@ EXE_BASE_NAME = "KTools.App"  # Имя оригинального exe-файла
 
 
 def get_current_version() -> str:
-    """Получить текущую версию из файла."""
+    """Получить текущую версию из файла, иначе — из верхнего заголовка CHANGELOG.md."""
     if VERSION_FILE.exists():
         return VERSION_FILE.read_text().strip()
-    # Резервное значение обязано совпадать с <Version> в KTools.App.csproj (ишью #93).
-    return "2.3.1"
+    # Единственный отслеживаемый источник версии — верхний заголовок CHANGELOG.md;
+    # захардкоженное запасное значение не держим, чтобы версии не расходились.
+    try:
+        return extract_version_from_changelog()
+    except Exception:
+        return "0.0.0"
 
 
 def save_version(version: str) -> None:

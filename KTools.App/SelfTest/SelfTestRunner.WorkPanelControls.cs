@@ -361,7 +361,7 @@ internal static partial class SelfTestRunner
     /// у пользователя (фокус в поле, текст, увод фокуса на кнопку действия).
     /// Отдельных обработчиков LostFocus/KeyDown у поля нет: привязка TextBox.Text
     /// с UpdateSourceTrigger=PropertyChanged публикует значение в модель сразу.
-    /// Ожидается путь в модели, в поле и (при включённом запоминании) в настройках
+    /// Ожидается путь в модели, в поле и (при включённом закреплении) в настройках
     /// скрипта, затем возврат исходного значения тем же путём и его восстановление.
     /// </summary>
     private static async Task<string?> CheckOutputPathFieldAsync(
@@ -379,8 +379,6 @@ internal static partial class SelfTestRunner
 
         string group = WorkPanelViewModel.DefaultOutputPathSettingsGroup;
         string outputKey = WorkPanelViewModel.GetScriptOutputPathKey(script.Name);
-        string rememberKey = WorkPanelViewModel.RememberOutputPathsSettingsKey;
-        bool remembering = settingsManager.GetSetting(group, rememberKey, true);
         string originalVm = panel.ViewModel.OutputPath ?? string.Empty;
         string originalText = box.Text ?? string.Empty;
         if (!string.Equals(originalVm, originalText, StringComparison.Ordinal))
@@ -406,7 +404,9 @@ internal static partial class SelfTestRunner
             return $"введённый выходной путь «{tempDirectory}» не дошёл до модели: в поле «{box.Text}», в модели «{panel.ViewModel.OutputPath}»";
         }
 
-        if (remembering)
+        // Закрепление читаем после ввода: смена пути может снять пин
+        // (очистка поля), и проверка обязана следовать фактическому состоянию.
+        if (panel.ViewModel.IsOutputPathPinned)
         {
             bool persisted = await WaitUntilAsync(
                 () => string.Equals(
@@ -420,7 +420,7 @@ internal static partial class SelfTestRunner
             }
         }
 
-        outcome.OutputPathRemembered = remembering;
+        outcome.OutputPathRemembered = panel.ViewModel.IsOutputPathPinned;
 
         // Возврат исходного значения тем же путём — набором текста в поле.
         box.Focus(FocusState.Programmatic);
@@ -436,7 +436,7 @@ internal static partial class SelfTestRunner
             return $"исходный выходной путь «{originalVm}» не восстановлен: в поле «{box.Text}», в модели «{panel.ViewModel.OutputPath}»";
         }
 
-        if (remembering)
+        if (panel.ViewModel.IsOutputPathPinned)
         {
             bool settingRestored = await WaitUntilAsync(
                 () => string.Equals(

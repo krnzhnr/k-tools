@@ -1,4 +1,6 @@
-﻿using KTools_App.Core;
+﻿using System.Globalization;
+
+using KTools_App.Core;
 using KTools_App.Services.Contracts;
 
 using Microsoft.UI.Dispatching;
@@ -38,6 +40,39 @@ public static class Program
         try
         {
             WinRT.ComWrappersSupport.InitializeComWrappers();
+            // Изоляция профиля настроек для смоук-прогона: --selftest* пишет
+            // settings.json во временный каталог, пользовательский файл не трогается.
+            if (args.Any(argument => argument.StartsWith("--selftest", StringComparison.OrdinalIgnoreCase)))
+            {
+                string selfTestDir = Path.Combine(
+                    Path.GetTempPath(),
+                    "KTools.SelfTest",
+                    Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
+                Environment.SetEnvironmentVariable("KTOOLS_SELFTEST_SETTINGS_ROOT", selfTestDir);
+
+                // Снимок настроек пользователя копируется во временный профиль
+                // только на чтение: шаги проверяют реальные значения, а исходный
+                // файл остаётся нетронутым. На чистом профиле копировать нечего —
+                // самотест стартует от значений по умолчанию.
+                try
+                {
+                    string userSettings = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "KTools",
+                        "settings.json");
+                    if (File.Exists(userSettings))
+                    {
+                        Directory.CreateDirectory(selfTestDir);
+                        File.Copy(userSettings, Path.Combine(selfTestDir, "settings.json"), overwrite: true);
+                    }
+                }
+                catch (Exception)
+                {
+                    // Снимок — необязательная подстраховка: без него самотест
+                    // пройдёт по значениям по умолчанию во временном профиле.
+                }
+            }
+
             if (IsTakeoverRequested(args)
                 && !WaitForPrimaryRelease(GetOtherInstanceCount, TakeoverWaitTimeout, TakeoverPollInterval))
             {
@@ -62,7 +97,7 @@ public static class Program
                 return SuccessExitCode;
             }
 
-            return ForwardToPrimaryInstance(
+            return RunPrimaryInstanceHandoff(
                 args,
                 arguments => PendingArgsChannel.TryWrite(
                     PendingArgsChannel.ResolveDirectory(),
@@ -70,7 +105,7 @@ public static class Program
                     out string? errorCode)
                     ? null
                     : errorCode ?? PendingArgsWriteFailedCode,
-                () => RedirectActivation(instance));
+                () => RedirectActivationAsync(instance));
         }
         catch (Exception ex)
         {
@@ -156,10 +191,49 @@ public static class Program
         }
     }
 
-    public static int ForwardToPrimaryInstance(
+    /// <summary>
+    /// Передаёт аргументы основному экземпляру, выполняя рукопожатие асинхронно
+    /// в цикле сообщений DispatcherQueue. Main остаётся синхронным ради [STAThread]:
+    /// асинхронный Main теряет STA-апартамент, необходимый WinUI.
+    /// </summary>
+    private static int RunPrimaryInstanceHandoff(
         IReadOnlyList<string> args,
         Func<IReadOnlyList<string>, string?> writeArgs,
-        Action redirectActivation)
+        Func<Task> redirectActivation)
+    {
+        int exitCode = HandoffFailedExitCode;
+        DispatcherQueueController controller = DispatcherQueueController.CreateOnCurrentThread();
+        DispatcherQueue queue = controller.DispatcherQueue;
+        try
+        {
+            Task<int> handoff = ForwardToPrimaryInstanceAsync(args, writeArgs, redirectActivation);
+            _ = handoff.ContinueWith(
+                completed =>
+                {
+                    int code = completed.IsCompletedSuccessfully ? completed.Result : HandoffFailedExitCode;
+                    queue.TryEnqueue(() =>
+                    {
+                        exitCode = code;
+                        queue.EnqueueEventLoopExit();
+                    });
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default);
+            queue.RunEventLoop();
+        }
+        finally
+        {
+            controller.ShutdownQueue();
+        }
+
+        return exitCode;
+    }
+
+    public static async Task<int> ForwardToPrimaryInstanceAsync(
+        IReadOnlyList<string> args,
+        Func<IReadOnlyList<string>, string?> writeArgs,
+        Func<Task> redirectActivation)
     {
         ArgumentNullException.ThrowIfNull(args);
         ArgumentNullException.ThrowIfNull(writeArgs);
@@ -184,7 +258,7 @@ public static class Program
 
         try
         {
-            redirectActivation();
+            await redirectActivation();
             return SuccessExitCode;
         }
         catch (Exception ex)
@@ -194,10 +268,10 @@ public static class Program
         }
     }
 
-    private static void RedirectActivation(AppInstance instance)
+    private static async Task RedirectActivationAsync(AppInstance instance)
     {
         AppActivationArguments activationArgs = AppInstance.GetCurrent().GetActivatedEventArgs();
-        instance.RedirectActivationToAsync(activationArgs).AsTask().GetAwaiter().GetResult();
+        await instance.RedirectActivationToAsync(activationArgs).AsTask();
     }
 
     private static void OnInstanceActivated(object? sender, AppActivationArguments args)

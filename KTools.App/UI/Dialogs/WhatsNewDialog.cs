@@ -1,4 +1,4 @@
-﻿// -*- coding: utf-8 -*-
+// -*- coding: utf-8 -*-
 using CommunityToolkit.WinUI.Controls;
 
 using KTools_App.Core;
@@ -6,7 +6,6 @@ using KTools_App.Diagnostics;
 using KTools_App.Services.Contracts;
 using KTools_App.ViewModels;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -37,6 +36,8 @@ public sealed class WhatsNewDialog : ContentDialog
     private const int RevealFallbackMs = 4000;
 
     private readonly WhatsNewViewModel _viewModel;
+    private readonly SettingsViewModel _settingsViewModel;
+    private readonly ILogService _logService;
 
     /// <summary>Сцены, для которых есть GIF-файлы, в порядке круга.</summary>
     private readonly IReadOnlyList<string> _availableArt;
@@ -77,9 +78,17 @@ public sealed class WhatsNewDialog : ContentDialog
     /// <summary>
     /// Инициализирует окно готовыми данными релиза.
     /// </summary>
-    public WhatsNewDialog(ReleaseNotes notes)
+    /// <param name="notes">Заметки о релизе.</param>
+    /// <param name="settingsViewModel">Модель представления настроек для флажка автопоказа.</param>
+    /// <param name="logService">Журнал приложения.</param>
+    public WhatsNewDialog(
+        ReleaseNotes notes,
+        SettingsViewModel settingsViewModel,
+        ILogService logService)
     {
         ArgumentNullException.ThrowIfNull(notes);
+        _settingsViewModel = settingsViewModel ?? throw new ArgumentNullException(nameof(settingsViewModel));
+        _logService = logService ?? throw new ArgumentNullException(nameof(logService));
 
         _viewModel = new WhatsNewViewModel(notes);
         _availableArt = WhatsNewArtCatalog.ListAvailableArt();
@@ -178,8 +187,8 @@ public sealed class WhatsNewDialog : ContentDialog
             {
                 if (_optOutCheckBox.IsChecked == true)
                 {
-                    App.Services.GetRequiredService<SettingsViewModel>().SetShowWhatsNewAfterUpdateSilent(false);
-                    App.Services.GetRequiredService<ILogService>().Write(
+                    _settingsViewModel.SetShowWhatsNewAfterUpdateSilent(false);
+                    _logService.Write(
                         "settings.whatsnew.optout",
                         LogLevel.Info,
                         LogStatus.Changed,
@@ -474,16 +483,19 @@ public sealed class WhatsNewDialog : ContentDialog
         return panel;
     }
 
-    private async void OnLoaded(object sender, RoutedEventArgs e)
+    private void OnLoaded(object sender, RoutedEventArgs e)
     {
-        FitScrollToWindow();
-        if (XamlRoot != null)
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            XamlRoot.Changed += OnXamlRootChanged;
-        }
+            FitScrollToWindow();
+            if (XamlRoot != null)
+            {
+                XamlRoot.Changed += OnXamlRootChanged;
+            }
 
-        // Метод не бросает исключений: все отказы уходят в заглушку.
-        await InitializeArtAsync(_closeCts.Token);
+            // Метод не бросает исключений: все отказы уходят в заглушку.
+            await InitializeArtAsync(_closeCts.Token);
+        });
     }
 
     /// <summary>
@@ -724,7 +736,12 @@ public sealed class WhatsNewDialog : ContentDialog
                 ready.Task,
                 System.Threading.Tasks.Task.Delay(SwitchTimeoutMs, token));
             token.ThrowIfCancellationRequested();
-            return ready.Task.IsCompletedSuccessfully && ready.Task.Result;
+            if (!ready.Task.IsCompletedSuccessfully)
+            {
+                return false;
+            }
+
+            return await ready.Task;
         }
         catch (OperationCanceledException)
         {

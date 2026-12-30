@@ -1,15 +1,13 @@
-﻿// -*- coding: utf-8 -*-
+// -*- coding: utf-8 -*-
 using System.ComponentModel;
 
 using KTools_App.Core;
 using KTools_App.Diagnostics;
-using KTools_App.Infrastructure;
 using KTools_App.Scripts;
 using KTools_App.Services.Contracts;
 using KTools_App.UI.Controls;
 using KTools_App.ViewModels;
 
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
@@ -28,8 +26,10 @@ public sealed partial class WorkPanel : Page
 {
     private const string SourceName = nameof(WorkPanel);
 
-    private ISettingsManager _settingsManager => App.Services.GetRequiredService<ISettingsManager>();
-    private ILogService _logService => App.Services.GetRequiredService<ILogService>();
+    private ISettingsManager _settingsManager = null!;
+    private ILogService _logService = null!;
+    private UiPageContext? _uiContext;
+    private bool _dependenciesInitialized;
 
     private AbstractScript? _script;
     private bool _isScriptInitialized;
@@ -62,10 +62,22 @@ public sealed partial class WorkPanel : Page
     private double _pendingRightPanelWidth;
     private bool _rightPanelWidthDirty;
 
+    private WorkPanelViewModel? _viewModel;
+
     /// <summary>
     /// Предоставляет доступ к модели представления рабочей панели.
     /// </summary>
-    public WorkPanelViewModel ViewModel { get; }
+    public WorkPanelViewModel ViewModel
+    {
+        get => _viewModel!;
+        private set => _viewModel = value;
+    }
+
+    /// <summary>
+    /// Признак того, что зависимости и модель представления уже применены
+    /// (до <see cref="OnNavigatedTo"/> страница создана, но ещё не готова).
+    /// </summary>
+    internal bool HasViewModel => _viewModel is not null;
 
     /// <summary>
     /// Смоук-проба (tools/smoke.py): готов ли список файлов панели к добавлению.
@@ -189,14 +201,25 @@ public sealed partial class WorkPanel : Page
         => (nvSample.SelectedItem as NavigationViewItem)?.Tag?.ToString() ?? string.Empty;
 
     /// <summary>
-    /// Инициализирует новый экземпляр WorkPanel, разрешая зависимости через DI.
+    /// Инициализирует новый экземпляр WorkPanel. Зависимости и модель представления
+    /// приходят из параметра навигации в <see cref="OnNavigatedTo"/>: страница
+    /// создаётся фреймом WinUI без конструктора с параметрами.
     /// </summary>
     public WorkPanel()
     {
-        ViewModel = App.Services.GetRequiredService<WorkPanelViewModel>();
-        ViewModel.PropertyChanged += OnViewModelPropertyChanged;
-        InitializeTabs();
         InitializeComponent();
+        bool isHolidayActive = HolidayOverlayControl.IsActiveNow();
+        ActionButtonSnowCap.Visibility = isHolidayActive ? Visibility.Visible : Visibility.Collapsed;
+        if (isHolidayActive)
+        {
+            foreach (KeyValuePair<string, LinearGradientBrush> entry in HolidayOverlayControl.CreateHolidayActionBrushes())
+            {
+                Resources[entry.Key] = entry.Value;
+            }
+
+            ActionButton.Style = (Style)Resources["HolidayAccentButtonStyle"];
+            OutputPathPinToggle.Style = (Style)Resources["HolidayPinToggleStyle"];
+        }
 
         // Страница кэшируется навигационным фреймом: тяжелое дерево элементов
         // (список файлов, дерево дорожек, настройки) создается один раз,
@@ -209,6 +232,20 @@ public sealed partial class WorkPanel : Page
     }
 
     /// <summary>
+    /// Применяет сервисы UI-слоя из параметра навигации один раз за время жизни
+    /// кэшированной страницы: создаёт дочерние контролы с явными зависимостями.
+    /// </summary>
+    private void InitializeDependencies(UiPageContext context)
+    {
+        _uiContext = context;
+        _settingsManager = context.SettingsManager;
+        _logService = context.LogService;
+        ViewModel = context.CreateWorkPanelViewModel();
+        InitializeTabs();
+        _dependenciesInitialized = true;
+    }
+
+    /// <summary>
     /// Программное создание и разметка контента вкладок для предотвращения наложений и повышения скорости работы.
     /// </summary>
     private void InitializeTabs()
@@ -218,7 +255,11 @@ public sealed partial class WorkPanel : Page
         _filesContainer.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         _filesContainer.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        FileList = new FileListControl
+        FileList = new FileListControl(
+            _uiContext!.LogService,
+            _uiContext.SettingsManager,
+            _uiContext.PathManager,
+            _uiContext.DialogService)
         {
             Margin = new Thickness(0, 0, 0, 12),
             HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -255,14 +296,22 @@ public sealed partial class WorkPanel : Page
         _filesContainer.Children.Add(LogExpander);
 
         // 2. Создаем виджет выбора дорожек
-        _tracksControl = new TrackSelectionControl
+        _tracksControl = new TrackSelectionControl(
+            _uiContext.CreateTrackSelectionViewModel(),
+            _uiContext.LogService,
+            _uiContext.SettingsManager)
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Stretch
         };
 
         // 3. Создаем контейнер настроек
-        _settingsControl = new ScriptSettingsControl
+        _settingsControl = new ScriptSettingsControl(
+            _uiContext.CreateScriptSettingsViewModel(),
+            _uiContext.SettingsManager,
+            _uiContext.DialogService,
+            _uiContext.CreateWhisperModelManager(),
+            _uiContext.CreateHardwareCapabilityCache())
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Stretch
@@ -486,10 +535,16 @@ public sealed partial class WorkPanel : Page
     {
         base.OnNavigatedTo(e);
 
+        PageNavigationParameter? navigation = e.Parameter as PageNavigationParameter;
+        if (!_dependenciesInitialized && navigation is not null)
+        {
+            InitializeDependencies(navigation.Context);
+        }
+
         ViewModel.PropertyChanged -= OnViewModelPropertyChanged;
         ViewModel.PropertyChanged += OnViewModelPropertyChanged;
 
-        if (e.Parameter is AbstractScript script)
+        if (navigation?.Payload is AbstractScript script)
         {
             // Файлы, сброшенные на карточку скрипта на главном экране, забираются один раз
             // при любом входе на экран: и при смене скрипта, и при возврате на тот же.
@@ -538,7 +593,12 @@ public sealed partial class WorkPanel : Page
             {
                 if (_audioTransplantControl == null)
                 {
-                    _audioTransplantControl = new AudioTransplantControl
+                    _audioTransplantControl = new AudioTransplantControl(
+                        _uiContext!.MediaProbeService,
+                        _uiContext.SettingsManager,
+                        _uiContext.LogService,
+                        _uiContext.DialogService,
+                        _uiContext.CreateAudioWaveformService())
                     {
                         HorizontalAlignment = HorizontalAlignment.Stretch,
                         VerticalAlignment = VerticalAlignment.Stretch
@@ -598,7 +658,10 @@ public sealed partial class WorkPanel : Page
                 {
                     if (_streamReplaceControl == null)
                     {
-                        _streamReplaceControl = new StreamReplaceControl
+                        _streamReplaceControl = new StreamReplaceControl(
+                            _uiContext!.LogService,
+                            _uiContext.MediaProbeService,
+                            _uiContext.SettingsManager)
                         {
                             HorizontalAlignment = HorizontalAlignment.Stretch,
                             VerticalAlignment = VerticalAlignment.Stretch
@@ -885,56 +948,59 @@ public sealed partial class WorkPanel : Page
     /// Обработчик отпускания файлов над рабочей панелью.
     /// Передает сброшенные файлы в очередь обработки FileList.
     /// </summary>
-    private async void WorkPanel_Drop(object sender, DragEventArgs e)
+    private void WorkPanel_Drop(object sender, DragEventArgs e)
     {
-        if (ViewModel.IsProcessing || e.Handled) return;
-        e.Handled = true;
-
-        try
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            if (e.DataView.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems))
+            if (ViewModel.IsProcessing || e.Handled) return;
+            e.Handled = true;
+
+            try
             {
-                var items = await e.DataView.GetStorageItemsAsync();
-                var paths = new List<string>();
-
-                foreach (var item in items)
+                if (e.DataView.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems))
                 {
-                    if (item is Windows.Storage.StorageFile file)
-                    {
-                        paths.Add(file.Path);
-                    }
-                    else if (item is Windows.Storage.StorageFolder folder)
-                    {
-                        paths.Add(folder.Path);
-                    }
-                }
+                    var items = await e.DataView.GetStorageItemsAsync();
+                    var paths = new List<string>();
 
-                if (paths.Count > 0)
-                {
-                    FileList.AddFiles(paths);
-                    _logService.Write(
-                        "ui.files.dropped",
-                        LogLevel.Debug,
-                        LogStatus.Succeeded,
-                        $"В очередь добавлено элементов перетаскиванием: {paths.Count}",
-                        source: SourceName,
-                        properties: LogProps
-                            .Create("Count", paths.Count)
-                            .With("Page", nameof(WorkPanel)));
+                    foreach (var item in items)
+                    {
+                        if (item is Windows.Storage.StorageFile file)
+                        {
+                            paths.Add(file.Path);
+                        }
+                        else if (item is Windows.Storage.StorageFolder folder)
+                        {
+                            paths.Add(folder.Path);
+                        }
+                    }
+
+                    if (paths.Count > 0)
+                    {
+                        FileList.AddFiles(paths);
+                        _logService.Write(
+                            "ui.files.dropped",
+                            LogLevel.Debug,
+                            LogStatus.Succeeded,
+                            $"В очередь добавлено элементов перетаскиванием: {paths.Count}",
+                            source: SourceName,
+                            properties: LogProps
+                                .Create("Count", paths.Count)
+                                .With("Page", nameof(WorkPanel)));
+                    }
                 }
             }
-        }
-        catch (Exception ex)
-        {
-            _logService.Write(
-                "ui.files.drop_failed",
-                LogLevel.Warning,
-                LogStatus.Failed,
-                "Не удалось обработать перетащенные файлы",
-                ex,
-                SourceName,
-                properties: LogProps.Create("ErrorCode", "FILE_DROP_FAILED"));
-        }
+            catch (Exception ex)
+            {
+                _logService.Write(
+                    "ui.files.drop_failed",
+                    LogLevel.Warning,
+                    LogStatus.Failed,
+                    "Не удалось обработать перетащенные файлы",
+                    ex,
+                    SourceName,
+                    properties: LogProps.Create("ErrorCode", "FILE_DROP_FAILED"));
+            }
+        });
     }
 
     private void InstallDependencies_Click(object sender, RoutedEventArgs e)
@@ -949,40 +1015,43 @@ public sealed partial class WorkPanel : Page
     /// <summary>
     /// Обработчик выбора директории сохранения результатов.
     /// </summary>
-    private async void BrowseFolder_Click(object sender, RoutedEventArgs e)
+    private void BrowseFolder_Click(object sender, RoutedEventArgs e)
     {
-        try
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            var window = App.CurrentMainWindow;
-            if (window == null)
+            try
             {
-                return;
-            }
+                var window = App.CurrentMainWindow;
+                if (window == null)
+                {
+                    return;
+                }
 
-            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
-            var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
-            var picker = new Microsoft.Windows.Storage.Pickers.FolderPicker(windowId)
-            {
-                SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.ComputerFolder
-            };
+                var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
+                var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
+                var picker = new Microsoft.Windows.Storage.Pickers.FolderPicker(windowId)
+                {
+                    SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.ComputerFolder
+                };
 
-            var folder = await picker.PickSingleFolderAsync();
-            if (folder != null)
-            {
-                ViewModel.OutputPath = folder.Path;
+                var folder = await picker.PickSingleFolderAsync();
+                if (folder != null)
+                {
+                    ViewModel.OutputPath = folder.Path;
+                }
             }
-        }
-        catch (Exception ex)
-        {
-            App.Services.GetRequiredService<ILogService>().Write(
-                "ui.output.folder_picker_failed",
-                LogLevel.Warning,
-                LogStatus.Failed,
-                "Не удалось открыть системный диалог выбора папки",
-                ex,
-                SourceName,
-                properties: LogProps.Create("ErrorCode", "FOLDER_PICKER_FAILED"));
-        }
+            catch (Exception ex)
+            {
+                _logService.Write(
+                    "ui.output.folder_picker_failed",
+                    LogLevel.Warning,
+                    LogStatus.Failed,
+                    "Не удалось открыть системный диалог выбора папки",
+                    ex,
+                    SourceName,
+                    properties: LogProps.Create("ErrorCode", "FOLDER_PICKER_FAILED"));
+            }
+        });
     }
 
     /// <summary>
@@ -1045,7 +1114,9 @@ public sealed partial class WorkPanel : Page
         else
         {
             ActionButton.Content = "Выполнить";
-            ActionButton.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
+            ActionButton.Style = HolidayOverlayControl.IsActiveNow()
+                ? (Style)Resources["HolidayAccentButtonStyle"]
+                : (Style)Application.Current.Resources["AccentButtonStyle"];
             ActionButton.IsEnabled = ViewModel.IsStartButtonEnabled;
         }
     }
@@ -1194,72 +1265,76 @@ public sealed partial class WorkPanel : Page
     /// Обработчик клика по кнопке "Предпросмотр...".
     /// Выполняет фоновый парсинг файлов и открывает окно предпросмотра с интерактивными фильтрами.
     /// </summary>
-    private async void PreviewButton_Click(object sender, RoutedEventArgs e)
+    private void PreviewButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_script is not SubtitlesConvertScript subScript) return;
-
-        var filePaths = FileList.Files.Select(f => f.FilePath).ToList();
-        if (filePaths.Count == 0)
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            App.Services.GetRequiredService<ILogService>().Write("ui.subtitle_preview.no_input", LogLevel.Debug, LogStatus.Skipped, "Предпросмотр субтитров не открыт: файлы субтитров не добавлены", source: SourceName, properties: LogProps.Create("Count", 0));
-            return;
-        }
+            if (_script is not SubtitlesConvertScript subScript) return;
 
-        PreviewButton.IsEnabled = false;
-
-        try
-        {
-            // Синхронизируем FilterState с текущими настройками из SettingsManager перед открытием
-            var settingsManager = App.Services.GetRequiredService<ISettingsManager>();
-            string settingsGroup = settingsManager.GetSafeGroupName(subScript.Name);
-            subScript.FilterState.StripFormatting = settingsManager.GetSetting(settingsGroup, "strip_formatting", true);
-            subScript.FilterState.StripCaps = settingsManager.GetSetting(settingsGroup, "strip_caps", false);
-
-            subScript.FilterState.TextPatterns.Clear();
-            var rawPatterns = settingsManager.GetSetting<List<Dictionary<string, object>>?>(settingsGroup, "text_patterns", null);
-            if (rawPatterns != null)
+            var filePaths = FileList.Files.Select(f => f.FilePath).ToList();
+            if (filePaths.Count == 0)
             {
-                subScript.FilterState.TextPatterns.AddRange(rawPatterns);
+                _logService.Write("ui.subtitle_preview.no_input", LogLevel.Debug, LogStatus.Skipped, "Предпросмотр субтитров не открыт: файлы субтитров не добавлены", source: SourceName, properties: LogProps.Create("Count", 0));
+                return;
             }
 
-            var viewModel = new SubtitlePreviewViewModel(
-                subScript.FilterState,
-                settingsGroup,
-                App.Services.GetRequiredService<IAssParser>(),
-                settingsManager,
-                App.Services.GetRequiredService<ILogService>());
-            await viewModel.LoadDataAsync(filePaths);
+            PreviewButton.IsEnabled = false;
 
-            var previewWindow = new SubtitlePreviewWindow(viewModel);
-            previewWindow.Closed += (s, ev) =>
+            try
             {
-                // При закрытии окна предпросмотра принудительно перерисовываем UI настроек,
-                // чтобы актуализировать чекбоксы очистки форматирования и капса на вкладке параметров.
-                App.CurrentMainWindow?.DispatcherQueue?.TryEnqueue(() =>
+                // Синхронизируем FilterState с текущими настройками из SettingsManager перед открытием
+                var settingsManager = _settingsManager;
+                string settingsGroup = settingsManager.GetSafeGroupName(subScript.Name);
+                subScript.FilterState.StripFormatting = settingsManager.GetSetting(settingsGroup, "strip_formatting", true);
+                subScript.FilterState.StripCaps = settingsManager.GetSetting(settingsGroup, "strip_caps", false);
+
+                subScript.FilterState.TextPatterns.Clear();
+                var rawPatterns = settingsManager.GetSetting<List<Dictionary<string, object>>?>(settingsGroup, "text_patterns", null);
+                if (rawPatterns != null)
                 {
-                    if (_script != null)
+                    subScript.FilterState.TextPatterns.AddRange(rawPatterns);
+                }
+
+                var assParser = _uiContext!.CreateAssParser();
+                var viewModel = new SubtitlePreviewViewModel(
+                    subScript.FilterState,
+                    settingsGroup,
+                    assParser,
+                    settingsManager,
+                    _logService);
+                await viewModel.LoadDataAsync(filePaths);
+
+                var previewWindow = new SubtitlePreviewWindow(viewModel, assParser, settingsManager, _logService);
+                previewWindow.Closed += (s, ev) =>
+                {
+                    // При закрытии окна предпросмотра принудительно перерисовываем UI настроек,
+                    // чтобы актуализировать чекбоксы очистки форматирования и капса на вкладке параметров.
+                    App.CurrentMainWindow?.DispatcherQueue?.TryEnqueue(() =>
                     {
-                        ScriptSettings.GenerateSettingsUI(_script);
-                    }
-                });
-            };
-            previewWindow.Activate();
-        }
-        catch (Exception ex)
-        {
-            App.Services.GetRequiredService<ILogService>().Write(
-                "ui.subtitle_preview.open_failed",
-                LogLevel.Error,
-                LogStatus.Failed,
-                "Окно предпросмотра субтитров не инициализировано или не открыто",
-                ex,
-                SourceName,
-                properties: LogProps.Create("ErrorCode", "SUBTITLE_PREVIEW_OPEN_FAILED"));
-        }
-        finally
-        {
-            PreviewButton.IsEnabled = true;
-        }
+                        if (_script != null)
+                        {
+                            ScriptSettings.GenerateSettingsUI(_script);
+                        }
+                    });
+                };
+                previewWindow.Activate();
+            }
+            catch (Exception ex)
+            {
+                _logService.Write(
+                    "ui.subtitle_preview.open_failed",
+                    LogLevel.Error,
+                    LogStatus.Failed,
+                    "Окно предпросмотра субтитров не инициализировано или не открыто",
+                    ex,
+                    SourceName,
+                    properties: LogProps.Create("ErrorCode", "SUBTITLE_PREVIEW_OPEN_FAILED"));
+            }
+            finally
+            {
+                PreviewButton.IsEnabled = true;
+            }
+        });
     }
 
     private void WorkPanel_SizeChanged(object sender, SizeChangedEventArgs e)
@@ -1615,57 +1690,60 @@ public sealed partial class WorkPanel : Page
         e.Handled = true;
     }
 
-    private async void BottomActionPanel_Drop(object sender, DragEventArgs e)
+    private void BottomActionPanel_Drop(object sender, DragEventArgs e)
     {
-        e.Handled = true;
-        SetOutputPathDropHighlight(false);
-
-        if (ViewModel.IsProcessing) return;
-
-        try
+        UiEventGuard.Run(_logService, SourceName, async () =>
         {
-            if (e.DataView.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems))
+            e.Handled = true;
+            SetOutputPathDropHighlight(false);
+
+            if (ViewModel.IsProcessing) return;
+
+            try
             {
-                var items = await e.DataView.GetStorageItemsAsync();
-                if (items != null && items.Count > 0)
+                if (e.DataView.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems))
                 {
-                    var firstItem = items[0];
-                    string targetFolderPath = string.Empty;
+                    var items = await e.DataView.GetStorageItemsAsync();
+                    if (items != null && items.Count > 0)
+                    {
+                        var firstItem = items[0];
+                        string targetFolderPath = string.Empty;
 
-                    if (firstItem is Windows.Storage.StorageFolder folder)
-                    {
-                        targetFolderPath = folder.Path;
-                    }
-                    else if (firstItem is Windows.Storage.StorageFile file)
-                    {
-                        targetFolderPath = Path.GetDirectoryName(file.Path) ?? string.Empty;
-                    }
+                        if (firstItem is Windows.Storage.StorageFolder folder)
+                        {
+                            targetFolderPath = folder.Path;
+                        }
+                        else if (firstItem is Windows.Storage.StorageFile file)
+                        {
+                            targetFolderPath = Path.GetDirectoryName(file.Path) ?? string.Empty;
+                        }
 
-                    if (!string.IsNullOrWhiteSpace(targetFolderPath) && Directory.Exists(targetFolderPath))
-                    {
-                        ViewModel.OutputPath = targetFolderPath;
-                        _logService.Write(
-                            "ui.output.folder_dropped",
-                            LogLevel.Debug,
-                            LogStatus.Changed,
-                            "Папка сохранения результата выбрана перетаскиванием",
-                            source: SourceName,
-                            properties: LogProps.Create("FileName", LogProps.FileName(targetFolderPath)));
+                        if (!string.IsNullOrWhiteSpace(targetFolderPath) && Directory.Exists(targetFolderPath))
+                        {
+                            ViewModel.OutputPath = targetFolderPath;
+                            _logService.Write(
+                                "ui.output.folder_dropped",
+                                LogLevel.Debug,
+                                LogStatus.Changed,
+                                "Папка сохранения результата выбрана перетаскиванием",
+                                source: SourceName,
+                                properties: LogProps.Create("FileName", LogProps.FileName(targetFolderPath)));
+                        }
                     }
                 }
             }
-        }
-        catch (Exception ex)
-        {
-            _logService.Write(
-                "ui.output.folder_drop_failed",
-                LogLevel.Warning,
-                LogStatus.Failed,
-                "Не удалось применить перетащенную папку как папку сохранения результата",
-                ex,
-                SourceName,
-                properties: LogProps.Create("ErrorCode", "OUTPUT_FOLDER_DROP_FAILED"));
-        }
+            catch (Exception ex)
+            {
+                _logService.Write(
+                    "ui.output.folder_drop_failed",
+                    LogLevel.Warning,
+                    LogStatus.Failed,
+                    "Не удалось применить перетащенную папку как папку сохранения результата",
+                    ex,
+                    SourceName,
+                    properties: LogProps.Create("ErrorCode", "OUTPUT_FOLDER_DROP_FAILED"));
+            }
+        });
     }
 
     #endregion

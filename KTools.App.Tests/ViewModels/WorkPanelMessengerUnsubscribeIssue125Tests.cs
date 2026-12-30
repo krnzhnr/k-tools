@@ -59,8 +59,8 @@ public class WorkPanelMessengerUnsubscribeIssue125Tests : IsolatedMessengerTestB
     }
 
     /// <summary>
-    /// Проверяет, что Dispose снимает обе подписки мессенджера,
-    /// зарегистрированные в конструкторе ViewModel.
+    /// Проверяет, что Dispose снимает подписку мессенджера,
+    /// зарегистрированную в конструкторе ViewModel.
     /// </summary>
     [TestMethod]
     public void Dispose_RegisteredViewModel_UnregistersAllMessages()
@@ -69,8 +69,6 @@ public class WorkPanelMessengerUnsubscribeIssue125Tests : IsolatedMessengerTestB
         var vm = CreateViewModel();
         WeakReferenceMessenger.Default.IsRegistered<TrackSelectedMessage>(vm)
             .Should().BeTrue("конструктор подписывается на выбор дорожек");
-        WeakReferenceMessenger.Default.IsRegistered<OutputPathRememberingChangedMessage>(vm)
-            .Should().BeTrue("конструктор подписывается на переключение запоминания путей");
 
         // Act
         vm.Dispose();
@@ -78,8 +76,6 @@ public class WorkPanelMessengerUnsubscribeIssue125Tests : IsolatedMessengerTestB
         // Assert
         WeakReferenceMessenger.Default.IsRegistered<TrackSelectedMessage>(vm)
             .Should().BeFalse("отписанная ViewModel не должна получать выбор дорожек");
-        WeakReferenceMessenger.Default.IsRegistered<OutputPathRememberingChangedMessage>(vm)
-            .Should().BeFalse("отписанная ViewModel не должна получать переключение запоминания путей");
     }
 
     /// <summary>
@@ -130,13 +126,10 @@ public class WorkPanelMessengerUnsubscribeIssue125Tests : IsolatedMessengerTestB
         // Assert: подписки восстановлены и сообщения обрабатываются.
         WeakReferenceMessenger.Default.IsRegistered<TrackSelectedMessage>(vm)
             .Should().BeTrue("повторный вход восстанавливает выбор дорожек");
-        WeakReferenceMessenger.Default.IsRegistered<OutputPathRememberingChangedMessage>(vm)
-            .Should().BeTrue("повторный вход восстанавливает сброс пути");
 
         vm.OutputPath = "C:/результаты";
-        WeakReferenceMessenger.Default.Send(new OutputPathRememberingChangedMessage(false));
         vm.OutputPath.Should().Be(
             "C:/результаты",
-            "обработчик после реактивации жив, но текущий путь не стирает — тогл управляет только записью на диск");
+            "после реактивации модель принимает изменения пути");
     }
 }
