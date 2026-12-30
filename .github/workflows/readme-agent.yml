@@ -1,16 +1,31 @@
 name: readme-agent
 
-# Агент ведёт README: при изменении фактов (CHANGELOG / скрипты)
-# пересобирает разделы README и открывает PR в develop. Прямых пушей в develop нет.
+# Агент ведёт README: каждый мерж в main (релиз) и PR в develop,
+# затрагивающие факты (CHANGELOG / скрипты / тесты), сверяет README
+# с реальностью и при расхождениях открывает PR в develop.
+# Прямых пушей в develop/main нет.
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'CHANGELOG.md'
+      - 'KTools.App/Scripts/**'
+      - 'KTools.Core/Scripts/**'
+      - 'KTools.App/Core/ScriptRegistry.cs'
+      - 'KTools.Core/Core/ScriptCatalog.cs'
+      - 'KTools.Core/Core/DependencyManager*.cs'
+      - 'KTools.App.Tests/**/*.cs'
   pull_request:
     branches:
       - develop
     paths:
       - 'CHANGELOG.md'
       - 'KTools.App/Scripts/**'
+      - 'KTools.Core/Scripts/**'
       - 'KTools.App/Core/ScriptRegistry.cs'
-      - 'KTools.App/Core/AppConstants.cs'
+      - 'KTools.Core/Core/ScriptCatalog.cs'
+      - 'KTools.Core/Core/DependencyManager*.cs'
       - 'KTools.App.Tests/**/*.cs'
   workflow_dispatch:
 
@@ -56,8 +71,8 @@ jobs:
 
             Шаг 1 — собери факты (только чтение, код НЕ меняй):
             - `README.md` — текущее состояние.
-            - `CHANGELOG.md` — секции Unreleased и последний релиз (что реально уже есть в продукте). Версию для шапки README бери из верхнего заголовка вида `# x.y.z` (заголовок `# Unreleased` пропускай — это не версия).
-            - `KTools.App/Scripts/*.cs`, `KTools.App/Core/ScriptRegistry.cs`, `KTools.App/Core/AppConstants.cs` — фактический список модулей/скриптов.
+            - `CHANGELOG.md` — последний выпущенный релиз (блок `# x.y.z — YYYY-MM-DD` с датой) и блок в работе сверху без даты. Версию для шапки README бери из последнего выпущенного блока С ДАТОЙ (дата — маркер выпущенности, см. AGENTS.md §12); блок без даты — ещё не релиз, его версию в шапку НЕ бери. Заголовок `# Unreleased`, если встретится, пропускай — это не версия.
+            - `KTools.Core/Scripts/*.cs`, `KTools.App/Scripts/*.cs`, `KTools.Core/Core/ScriptCatalog.cs` (реестр скриптов), `KTools.App/Core/AppConstants.cs` — фактический список модулей/скриптов.
             - Число тестов: посчитай `grep -r "\[TestMethod" KTools.App.Tests --include="*.cs" | wc -l` (в README сейчас устаревшие «100 юнит-тестов»).
 
             Шаг 2 — обнови ТОЛЬКО `README.md`, минимальным дифом и по-русски:
