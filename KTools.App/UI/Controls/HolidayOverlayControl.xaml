@@ -10,17 +10,20 @@
 
     <!-- Неблокирующий слой новогоднего оформления: не перехватывает клики и дроп файлов -->
     <Grid x:Name="OverlayRoot" IsHitTestVisible="False" Background="Transparent">
-        <!-- Слой падающих боке-снежинок (управляется через Composition API на GPU) -->
+        <!-- Слой тёплой угловой дымки и падающих снежинок (Composition API, GPU) -->
         <Grid x:Name="SnowHost" IsHitTestVisible="False" />
 
-        <!-- Слой тёплой гирлянды под шапкой окна -->
+        <!-- Слой тёплой гирлянды под шапкой окна (крепится от края боковой панели).
+             Оверлей растянут на всё окно, поэтому верхний отступ возвращает гирлянду
+             на прежнее место под шапкой (высота TitleBar 48 DIP). -->
         <Grid x:Name="GarlandHost"
               VerticalAlignment="Top"
-              Height="44"
+              Height="68"
+              Margin="48,48,0,0"
               IsHitTestVisible="False">
             <Path x:Name="GarlandWire"
-                  Stroke="#B08A6842"
-                  StrokeThickness="1.5"
+                  Stroke="#B8C8A878"
+                  StrokeThickness="1.0"
                   StrokeLineJoin="Round"
                   HorizontalAlignment="Stretch"
                   VerticalAlignment="Top"

@@ -208,6 +208,18 @@ public sealed partial class WorkPanel : Page
     public WorkPanel()
     {
         InitializeComponent();
+        bool isHolidayActive = HolidayOverlayControl.IsActiveNow();
+        ActionButtonSnowCap.Visibility = isHolidayActive ? Visibility.Visible : Visibility.Collapsed;
+        if (isHolidayActive)
+        {
+            foreach (KeyValuePair<string, LinearGradientBrush> entry in HolidayOverlayControl.CreateHolidayActionBrushes())
+            {
+                Resources[entry.Key] = entry.Value;
+            }
+
+            ActionButton.Style = (Style)Resources["HolidayAccentButtonStyle"];
+            OutputPathPinToggle.Style = (Style)Resources["HolidayPinToggleStyle"];
+        }
 
         // Страница кэшируется навигационным фреймом: тяжелое дерево элементов
         // (список файлов, дерево дорожек, настройки) создается один раз,
@@ -1102,7 +1114,9 @@ public sealed partial class WorkPanel : Page
         else
         {
             ActionButton.Content = "Выполнить";
-            ActionButton.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
+            ActionButton.Style = HolidayOverlayControl.IsActiveNow()
+                ? (Style)Resources["HolidayAccentButtonStyle"]
+                : (Style)Application.Current.Resources["AccentButtonStyle"];
             ActionButton.IsEnabled = ViewModel.IsStartButtonEnabled;
         }
     }
