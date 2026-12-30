@@ -4,6 +4,13 @@ name: readme-agent
 # затрагивающие факты (CHANGELOG / скрипты / тесты), сверяет README
 # с реальностью и при расхождениях открывает PR в develop.
 # Прямых пушей в develop/main нет.
+#
+# Экшен anomalyco/opencode/github умеет только issue/PR-события:
+# на push он падает с «Unsupported event type: push». Поэтому агентный
+# job слушает только pull_request/workflow_dispatch, а push в main
+# обрабатывает shell-job release-readme без LLM: он берёт последний
+# опубликованный стабильный релиз GitHub и, если версия в шапке README
+# отстаёт, открывает PR в develop правкой одной строки версии.
 on:
   push:
     branches:
@@ -34,12 +41,86 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  sync-readme:
-    # Не запускать на коммитах самого агента, чтобы не было петли.
-    # head_commit есть только в push-событиях; на pull_request условие пропускается.
+  # Релиз на main: shell-job без LLM (экшен opencode на push не работает).
+  # Сверяет версию в шапке README с последним стабильным релизом GitHub;
+  # при расхождении открывает PR в develop правкой одной строки.
+  release-readme:
     if: >-
-      ${{ github.actor != 'github-actions[bot]' &&
-        (github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip readme]')) }}
+      ${{ github.event_name == 'push' &&
+        github.actor != 'github-actions[bot]' &&
+        !contains(github.event.head_commit.message, '[skip readme]') &&
+        !contains(github.event.head_commit.message, 'chore(release): дата релиза') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Синхронизировать версию в README с последним релизом
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # Последний стабильный релиз: --exclude-pre-releases, сортировка по дате.
+          LATEST="$(gh release list --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')"
+          if [ -z "$LATEST" ]; then
+            echo "Стабильных релизов не найдено — пропуск."
+            exit 0
+          fi
+          LATEST_VERSION="${LATEST#v}"
+          echo "Последний стабильный релиз: $LATEST ($LATEST_VERSION)"
+
+          CURRENT="$(grep -oE 'Текущая версия — [0-9]+\.[0-9]+\.[0-9]+' README.md | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+          if [ -z "$CURRENT" ]; then
+            echo "Версия в шапке README не найдена — пропуск (шапку правит агентный job)."
+            exit 0
+          fi
+          if [ "$CURRENT" = "$LATEST_VERSION" ]; then
+            echo "README актуален ($CURRENT) — пропуск."
+            exit 0
+          fi
+          echo "README отстаёт: $CURRENT -> $LATEST_VERSION"
+
+          # Ветка от актуального develop, PR тоже в develop.
+          git fetch origin develop
+          git checkout -b "docs/readme-sync-release-${{ github.run_number }}" origin/develop
+          python3 - "$CURRENT" "$LATEST_VERSION" <<'PY'
+          import re, sys
+          current, latest = sys.argv[1], sys.argv[2]
+          text = open("README.md", encoding="utf-8").read()
+          new, n = re.subn(
+              r"Текущая версия — " + re.escape(current),
+              "Текущая версия — " + latest,
+              text, count=1)
+          if n == 0:
+              sys.exit("Не удалось заменить версию в README")
+          open("README.md", "w", encoding="utf-8").write(new)
+          PY
+          if git diff --quiet; then
+            echo "Дифф пуст после правки — пропуск."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git commit -m "docs(readme): версия $LATEST_VERSION после релиза [skip readme]"
+          git push origin HEAD
+          gh pr create --base develop \
+            --title "docs(readme): версия $LATEST_VERSION после релиза" \
+            --body "Автосинхронизация README после релиза $LATEST: версия в шапке обновлена с $CURRENT на $LATEST_VERSION. Проверь диф вручную." || true
+
+  sync-readme:
+    # Агентный job: экшен opencode/github поддерживает только issue/PR-события.
+    if: >-
+      ${{ github.event_name != 'push' &&
+        github.actor != 'github-actions[bot]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
