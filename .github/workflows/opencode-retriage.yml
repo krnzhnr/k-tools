@@ -29,6 +29,7 @@ jobs:
           persist-credentials: false
       - uses: anomalyco/opencode/github@latest
         env:
+          VERSION: "1.19.6"
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           # PAT для проектов (classic, scope project): GITHUB_TOKEN проектами
           # управлять не умеет. Нет секрета — команды пропускаются с рекомендацией.

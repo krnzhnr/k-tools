@@ -39,6 +39,12 @@ jobs:
 
       - uses: anomalyco/opencode/github@latest
         env:
+          # Пин CLI: экшен тянет releases/latest инсталлятором opencode.ai,
+          # а в OpenCode 2.x команды «opencode github run» больше нет — шаг
+          # падает на старте с Unexpected positional argument \"run\".
+          # VERSION читает установщик; бамп версии — одной правкой здесь
+          # и в остальных opencode-воркфлоу.
+          VERSION: "1.19.6"
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
