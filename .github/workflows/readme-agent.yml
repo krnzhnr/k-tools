@@ -48,7 +48,7 @@ jobs:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          model: ${{ vars.OPENCODE_MODEL || 'opencode-go/muse-spark-1.3-contributor' }}
+          model: ${{ vars.OPENCODE_MODEL || 'opencode-go/muse-ember-1.1' }}
           prompt: |
             Ты ведёшь README.md репозитория k-tools (Windows-утилиты на C# / WinUI 3: видео, аудио, субтитры, MKV, yt-dlp).
             У тебя ЕСТЬ инструменты — читай файлы и используй `gh` CLI для ветки и PR. Контекст (ветка, коммиты) уже есть в данных события выше — прочитай их оттуда.
