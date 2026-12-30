@@ -63,6 +63,13 @@ jobs:
             is_prerelease = False
             release_tag = tag_name
             release_name = f"v{clean_version}"
+
+            # Релизный тег завершён: проставляем дату выхода в заголовок блока
+            # этой версии в CHANGELOG.md (формат «# X.Y.Z — YYYY-MM-DD»).
+            # Дата живёт только в чейнджлоге и после сборки коммитится обратно
+            # в main шагом «Stamp Release Date in Changelog»; в установщик,
+            # версию сборки и тело релизных заметок она не попадает: все
+            # парсеры берут только цифры версии после «#».
         else:
             # Сборка для develop/main пре-релиза
             match_base = re.search(r"^#\s*(\d+\.\d+\.\d+)", changelog, re.MULTILINE)
@@ -73,6 +80,22 @@ jobs:
             release_name = f"Pre-Release v{clean_version}"
 
         print(f"Version: {clean_version}, Tag: {release_tag}, Prerelease: {is_prerelease}")
+
+        if is_tag:
+            from datetime import datetime, timezone
+
+            release_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            dated = re.sub(
+                rf"^#\s*({re.escape(clean_version)})\s*$",
+                rf"# \1 — {release_date}",
+                changelog,
+                count=1,
+                flags=re.MULTILINE,
+            )
+            if dated != changelog:
+                open("CHANGELOG.md", "w", encoding="utf-8").write(dated)
+                changelog = dated
+                print(f"Release date stamped: {release_date}")
 
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
             f.write(f"version={clean_version}\n")
@@ -85,8 +108,15 @@ jobs:
         if match_full:
             header = match_full.group(0)
             start_idx = changelog.find(header) + len(header)
-            next_match = re.search(r"^#\s+[^#]", changelog[start_idx:], re.MULTILINE)
-            notes = changelog[start_idx : start_idx + next_match.start()].strip() if next_match else changelog[start_idx:].strip()
+            # Остаток строки заголовка (« — YYYY-MM-DD» у выпущенного блока)
+            # отрезаем: дата выхода живёт строго в CHANGELOG.md и в тело
+            # релизных заметок не попадает.
+            rest = changelog[start_idx:]
+            newline = rest.find("\n")
+            if newline >= 0 and rest[:newline].strip():
+                rest = rest[newline:]
+            next_match = re.search(r"^#\s+[^#]", rest, re.MULTILINE)
+            notes = rest[:next_match.start()].strip() if next_match else rest.strip()
             open("release_notes.md", "w", encoding="utf-8").write(notes)
         else:
             open("release_notes.md", "w", encoding="utf-8").write("Автоматическая сборка KTools.")
@@ -127,6 +157,22 @@ jobs:
       run: |
         gh release delete pre-release --cleanup-tag --yes || true
         gh release delete csharp-pre-release --cleanup-tag --yes || true
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Stamp Release Date in Changelog
+      if: steps.prep.outputs.is_prerelease == 'false'
+      shell: bash
+      run: |
+        if git diff --quiet -- CHANGELOG.md; then
+          echo "Release date already present, nothing to commit."
+          exit 0
+        fi
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        git add CHANGELOG.md
+        git commit -m "chore(release): дата релиза ${{ steps.prep.outputs.release_tag }} [skip ci]"
+        git push origin HEAD:main
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
