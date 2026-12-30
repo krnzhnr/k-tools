@@ -437,6 +437,7 @@ public sealed partial class FileListControl : UserControl
     private ObservableCollection<FileQueueItem> _files = new();
     private readonly ObservableCollection<MuxingRowItem> _muxingRows = new();
     private AbstractScript? _activeScript;
+    private readonly bool _isHolidaySeason;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _syncMuxingTimer;
 
     /// <summary>
@@ -476,6 +477,8 @@ public sealed partial class FileListControl : UserControl
         _syncMuxingTimer.Tick += (s, e) => SyncMuxingRows();
 
         InitializeComponent();
+        _isHolidaySeason = HolidayOverlayControl.IsActiveNow();
+        DropZoneSnowCap.Visibility = _isHolidaySeason ? Visibility.Visible : Visibility.Collapsed;
         _files.CollectionChanged += OnFilesCollectionChanged;
         FilesListView.ItemsSource = _files;
         MuxingListView.ItemsSource = _muxingRows;
@@ -1021,6 +1024,10 @@ public sealed partial class FileListControl : UserControl
                 DownloaderListView.Visibility = Visibility.Collapsed;
             }
         }
+
+        DropZoneSnowCap.Visibility = _isHolidaySeason && Files.Count == 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
     }
 
     private void DeleteButton_Click(object sender, RoutedEventArgs e)

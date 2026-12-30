@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<UserControl
+    x:Class="KTools_App.UI.Controls.HolidayOverlayControl"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    IsHitTestVisible="False"
+    mc:Ignorable="d">
+
+    <!-- Неблокирующий слой новогоднего оформления: не перехватывает клики и дроп файлов -->
+    <Grid x:Name="OverlayRoot" IsHitTestVisible="False" Background="Transparent">
+        <!-- Слой тёплой угловой дымки и падающих снежинок (Composition API, GPU) -->
+        <Grid x:Name="SnowHost" IsHitTestVisible="False" />
+
+        <!-- Слой тёплой гирлянды под шапкой окна (крепится от края боковой панели).
+             Оверлей растянут на всё окно, поэтому верхний отступ возвращает гирлянду
+             на прежнее место под шапкой (высота TitleBar 48 DIP). -->
+        <Grid x:Name="GarlandHost"
+              VerticalAlignment="Top"
+              Height="68"
+              Margin="48,48,0,0"
+              IsHitTestVisible="False">
+            <Path x:Name="GarlandWire"
+                  Stroke="#B8C8A878"
+                  StrokeThickness="1.0"
+                  StrokeLineJoin="Round"
+                  HorizontalAlignment="Stretch"
+                  VerticalAlignment="Top"
+                  IsHitTestVisible="False" />
+            <Grid x:Name="GarlandLightsHost" IsHitTestVisible="False" />
+        </Grid>
+    </Grid>
+</UserControl>
