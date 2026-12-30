@@ -296,6 +296,37 @@ public class ReleaseNotesTests
     }
 
     [TestMethod]
+    public void TryLoadBakedNotes_DatedHeader_StripsReleaseDateFromVersion()
+    {
+        // Arrange: заголовок выпущенного блока в CHANGELOG несёт дату выхода
+        // («# 2.3.5 — 2026-12-30»). Дата — маркер только в чейнджлоге: в версию
+        // окна «Что нового» она попадать не должна.
+        string dir = System.IO.Path.Combine(
+            System.IO.Path.GetTempPath(), System.Guid.NewGuid().ToString("N"));
+        string file = System.IO.Path.Combine(dir, "release-notes.md");
+        try
+        {
+            System.IO.Directory.CreateDirectory(dir);
+            System.IO.File.WriteAllText(
+                file,
+                "# 2.3.5 — 2026-12-30\n\n### Исправлено\n\n1. Исправленный пункт.\n");
+
+            // Act
+            bool ok = ReleaseNotesLoader.TryLoadBakedNotes(file, out ReleaseNotes? notes);
+
+            // Assert
+            ok.Should().BeTrue();
+            notes.Should().NotBeNull();
+            notes!.Version.Should().Be("2.3.5");
+            notes.Sections.Should().ContainSingle().Which.Title.Should().Be("Исправлено");
+        }
+        finally
+        {
+            System.IO.Directory.Delete(dir, true);
+        }
+    }
+
+    [TestMethod]
     public void TryLoadBakedNotes_MissingFile_ReturnsFalse()
     {
         // Act

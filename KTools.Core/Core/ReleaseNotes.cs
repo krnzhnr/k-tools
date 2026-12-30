@@ -349,6 +349,28 @@ public static class ReleaseNotesLoader
     /// <summary>Имя файла снапшота рядом с GIF-сценами.</summary>
     public const string BakedFileName = "release-notes.md";
 
+    /// <summary>
+    /// Выделяет числовой префикс версии из строки заголовка
+    /// («2.3.5 — 2026-12-30» → «2.3.5», «2.3.5-preview.12» → «2.3.5-preview.12»).
+    /// Дата выхода и прочие пометки после пробела отрезаются.
+    /// </summary>
+    internal static string ExtractVersionPrefix(string rawVersion)
+    {
+        if (string.IsNullOrWhiteSpace(rawVersion))
+        {
+            return string.Empty;
+        }
+
+        string trimmed = rawVersion.Trim();
+        int space = trimmed.IndexOf(' ');
+        if (space > 0)
+        {
+            trimmed = trimmed[..space];
+        }
+
+        return trimmed.Trim();
+    }
+
     /// <summary>Путь к снапшоту в каталоге приложения.</summary>
     public static string BakedFilePath =>
         System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "WhatsNew", BakedFileName);
@@ -383,7 +405,12 @@ public static class ReleaseNotesLoader
             }
 
             string[] lines = text.Split('\n');
-            string version = lines[0].Trim().TrimStart('#').Trim();
+            // Заголовок снапшота: «# версия» или «# версия — дата» (дата выхода
+            // в CHANGELOG). В версию попадает только числовой префикс:
+            // дата — бухгалтерский маркер выпущенного блока и в приложении
+            // не показывается (окно «Что нового» сравнивает версии).
+            string rawVersion = lines[0].Trim().TrimStart('#').Trim();
+            string version = ExtractVersionPrefix(rawVersion);
             if (string.IsNullOrEmpty(version))
             {
                 return false;
