@@ -218,7 +218,6 @@ public sealed partial class WorkPanel : Page
             }
 
             ActionButton.Style = (Style)Resources["HolidayAccentButtonStyle"];
-            OutputPathPinToggle.Style = (Style)Resources["HolidayPinToggleStyle"];
         }
 
         // Страница кэшируется навигационным фреймом: тяжелое дерево элементов
