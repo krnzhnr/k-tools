@@ -157,7 +157,10 @@ def bake_release_notes(version: str | None = None, prev_body: str | None = None)
         section = extract_release_notes_section()
         header, _, body = section.partition("\n")
         if not version:
-            version = header.lstrip("#").strip()
+            # Санитарный барьер: заголовок выпущенного блока в CHANGELOG несёт
+            # дату выхода («# 2.3.5 — 2026-12-30»). В снапшот и сборку попадает
+            # только числовой префикс версии — дата живёт строго в чейнджлоге.
+            version = header.lstrip("#").strip().split(" ", 1)[0].strip()
         if is_preview_version(version) and (prev_body or "").strip():
             body = compute_preview_delta(body, prev_body or "")
         text = f"# {version}\n\n{body.strip()}\n" if body.strip() else f"# {version}\n"
