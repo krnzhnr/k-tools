@@ -93,6 +93,35 @@ public class NvencEncoder : IVideoEncoder
         return $"scale_cuda=format={pixFmt}";
     }
 
+    /// <summary>
+    /// Возвращает GPU-фильтр изменения разрешения scale_cuda с выбранным алгоритмом интерполяции.
+    /// В CUDA нет настоящего spline, поэтому он маппится на bicubic. При force_10bit
+    /// (если кодек поддерживает 10 бит) формат цели задаётся прямо в фильтре — отдельный
+    /// -pix_fmt в этом случае не нужен. Алгоритмы: nearest=1, bilinear=2, bicubic=3, lanczos=4.
+    /// </summary>
+    public string? GetGpuResizeFilter(Dictionary<string, object> settings, EncoderSharedContext context, int width, int height, string algorithm)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(context);
+
+        int interpAlgo = algorithm.ToLowerInvariant() switch
+        {
+            "lanczos" => 4,
+            "bicubic" => 3,
+            "bilinear" => 2,
+            "spline" => 3,
+            _ => 4
+        };
+
+        string filter = $"scale_cuda={width}:{height}:interp_algo={interpAlgo}";
+        var cap = GetCapabilityProvider(settings);
+        if (context.Force10Bit && cap.Supports10Bit)
+        {
+            filter += $":format={GetPixelFormat(context)}";
+        }
+        return filter;
+    }
+
     public Task<List<string>> BuildInputArgumentsAsync(MediaStructure mediaStructure, CancellationToken ct)
     {
         return _defaultCapabilities.BuildInputArgumentsAsync(mediaStructure, ct);

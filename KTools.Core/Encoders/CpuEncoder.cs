@@ -97,6 +97,14 @@ public class CpuEncoder : IVideoEncoder
         return null;
     }
 
+    /// <summary>
+    /// Программный энкодер масштабирует на CPU: GPU-фильтр не нужен.
+    /// </summary>
+    public string? GetGpuResizeFilter(Dictionary<string, object> settings, EncoderSharedContext context, int width, int height, string algorithm)
+    {
+        return null;
+    }
+
     public Task<List<string>> BuildInputArgumentsAsync(MediaStructure mediaStructure, CancellationToken ct)
     {
         return _defaultCapabilities.BuildInputArgumentsAsync(mediaStructure, ct);

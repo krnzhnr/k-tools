@@ -766,12 +766,12 @@ public sealed class VideoEncodingScript : AbstractScript
         }
 
         // 7. Сборка параметров FFmpeg
-        (List<string> ffmpegArgs, bool gpuFormatUsed, string? gpuFormatFilter, IVideoEncoder encoderInstance, KTools_App.Encoders.EncoderSharedContext encoderContext) = await BuildEncodingArgumentsAsync(
+        (List<string> ffmpegArgs, bool gpuFilterUsed, string? gpuFilter, string? gpuCpuFallbackFilter, IVideoEncoder encoderInstance, KTools_App.Encoders.EncoderSharedContext encoderContext) = await BuildEncodingArgumentsAsync(
             filePath, settings, structure, tempSubFile, tempFontsDir, burnInSubtitles, relAudioIdx, containerExt, fileIndex, totalCount, progressCallback);
 
         // 8. Запуск процесса кодирования
         ProcessResult? success = await RunEncoderAsync(
-            filePath, finalOutputFile, ffmpegArgs, overwrite, structure, gpuFormatUsed, gpuFormatFilter,
+            filePath, finalOutputFile, ffmpegArgs, overwrite, structure, gpuFilterUsed, gpuFilter, gpuCpuFallbackFilter,
             encoderInstance, encoderContext, progressCallback, fileIndex, totalCount);
 
         bool? resultSucceeded = success?.IsSuccess == true;
@@ -869,11 +869,14 @@ public sealed class VideoEncodingScript : AbstractScript
 
     /// <summary>
     /// Собирает аргументы FFmpeg: видео, аудио, фильтры, GPU-конвертацию, маппинг и контейнер.
+    /// Возвращает обобщённый признак GPU-фильтра, его строку и CPU-альтернативу для отката
+    /// (для GPU-ресайза — фильтр scale=..., для GPU-конвертации формата — null: откат снимает -vf).
     /// </summary>
     private async Task<(
         List<string> FfmpegArgs,
-        bool GpuFormatUsed,
-        string? GpuFormatFilter,
+        bool GpuFilterUsed,
+        string? GpuFilter,
+        string? GpuCpuFallbackFilter,
         IVideoEncoder EncoderInstance,
         KTools_App.Encoders.EncoderSharedContext EncoderContext)> BuildEncodingArgumentsAsync(
         string filePath,
@@ -899,13 +902,15 @@ public sealed class VideoEncodingScript : AbstractScript
         AddAudioArguments(ffmpegArgs, settings);
 
         // В) Видеофильтры (Hardsub приоритет 0, AutoCrop приоритет 10, AutoScale приоритет 20)
-        List<string> videoFilters = await BuildVideoFiltersAsync(
+        (List<string> videoFilters, string? gpuResizeFilter, string? gpuResizeCpuFilter) = await BuildVideoFiltersAsync(
             filePath,
             settings,
             structure,
             tempSubFile,
             tempFontsDir,
             burnInSubtitles,
+            encoderInstance,
+            encoderContext,
             fileIndex,
             totalCount,
             progressCallback);
@@ -916,13 +921,32 @@ public sealed class VideoEncodingScript : AbstractScript
             ffmpegArgs.Add(string.Join(",", videoFilters));
         }
 
-        // ГПУ-конвертация пиксельного формата (например, 8→10 бит через scale_cuda)
-        (bool gpuFormatUsed, string? gpuFormatFilter) = ApplyGpuFormatConversion(
-            ffmpegArgs,
-            videoFilters,
-            settings,
-            encoderInstance,
-            encoderContext);
+        bool gpuFilterUsed;
+        string? gpuFilter;
+        string? gpuCpuFallbackFilter = null;
+        if (gpuResizeFilter != null)
+        {
+            // GPU-ресайз (возможно, с format=p010le внутри фильтра): -pix_fmt убирается,
+            // иначе ffmpeg добавит в конец программный format-фильтр и склейка cuda→CPU упадёт.
+            // Осознанное поведение GPU-пути: 10-битный исходник без force_10bit на выходе даст
+            // 10 бит вместо прежних 8; 8-битный энкодер NVENC такой кадр не примет, init упадёт
+            // и сработает откат на CPU-путь (RunEncoderAsync).
+            RemovePixFmtArgument(ffmpegArgs);
+            gpuFilterUsed = true;
+            gpuFilter = gpuResizeFilter;
+            gpuCpuFallbackFilter = gpuResizeCpuFilter;
+        }
+        else
+        {
+            // ГПУ-конвертация пиксельного формата (например, 8→10 бит через scale_cuda):
+            // применяется только при пустой цепочке фильтров.
+            (gpuFilterUsed, gpuFilter) = ApplyGpuFormatConversion(
+                ffmpegArgs,
+                videoFilters,
+                settings,
+                encoderInstance,
+                encoderContext);
+        }
 
         // Г) Маппинг и общие флаги
         AddMappingAndContainerArguments(
@@ -933,7 +957,7 @@ public sealed class VideoEncodingScript : AbstractScript
             encoderInstance,
             encoderContext);
 
-        return (ffmpegArgs, gpuFormatUsed, gpuFormatFilter, encoderInstance, encoderContext);
+        return (ffmpegArgs, gpuFilterUsed, gpuFilter, gpuCpuFallbackFilter, encoderInstance, encoderContext);
     }
 
     /// <summary>
@@ -1472,19 +1496,25 @@ public sealed class VideoEncodingScript : AbstractScript
 
     /// <summary>
     /// Собирает цепочку видеофильтров: хардсаб, кадрирование, масштабирование.
+    /// Возвращает цепочку и, если масштабирование ушло на GPU, строку GPU-фильтра
+    /// и CPU-альтернативу для отката (иначе оба null).
     /// </summary>
-    private async Task<List<string>> BuildVideoFiltersAsync(
+    private async Task<(List<string> VideoFilters, string? GpuResizeFilter, string? GpuResizeCpuFilter)> BuildVideoFiltersAsync(
         string filePath,
         Dictionary<string, object> settings,
         MediaStructure structure,
         string? tempSubFile,
         string tempFontsDir,
         bool burnInSubtitles,
+        IVideoEncoder encoderInstance,
+        KTools_App.Encoders.EncoderSharedContext encoderContext,
         int fileIndex,
         int totalCount,
         ScriptProgressCallback progressCallback)
     {
         var videoFilters = new List<string>();
+        string? gpuResizeFilter = null;
+        string? gpuResizeCpuFilter = null;
 
         if (burnInSubtitles && tempSubFile != null && File.Exists(tempSubFile))
         {
@@ -1520,7 +1550,7 @@ public sealed class VideoEncodingScript : AbstractScript
         bool resizeEnabled = GetSettingValue(settings, "resize_enabled", false);
         if (resizeEnabled)
         {
-            ApplyAutoScale(
+            (gpuResizeFilter, gpuResizeCpuFilter) = ApplyAutoScale(
                 filePath,
                 settings,
                 baseSrcW,
@@ -1529,10 +1559,12 @@ public sealed class VideoEncodingScript : AbstractScript
                 crop.CroppedHeight,
                 crop.CropApplied,
                 sourceResForFilters,
-                videoFilters);
+                videoFilters,
+                encoderInstance,
+                encoderContext);
         }
 
-        return videoFilters;
+        return (videoFilters, gpuResizeFilter, gpuResizeCpuFilter);
     }
 
     /// <summary>
@@ -1608,8 +1640,11 @@ public sealed class VideoEncodingScript : AbstractScript
 
     /// <summary>
     /// Добавляет фильтр масштабирования и обновляет бейдж разрешения в очереди.
+    /// На пустой пре-цепочке при пройденной пробе scale_cuda и GPU-энкодере ресайз
+    /// уходит на GPU; возвращает строку GPU-фильтра и CPU-альтернативу для отката
+    /// (оба null, если применён CPU-фильтр или ресайз пропущен).
     /// </summary>
-    private void ApplyAutoScale(
+    private (string? GpuResizeFilter, string? CpuFallbackFilter) ApplyAutoScale(
         string filePath,
         Dictionary<string, object> settings,
         int baseSrcW,
@@ -1618,7 +1653,9 @@ public sealed class VideoEncodingScript : AbstractScript
         int croppedH,
         bool cropApplied,
         string sourceResForFilters,
-        List<string> videoFilters)
+        List<string> videoFilters,
+        IVideoEncoder encoderInstance,
+        KTools_App.Encoders.EncoderSharedContext encoderContext)
     {
         string resizeFactorText = GetFactorText(settings, "resize_factor", "0.5");
         string resizeAlgorithm = GetSettingValue(settings, "resize_algorithm", "lanczos") ?? "lanczos";
@@ -1644,9 +1681,26 @@ public sealed class VideoEncodingScript : AbstractScript
 
         if (computed)
         {
-            string scaleFilter = BuildScaleFilter(targetW, targetH, resizeAlgorithm);
+            string cpuScaleFilter = BuildScaleFilter(targetW, targetH, resizeAlgorithm);
+            // GPU-ресайз допустим только на пустой пре-цепочке: subtitles и crop — CPU-фильтры
+            // и уронят cuda-кадр. Нужны пройденная проба scale_cuda и GPU-фильтр от энкодера.
+            string? gpuScaleFilter = null;
+            if (videoFilters.Count == 0 && _encoderRegistry.IsGpuFormatConversionSupported)
+            {
+                gpuScaleFilter = encoderInstance.GetGpuResizeFilter(settings, encoderContext, targetW, targetH, resizeAlgorithm);
+            }
+
+            string scaleFilter = gpuScaleFilter ?? cpuScaleFilter;
             videoFilters.Add(scaleFilter);
-            _logService.Write("scale.applied", LogLevel.Info, LogStatus.Succeeded, $"Масштабирование применено: {effBaseW}x{effBaseH} ➔ {targetW}x{targetH} (алгоритм {resizeAlgorithm})", source: Name, properties: LogProps.Create("Resolution", $"{targetW}x{targetH}").With("Value", scaleFilter).With("Mode", "factor"));
+            if (gpuScaleFilter != null)
+            {
+                // Одно событие на ресайз: scale.applied при GPU-пути не пишется.
+                _logService.Write("scale_cuda.resize_applied", LogLevel.Debug, LogStatus.Succeeded, $"Изменение разрешения выполняется на GPU: '{gpuScaleFilter}'", source: Name, properties: LogProps.Create("Value", gpuScaleFilter).With("Tool", "ffmpeg"));
+            }
+            else
+            {
+                _logService.Write("scale.applied", LogLevel.Info, LogStatus.Succeeded, $"Масштабирование применено: {effBaseW}x{effBaseH} ➔ {targetW}x{targetH} (алгоритм {resizeAlgorithm})", source: Name, properties: LogProps.Create("Resolution", $"{targetW}x{targetH}").With("Value", scaleFilter).With("Mode", "factor"));
+            }
 
             var scaleQueueItem = FilesQueue.FirstOrDefault(f =>
                 f.FilePath.Equals(filePath, StringComparison.OrdinalIgnoreCase));
@@ -1663,6 +1717,8 @@ public sealed class VideoEncodingScript : AbstractScript
                         : $"{targetW}x{targetH}";
                 }
             }
+
+            return gpuScaleFilter != null ? (gpuScaleFilter, cpuScaleFilter) : (null, null);
         }
         else
         {
@@ -1677,6 +1733,7 @@ public sealed class VideoEncodingScript : AbstractScript
             };
             string baseResolutionText = effBaseW > 0 && effBaseH > 0 ? $"{effBaseW}x{effBaseH}" : "unknown";
             _logService.Write("scale.skipped", LogLevel.Debug, LogStatus.Skipped, skipMessage, source: Name, properties: LogProps.Create("Reason", skipReason).With("Resolution", baseResolutionText).With("Value", resizeFactorText));
+            return (null, null);
         }
     }
 
@@ -1706,17 +1763,26 @@ public sealed class VideoEncodingScript : AbstractScript
         }
         if (!string.IsNullOrEmpty(gpuFormatFilter))
         {
-            int pixFmtIndex = ffmpegArgs.IndexOf("-pix_fmt");
-            if (pixFmtIndex >= 0 && pixFmtIndex + 1 < ffmpegArgs.Count)
-            {
-                ffmpegArgs.RemoveRange(pixFmtIndex, 2);
-            }
+            RemovePixFmtArgument(ffmpegArgs);
             ffmpegArgs.Add("-vf");
             ffmpegArgs.Add(gpuFormatFilter);
             gpuFormatUsed = true;
             _logService.Write("scale_cuda.applied", LogLevel.Debug, LogStatus.Succeeded, $"Конвертация пиксельного формата выполняется на GPU: '{gpuFormatFilter}'", source: Name, properties: LogProps.Create("Value", gpuFormatFilter).With("Tool", "ffmpeg"));
         }
         return (gpuFormatUsed, gpuFormatFilter);
+    }
+
+    /// <summary>
+    /// Убирает явный -pix_fmt из аргументов FFmpeg при GPU-пути:
+    /// иначе ffmpeg добавит хвостовой программный format-фильтр и склейка cuda→CPU упадёт.
+    /// </summary>
+    private static void RemovePixFmtArgument(List<string> ffmpegArgs)
+    {
+        int pixFmtIndex = ffmpegArgs.IndexOf("-pix_fmt");
+        if (pixFmtIndex >= 0 && pixFmtIndex + 1 < ffmpegArgs.Count)
+        {
+            ffmpegArgs.RemoveRange(pixFmtIndex, 2);
+        }
     }
 
     /// <summary>
@@ -1753,6 +1819,8 @@ public sealed class VideoEncodingScript : AbstractScript
 
     /// <summary>
     /// Запускает FFmpeg и при падении GPU-фильтра один раз повторяет прогон CPU-путём.
+    /// gpuCpuFallbackFilter не null для GPU-ресайза (CPU-аналог фильтра scale=...),
+    /// null для GPU-конвертации формата (откат снимает -vf целиком).
     /// </summary>
     private async Task<ProcessResult?> RunEncoderAsync(
         string filePath,
@@ -1760,8 +1828,9 @@ public sealed class VideoEncodingScript : AbstractScript
         List<string> ffmpegArgs,
         bool overwrite,
         MediaStructure structure,
-        bool gpuFormatUsed,
-        string? gpuFormatFilter,
+        bool gpuFilterUsed,
+        string? gpuFilter,
+        string? gpuCpuFallbackFilter,
         IVideoEncoder encoderInstance,
         KTools_App.Encoders.EncoderSharedContext encoderContext,
         ScriptProgressCallback progressCallback,
@@ -1769,10 +1838,10 @@ public sealed class VideoEncodingScript : AbstractScript
         int totalCount)
     {
         // Д) Аппаратное декодирование на входе.
-        // При GPU-конвертации кадры обязаны оставаться на GPU до самого энкодера,
-        // иначе scale_cuda получит скачанный кадр и упадёт на инициализации.
+        // При GPU-фильтре (конвертация или ресайз) кадры обязаны оставаться на GPU
+        // до самого энкодера, иначе scale_cuda получит скачанный кадр и упадёт на инициализации.
         var inputArgs = await encoderInstance.BuildInputArgumentsAsync(structure, CancellationToken);
-        if (gpuFormatUsed)
+        if (gpuFilterUsed)
         {
             inputArgs.AddRange(new[] { "-hwaccel_output_format", "cuda" });
         }
@@ -1813,13 +1882,30 @@ public sealed class VideoEncodingScript : AbstractScript
         // отдал кадры из системной памяти (экзотический кодек без NVDEC).
         // Падение быстрое (ни одного кадра), поэтому повтор тем же CPU-путём
         // через -pix_fmt безопасен и выполняется ровно один раз.
-        if (!IsCancelled && gpuFormatUsed && success?.IsSuccess != true
+        if (!IsCancelled && gpuFilterUsed && success?.IsSuccess != true
             && success?.OutputTail?.Contains("scale_cuda", StringComparison.OrdinalIgnoreCase) == true)
         {
             int vfIndex = ffmpegArgs.IndexOf("-vf");
-            if (vfIndex >= 0 && vfIndex + 1 < ffmpegArgs.Count)
+            if (gpuCpuFallbackFilter != null)
             {
-                ffmpegArgs.RemoveRange(vfIndex, 2);
+                // GPU-ресайз: в -vf подменяем GPU-фильтр на CPU-аналог scale=W:H:flags=...
+                if (vfIndex >= 0 && vfIndex + 1 < ffmpegArgs.Count)
+                {
+                    ffmpegArgs[vfIndex + 1] = gpuCpuFallbackFilter;
+                }
+                else
+                {
+                    ffmpegArgs.Add("-vf");
+                    ffmpegArgs.Add(gpuCpuFallbackFilter);
+                }
+            }
+            else
+            {
+                // GPU-конвертация формата: снимаем -vf целиком.
+                if (vfIndex >= 0 && vfIndex + 1 < ffmpegArgs.Count)
+                {
+                    ffmpegArgs.RemoveRange(vfIndex, 2);
+                }
             }
             // Возвращаем явный -pix_fmt: без него повтор закодировал бы в 8 бит,
             // молча нарушив запрошенный force_10bit.
@@ -1831,8 +1917,15 @@ public sealed class VideoEncodingScript : AbstractScript
             {
                 inputArgs.RemoveRange(hwOutIndex, 2);
             }
-            gpuFormatUsed = false;
-            _logService.Write("scale_cuda.fallback_to_cpu", LogLevel.Warning, LogStatus.RetryScheduled, $"GPU-конвертация отклонена декодером, повторяется тем же CPU-путём: '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("Reason", "ScaleCudaInitFailed").With("Value", gpuFormatFilter ?? string.Empty));
+            gpuFilterUsed = false;
+            if (gpuCpuFallbackFilter != null)
+            {
+                _logService.Write("scale_cuda.resize_fallback_to_cpu", LogLevel.Warning, LogStatus.RetryScheduled, $"GPU-масштабирование отклонено декодером, повторяется CPU-фильтром: '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("Reason", "ScaleCudaResizeInitFailed").With("Value", gpuFilter ?? string.Empty));
+            }
+            else
+            {
+                _logService.Write("scale_cuda.fallback_to_cpu", LogLevel.Warning, LogStatus.RetryScheduled, $"GPU-конвертация отклонена декодером, повторяется тем же CPU-путём: '{LogProps.FileName(filePath)}'", source: Name, properties: LogProps.Create("Reason", "ScaleCudaInitFailed").With("Value", gpuFilter ?? string.Empty));
+            }
             progressCallback(fileIndex, totalCount, "Повтор CPU-путём...", 0.0);
             success = await _ffmpegRunner.RunAsync(
                 inputPath: filePath,

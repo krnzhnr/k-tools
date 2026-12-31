@@ -50,6 +50,14 @@ public interface IVideoEncoder
     string? GetGpuFormatFilter(Dictionary<string, object> settings, EncoderSharedContext context);
 
     /// <summary>
+    /// Возвращает GPU-фильтр изменения разрешения для цепочки -vf
+    /// (например, "scale_cuda=1920:1080:interp_algo=4") или null, если энкодер
+    /// не умеет масштабировать на GPU (программный CPU-энкодер).
+    /// Фильтр рассчитан на кадры в памяти GPU и вставляется первым в цепочку.
+    /// </summary>
+    string? GetGpuResizeFilter(Dictionary<string, object> settings, EncoderSharedContext context, int width, int height, string algorithm);
+
+    /// <summary>
     /// Асинхронно формирует входные аргументы FFmpeg (например, аппаратное декодирование -hwaccel).
     /// </summary>
     Task<List<string>> BuildInputArgumentsAsync(MediaStructure mediaStructure, CancellationToken ct);
