@@ -1025,7 +1025,7 @@ public sealed partial class FileListControl : UserControl
             }
         }
 
-        DropZoneSnowCap.Visibility = _isHolidaySeason && Files.Count == 0
+        DropZoneSnowCap.Visibility = _isHolidaySeason && ActiveScript is not MkvAssemblyScript
             ? Visibility.Visible
             : Visibility.Collapsed;
     }

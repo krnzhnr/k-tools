@@ -564,4 +564,28 @@ public class XamlContractTests
                 BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
             .Should().NotBeNull("обработчик UpdatePillButton_Click обязан существовать в MainWindow");
     }
+
+    // ====================================================================
+    // 8. Контракт праздничной снежной шапки зоны файлов
+    // ====================================================================
+
+    [TestMethod]
+    public void FileListControl_DropZoneSnowCap_VisibilityNotTiedToEmptyQueue()
+    {
+        // Arrange — шапка живёт поверх верхней грани зоны файлов и обязана
+        // оставаться видимой после добавления файлов, а не только над пустым списком.
+        string codeBehind = File.ReadAllText(
+            Path.Combine(AppRoot, "UI", "Controls", "FileListControl.xaml.cs"));
+
+        // Act / Assert — строка видимости шапки не зависит от числа файлов,
+        // но скрыта у таблицы сборки MKV: там вместо цельной панели сверху
+        // две отдельные карточки дроп-зон, и сплошная шапка легла бы через зазор.
+        string snowCapLine = codeBehind.Split('\n')
+            .Select(line => line.Trim())
+            .Single(line => line.Contains("DropZoneSnowCap.Visibility = _isHolidaySeason &&", StringComparison.Ordinal));
+        snowCapLine.Should().Be(
+            "DropZoneSnowCap.Visibility = _isHolidaySeason && ActiveScript is not MkvAssemblyScript",
+            "снежная шапка над зоной файлов не должна пропадать после добавления файлов в очередь, " +
+            "но скрыта у таблицы сборки MKV с двумя отдельными карточками зон");
+    }
 }
