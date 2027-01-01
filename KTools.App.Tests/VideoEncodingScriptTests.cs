@@ -801,6 +801,7 @@ public class VideoEncodingScriptTests
         var cropRound = cropEnabled.ChildFields.FirstOrDefault(f => f.Key == "autocrop_round");
         cropRound.Should().NotBeNull();
         cropRound!.Type.Should().Be(SettingType.Int);
+        cropRound.DefaultValue.Should().Be(2, "дефолтная кратность только чётность: большее значение cropdetect округляет область вниз и срезает живой контент");
 
         var cropMode = cropEnabled.ChildFields.FirstOrDefault(f => f.Key == "autocrop_mode");
         cropMode.Should().NotBeNull();
@@ -1069,6 +1070,238 @@ public class VideoEncodingScriptTests
                 capturedExtraArgs[vfIdx + 1].Should().NotContain("crop=");
             }
             queueItem.HasCropBadge.Should().BeFalse();
+        }
+        finally
+        {
+            if (File.Exists(tempSourceFile)) File.Delete(tempSourceFile);
+        }
+    }
+
+    /// <summary>
+    /// Проверяет, что при асимметричных полосах итог берётся по объединению точек,
+    /// а не по центрированию: нижний край — максимум по точкам.
+    /// </summary>
+    [TestMethod]
+    public async Task ExecuteSingleAsync_AutoCropAsymmetricBands_UsesUnionBottomEdge()
+    {
+        // Arrange
+        string tempSourceFile = Path.GetTempFileName();
+        string tempOutputDir = Path.GetDirectoryName(tempSourceFile) ?? AppContext.BaseDirectory;
+
+        var structure = new MediaStructure { FilePath = tempSourceFile, Duration = 60.0 };
+        structure.Tracks.Add(new MediaTrack { TrackId = 0, TrackType = "video", Codec = "h264", Resolution = "1920x1080", Name = "Video" });
+        _mediaProbeServiceMock.Setup(p => p.ProbeAsync(tempSourceFile, It.IsAny<CancellationToken>())).ReturnsAsync(structure);
+
+        // Точки дают нижние края 940 и 938: объединение обязано оставить 940 (высота 798),
+        // а не центрировать 798 по кадру (y=141) и не резать контент снизу.
+        _ffmpegRunnerMock.SetupSequence(r => r.DetectCropAsync(
+            tempSourceFile,
+            It.IsAny<double>(),
+            It.IsAny<int>(),
+            It.IsAny<double>(),
+            It.IsAny<int>(),
+            It.IsAny<int>(),
+            It.IsAny<int>(),
+            It.IsAny<string>(),
+            It.IsAny<CancellationToken>()
+        ))
+        .ReturnsAsync("1920:798:0:142")
+        .ReturnsAsync("1920:796:0:142")
+        .ReturnsAsync("1920:798:0:142");
+
+        List<string>? capturedExtraArgs = null;
+        _ffmpegRunnerMock.Setup(r => r.RunAsync(
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<List<string>>(), It.IsAny<List<string>>(),
+            It.IsAny<bool>(), It.IsAny<double>(), It.IsAny<Action<ProgressInfo>>(), It.IsAny<CancellationToken>()
+        )).Callback<string, string, List<string>, List<string>, bool, double, Action<ProgressInfo>, CancellationToken, ProcessExecutionContext>(
+            (inP, outP, extArgs, inArgs, ovr, dur, prog, ct, processContext) =>capturedExtraArgs = extArgs
+        ).ReturnsAsync(MockBuilders.ProcessSucceeded());
+
+        var settings = new Dictionary<string, object>
+        {
+            { "encoder", "cpu" },
+            { "autocrop_enabled", true },
+            { "autocrop_round", 2 },
+            { "burn_in_subtitles", false }
+        };
+
+        try
+        {
+            // Act
+            await _script.ExecuteSingleAsync(tempSourceFile, settings, tempOutputDir, (idx, total, status, pct, fps, bit) => { }, 0, 1);
+
+            // Assert
+            capturedExtraArgs.Should().NotBeNull();
+            int vfIdx = capturedExtraArgs!.IndexOf("-vf");
+            vfIdx.Should().BeGreaterThanOrEqualTo(0);
+            capturedExtraArgs[vfIdx + 1].Should().Be("crop=1920:798:0:142");
+        }
+        finally
+        {
+            if (File.Exists(tempSourceFile)) File.Delete(tempSourceFile);
+        }
+    }
+
+    /// <summary>
+    /// Проверяет объединение по верхнему краю: итог начинается с минимальной y
+    /// и заканчивается на максимальном нижнем крае, контент не режется.
+    /// </summary>
+    [TestMethod]
+    public async Task ExecuteSingleAsync_AutoCropUnionTopEdge_KeepsEarliestContent()
+    {
+        // Arrange
+        string tempSourceFile = Path.GetTempFileName();
+        string tempOutputDir = Path.GetDirectoryName(tempSourceFile) ?? AppContext.BaseDirectory;
+
+        var structure = new MediaStructure { FilePath = tempSourceFile, Duration = 60.0 };
+        structure.Tracks.Add(new MediaTrack { TrackId = 0, TrackType = "video", Codec = "h264", Resolution = "1920x1080", Name = "Video" });
+        _mediaProbeServiceMock.Setup(p => p.ProbeAsync(tempSourceFile, It.IsAny<CancellationToken>())).ReturnsAsync(structure);
+
+        // Точки 1920x776@130 (нижний край 906) и 1920x798@142 (нижний край 940):
+        // правильный единый прямоугольник — 1920x810@130, а не max+центр (y=140).
+        _ffmpegRunnerMock.SetupSequence(r => r.DetectCropAsync(
+            tempSourceFile,
+            It.IsAny<double>(),
+            It.IsAny<int>(),
+            It.IsAny<double>(),
+            It.IsAny<int>(),
+            It.IsAny<int>(),
+            It.IsAny<int>(),
+            It.IsAny<string>(),
+            It.IsAny<CancellationToken>()
+        ))
+        .ReturnsAsync("1920:776:0:130")
+        .ReturnsAsync("1920:798:0:142")
+        .ReturnsAsync("1920:776:0:130");
+
+        List<string>? capturedExtraArgs = null;
+        _ffmpegRunnerMock.Setup(r => r.RunAsync(
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<List<string>>(), It.IsAny<List<string>>(),
+            It.IsAny<bool>(), It.IsAny<double>(), It.IsAny<Action<ProgressInfo>>(), It.IsAny<CancellationToken>()
+        )).Callback<string, string, List<string>, List<string>, bool, double, Action<ProgressInfo>, CancellationToken, ProcessExecutionContext>(
+            (inP, outP, extArgs, inArgs, ovr, dur, prog, ct, processContext) =>capturedExtraArgs = extArgs
+        ).ReturnsAsync(MockBuilders.ProcessSucceeded());
+
+        var settings = new Dictionary<string, object>
+        {
+            { "encoder", "cpu" },
+            { "autocrop_enabled", true },
+            { "autocrop_round", 2 },
+            { "burn_in_subtitles", false }
+        };
+
+        try
+        {
+            // Act
+            await _script.ExecuteSingleAsync(tempSourceFile, settings, tempOutputDir, (idx, total, status, pct, fps, bit) => { }, 0, 1);
+
+            // Assert
+            capturedExtraArgs.Should().NotBeNull();
+            int vfIdx = capturedExtraArgs!.IndexOf("-vf");
+            vfIdx.Should().BeGreaterThanOrEqualTo(0);
+            capturedExtraArgs[vfIdx + 1].Should().Be("crop=1920:810:0:130");
+        }
+        finally
+        {
+            if (File.Exists(tempSourceFile)) File.Delete(tempSourceFile);
+        }
+    }
+
+    /// <summary>
+    /// Проверяет боковые полосы (pillarbox): x берётся из детекта, а не центрируется.
+    /// </summary>
+    [TestMethod]
+    public async Task ExecuteSingleAsync_AutoCropPillarbox_UsesDetectedXOffset()
+    {
+        // Arrange
+        string tempSourceFile = Path.GetTempFileName();
+        string tempOutputDir = Path.GetDirectoryName(tempSourceFile) ?? AppContext.BaseDirectory;
+
+        var structure = new MediaStructure { FilePath = tempSourceFile, Duration = 60.0 };
+        structure.Tracks.Add(new MediaTrack { TrackId = 0, TrackType = "video", Codec = "h264", Resolution = "1920x1080", Name = "Video" });
+        _mediaProbeServiceMock.Setup(p => p.ProbeAsync(tempSourceFile, It.IsAny<CancellationToken>())).ReturnsAsync(structure);
+
+        SetupCropDetection(tempSourceFile, "1400:1080:260:0");
+
+        List<string>? capturedExtraArgs = null;
+        _ffmpegRunnerMock.Setup(r => r.RunAsync(
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<List<string>>(), It.IsAny<List<string>>(),
+            It.IsAny<bool>(), It.IsAny<double>(), It.IsAny<Action<ProgressInfo>>(), It.IsAny<CancellationToken>()
+        )).Callback<string, string, List<string>, List<string>, bool, double, Action<ProgressInfo>, CancellationToken, ProcessExecutionContext>(
+            (inP, outP, extArgs, inArgs, ovr, dur, prog, ct, processContext) =>capturedExtraArgs = extArgs
+        ).ReturnsAsync(MockBuilders.ProcessSucceeded());
+
+        var settings = new Dictionary<string, object>
+        {
+            { "encoder", "cpu" },
+            { "autocrop_enabled", true },
+            { "autocrop_round", 2 },
+            { "burn_in_subtitles", false }
+        };
+
+        try
+        {
+            // Act
+            await _script.ExecuteSingleAsync(tempSourceFile, settings, tempOutputDir, (idx, total, status, pct, fps, bit) => { }, 0, 1);
+
+            // Assert
+            capturedExtraArgs.Should().NotBeNull();
+            int vfIdx = capturedExtraArgs!.IndexOf("-vf");
+            vfIdx.Should().BeGreaterThanOrEqualTo(0);
+            capturedExtraArgs[vfIdx + 1].Should().Be("crop=1400:1080:260:0");
+        }
+        finally
+        {
+            if (File.Exists(tempSourceFile)) File.Delete(tempSourceFile);
+        }
+    }
+
+    /// <summary>
+    /// Проверяет, что после неуспешного запуска (сбой зондирования структуры)
+    /// фоновое превью снова работает: флаг выполнения сброшен, бейдж обновляется.
+    /// </summary>
+    [TestMethod]
+    public async Task ExecuteSingleAsync_ProbeFailure_ResetsExecutingFlagForPreview()
+    {
+        // Arrange
+        string tempSourceFile = Path.GetTempFileName();
+
+        var structure = new MediaStructure { FilePath = tempSourceFile, Duration = 60.0 };
+        structure.Tracks.Add(new MediaTrack { TrackId = 0, TrackType = "video", Codec = "h264", Resolution = "1920x1080", Name = "Video" });
+        _mediaProbeServiceMock.Setup(p => p.ProbeAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("ffprobe недоступен"));
+
+        var queueItem = new FileQueueItem(tempSourceFile) { MediaInfo = structure };
+        _script.FilesQueue.Add(queueItem);
+
+        var liveSettings = new Dictionary<string, object>
+        {
+            { "encoder", "cpu" },
+            { "burn_in_subtitles", false },
+            { "autocrop_enabled", false },
+            { "resize_enabled", true },
+            { "resize_factor", "0.5" },
+            { "resize_algorithm", "lanczos" },
+            { "resize_allow_upscale", false }
+        };
+        UseLiveSettings(liveSettings);
+
+        try
+        {
+            // Act: запуск падает на зондировании структуры
+            ExecutionResult result = await _script.ExecuteSingleAsync(
+                tempSourceFile,
+                new Dictionary<string, object> { { "encoder", "cpu" } },
+                Path.GetTempPath(),
+                (idx, total, status, pct, fps, bit) => { },
+                0,
+                1);
+
+            // Assert: запуск неуспешен, но превью не мёртво — бейдж обновляется
+            // (1920x1080 * 0.5 = 960x540, высота приводится к стандартному ряду 480 -> 852x480)
+            result.IsFailure.Should().BeTrue();
+            _script.NotifySettingsChanged();
+            await WaitForBadgeAsync(queueItem, "1920x1080 ➔ 852x480");
         }
         finally
         {

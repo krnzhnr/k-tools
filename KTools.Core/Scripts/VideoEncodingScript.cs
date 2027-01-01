@@ -329,9 +329,9 @@ public sealed class VideoEncodingScript : AbstractScript
                     "autocrop_round",
                     "Кратность сторон (round)",
                     SettingType.Int,
-                    16,
+                    2,
                     "Видео:Фильтры",
-                    comment: "Значение, которому должны быть кратны ширина и высота после обрезки (обычно 16 или 2).",
+                    comment: "Значение, которому должны быть кратны ширина и высота после обрезки. По умолчанию 2 — только чётность для видеокодеков; большее значение округляет область детектором вниз и может срезать живой контент.",
                     column: 1,
                     colSpan: 1,
                     minimum: 2,
@@ -646,31 +646,40 @@ public sealed class VideoEncodingScript : AbstractScript
         _isExecuting = true;
         CancelPreviewCycle();
 
-        // 1. Анализируем структуру исходного файла
-        (MediaStructure? structure, ExecutionResult? probeFailure) = await ProbeStructureAsync(
-            filePath,
-            fileIndex,
-            totalCount,
-            progressCallback,
-            results,
-            context,
-            cancellationToken);
-
-        if (structure is null)
+        try
         {
-            // Сбой зондирования всегда приходит вместе с null вместо структуры.
-            return probeFailure!;
-        }
+            // 1. Анализируем структуру исходного файла
+            (MediaStructure? structure, ExecutionResult? probeFailure) = await ProbeStructureAsync(
+                filePath,
+                fileIndex,
+                totalCount,
+                progressCallback,
+                results,
+                context,
+                cancellationToken);
 
-        // 2. Создаем временную директорию для извлечения ресурсов (шрифты, субтитры)
-        (string tempDir, ExecutionResult? tempDirFailure) = CreateWorkDirectory(results, context);
-        if (tempDirFailure is not null)
+            if (structure is null)
+            {
+                // Сбой зондирования всегда приходит вместе с null вместо структуры.
+                return probeFailure!;
+            }
+
+            // 2. Создаем временную директорию для извлечения ресурсов (шрифты, субтитры)
+            (string tempDir, ExecutionResult? tempDirFailure) = CreateWorkDirectory(results, context);
+            if (tempDirFailure is not null)
+            {
+                return tempDirFailure;
+            }
+
+            return await EncodeWithWorkDirectoryAsync(
+                filePath, settings, outputPath, progressCallback, fileIndex, totalCount, context, structure, tempDir, results);
+        }
+        finally
         {
-            return tempDirFailure;
+            // Ранние возвраты (зондирование, временная папка) не проходят через
+            // EncodeWithWorkDirectoryAsync: без этого флага превью навсегда мёртво.
+            _isExecuting = false;
         }
-
-        return await EncodeWithWorkDirectoryAsync(
-            filePath, settings, outputPath, progressCallback, fileIndex, totalCount, context, structure, tempDir, results);
     }
 
     /// <summary>
@@ -2258,7 +2267,7 @@ public sealed class VideoEncodingScript : AbstractScript
             totalCount,
             cancellationToken);
 
-        if (probe.SuccessfulProbes > 0 && probe.MaxCropW > 0 && probe.MaxCropH > 0)
+        if (probe.SuccessfulProbes > 0 && probe.MaxRight > probe.MinX && probe.MaxBottom > probe.MinY)
         {
             if (probe.FullScreenDetectedInPoint)
             {
@@ -2266,9 +2275,20 @@ public sealed class VideoEncodingScript : AbstractScript
                 return new CropDetectionResult(false, 0, 0, null);
             }
 
-            (int maxCropW, int maxCropH) = NormalizeCropDimensions(
-                probe.MaxCropW,
-                probe.MaxCropH,
+            // Объединённая область покрывает весь кадр: чёрных полос нет, кропа нет.
+            // Иначе normalize + isResolutionChanged ниже пропустили бы это как «без изменений»,
+            // но лучше явно — один источник истины для «полного кадра».
+            if (srcW > 0 && srcH > 0 && probe.MinX <= 0 && probe.MinY <= 0 && probe.MaxRight >= srcW && probe.MaxBottom >= srcH)
+            {
+                _logService.Write("crop.detector.not_required", LogLevel.Debug, LogStatus.Skipped, "Чёрные полосы не обнаружены или не требуют обрезки, разрешение сохранено", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Reason", "NoCropNeeded"));
+                return new CropDetectionResult(false, 0, 0, null);
+            }
+
+            (int cropW, int cropH, int cropX, int cropY) = NormalizeCropRect(
+                probe.MinX,
+                probe.MinY,
+                probe.MaxRight,
+                probe.MaxBottom,
                 detector.CropRound,
                 detector.Tolerance,
                 srcW,
@@ -2277,12 +2297,12 @@ public sealed class VideoEncodingScript : AbstractScript
             bool isResolutionChanged = true;
             if (srcW > 0 && srcH > 0)
             {
-                isResolutionChanged = maxCropW != srcW || maxCropH != srcH;
+                isResolutionChanged = cropX != 0 || cropY != 0 || cropW != srcW || cropH != srcH;
             }
 
-            if (isResolutionChanged)
+            if (isResolutionChanged && cropW > 0 && cropH > 0)
             {
-                return BuildCropAppliedResult(filePath, maxCropW, maxCropH, srcW, srcH);
+                return BuildCropAppliedResult(filePath, cropW, cropH, cropX, cropY);
             }
 
             _logService.Write("crop.detector.not_required", LogLevel.Debug, LogStatus.Skipped, "Чёрные полосы не обнаружены или не требуют обрезки, разрешение сохранено", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Reason", "NoCropNeeded"));
@@ -2299,7 +2319,7 @@ public sealed class VideoEncodingScript : AbstractScript
     private (double CropLimit, int CropRound, string CropMode, int ProbeFrames, int SkipFrames, int ResetFrames, int ProbePoints, int Tolerance) ReadCropDetectorSettings(Dictionary<string, object> settings)
     {
         double cropLimit = GetSettingValue(settings, "autocrop_limit", 0.094);
-        int cropRound = GetSettingValue(settings, "autocrop_round", 16);
+        int cropRound = GetSettingValue(settings, "autocrop_round", 2);
         string cropMode = GetSettingValue(settings, "autocrop_mode", "black");
         int probeFrames = GetSettingValue(settings, "autocrop_probe_frames", 25);
         int skipFrames = GetSettingValue(settings, "autocrop_skip_frames", 2);
@@ -2342,9 +2362,10 @@ public sealed class VideoEncodingScript : AbstractScript
     }
 
     /// <summary>
-    /// Зондирует контрольные точки и собирает максимальные найденные размеры области кадрирования.
+    /// Зондирует контрольные точки и объединяет найденные области кадрирования
+    /// в единый прямоугольник: левый и верхний края — минимумы, правый и нижний — максимумы.
     /// </summary>
-    private async Task<(int MaxCropW, int MaxCropH, int SuccessfulProbes, bool FullScreenDetectedInPoint, double FullScreenTimestamp)> ProbeCropPointsAsync(
+    private async Task<(int MinX, int MinY, int MaxRight, int MaxBottom, int SuccessfulProbes, bool FullScreenDetectedInPoint, double FullScreenTimestamp)> ProbeCropPointsAsync(
         string filePath,
         List<double> probeOffsets,
         (double CropLimit, int CropRound, string CropMode, int ProbeFrames, int SkipFrames, int ResetFrames, int ProbePoints, int Tolerance) detector,
@@ -2355,8 +2376,10 @@ public sealed class VideoEncodingScript : AbstractScript
         int totalCount,
         CancellationToken cancellationToken)
     {
-        int maxCropW = 0;
-        int maxCropH = 0;
+        int minX = int.MaxValue;
+        int minY = int.MaxValue;
+        int maxRight = 0;
+        int maxBottom = 0;
         int successfulProbes = 0;
         bool fullScreenDetectedInPoint = false;
         double fullScreenTimestamp = 0;
@@ -2381,21 +2404,28 @@ public sealed class VideoEncodingScript : AbstractScript
             if (!string.IsNullOrWhiteSpace(pointCrop))
             {
                 var parts = pointCrop.Split(':');
-                if (parts.Length >= 2 &&
+                if (parts.Length >= 4 &&
                     int.TryParse(parts[0], out int pW) &&
-                    int.TryParse(parts[1], out int pH))
+                    int.TryParse(parts[1], out int pH) &&
+                    int.TryParse(parts[2], out int pX) &&
+                    int.TryParse(parts[3], out int pY))
                 {
                     successfulProbes++;
                     _logService.Write("crop.detector.point_sampled", LogLevel.Debug, LogStatus.Succeeded, $"Контрольная точка {pIdx + 1} из {probeOffsets.Count} ({seekSec * 1000d:0.###} мс): кадр {pW} px x{pH} px определён", source: Name, properties: LogProps.Create("Index", pIdx + 1).With("Count", probeOffsets.Count).With("Resolution", $"{pW}x{pH} px"));
 
-                    if (srcW > 0 && srcH > 0 && pW >= srcW && pH >= srcH)
+                    // Полнокадровый фрагмент — только когда детектор сам дал
+                    // полный размер кадра (x=y=0, w=srcW, h=srcH). Раньше условие
+                    // срабатывало при любом pW >= srcW, даже при реальном кропе.
+                    if (srcW > 0 && srcH > 0 && pX == 0 && pY == 0 && pW >= srcW && pH >= srcH)
                     {
                         fullScreenDetectedInPoint = true;
                         fullScreenTimestamp = seekSec;
                     }
 
-                    if (pW > maxCropW) maxCropW = pW;
-                    if (pH > maxCropH) maxCropH = pH;
+                    if (pX < minX) minX = pX;
+                    if (pY < minY) minY = pY;
+                    if (pX + pW > maxRight) maxRight = pX + pW;
+                    if (pY + pH > maxBottom) maxBottom = pY + pH;
                 }
             }
             else
@@ -2404,66 +2434,101 @@ public sealed class VideoEncodingScript : AbstractScript
             }
         }
 
-        return (maxCropW, maxCropH, successfulProbes, fullScreenDetectedInPoint, fullScreenTimestamp);
+        if (successfulProbes == 0)
+        {
+            return (0, 0, 0, 0, successfulProbes, fullScreenDetectedInPoint, fullScreenTimestamp);
+        }
+
+        return (minX, minY, maxRight, maxBottom, successfulProbes, fullScreenDetectedInPoint, fullScreenTimestamp);
     }
 
     /// <summary>
-    /// Приводит найденные размеры области кадрирования к сетке, чётности и допуску.
+    /// Приводит объединённую область кадрирования к сетке, чётности и допуску.
+    /// Координаты сохраняются как есть: область не центрируется, чтобы не срезать
+    /// живой контент при асимметричных чёрных полосах.
     /// </summary>
-    private (int MaxCropW, int MaxCropH) NormalizeCropDimensions(
-        int maxCropW,
-        int maxCropH,
+    private (int CropW, int CropH, int CropX, int CropY) NormalizeCropRect(
+        int minX,
+        int minY,
+        int maxRight,
+        int maxBottom,
         int cropRound,
         int tolerance,
         int srcW,
         int srcH)
     {
-        // 1. Выравнивание кратности cropRound вверх
+        // 1. Кламп внутрь исходного кадра: детектор не должен выходить за границы.
+        if (minX < 0) minX = 0;
+        if (minY < 0) minY = 0;
+        if (srcW > 0 && maxRight > srcW) maxRight = srcW;
+        if (srcH > 0 && maxBottom > srcH) maxBottom = srcH;
+
+        // 2. Чётность координат для кодеков YUV420p: нечётный край сдвигается
+        //    в сторону чёрной полосы (влево/вверх), размеры считаются после.
+        if (minX % 2 != 0) minX--;
+        if (minY % 2 != 0) minY--;
+
+        // 3. Выравнивание кратности cropRound вверх по размерам области.
+        //    Координаты не трогаем: round=16 у cropdetect уже округлил размеры вниз,
+        //    а расширение области вверх (в сторону чёрной полосы) безопасно.
+        int cropW = maxRight - minX;
+        int cropH = maxBottom - minY;
         if (cropRound > 1)
         {
-            maxCropW = ((maxCropW + cropRound - 1) / cropRound) * cropRound;
-            maxCropH = ((maxCropH + cropRound - 1) / cropRound) * cropRound;
+            cropW = ((cropW + cropRound - 1) / cropRound) * cropRound;
+            cropH = ((cropH + cropRound - 1) / cropRound) * cropRound;
         }
 
-        // 2. Гарантия четности для кодеков YUV420p
-        if (maxCropW % 2 != 0) maxCropW++;
-        if (maxCropH % 2 != 0) maxCropH++;
+        // 4. Гарантия чётности размеров для кодеков YUV420p.
+        if (cropW % 2 != 0) cropW++;
+        if (cropH % 2 != 0) cropH++;
 
-        if (srcW > 0 && maxCropW > srcW) maxCropW = srcW;
-        if (srcH > 0 && maxCropH > srcH) maxCropH = srcH;
-
-        // 3. Фильтр допуска (Tolerance): отмена микрообрезки
-        int diffW = srcW - maxCropW;
-        if (srcW > 0 && diffW > 0 && diffW <= tolerance)
+        // 5. Фильтр допуска (Tolerance): микрообрезка стороны сбрасывается к исходной.
+        //    Верхняя/левая полоса <= tolerance — край поднимается к 0, нижняя/правая —
+        //    край опускается к границе кадра; размер пересчитывается от нового края.
+        if (srcW > 0 && minX > 0 && minX <= tolerance)
         {
-            _logService.Write("crop.diff.dimension_reset", LogLevel.Debug, LogStatus.Changed, $"Разница по ширине {diffW} px не превышает порог допуска {tolerance} px, ширина сброшена в исходные {srcW} px", source: Name, properties: LogProps.Create("Resolution", $"{srcW} px").With("Count", tolerance));
-            maxCropW = srcW;
+            _logService.Write("crop.diff.dimension_reset", LogLevel.Debug, LogStatus.Changed, $"Левая полоса {minX} px не превышает порог допуска {tolerance} px, левый край сброшен к 0", source: Name, properties: LogProps.Create("Resolution", $"{srcW} px").With("Count", tolerance));
+            minX = 0;
+            cropW = maxRight;
         }
 
-        int diffH = srcH - maxCropH;
-        if (srcH > 0 && diffH > 0 && diffH <= tolerance)
+        if (srcH > 0 && minY > 0 && minY <= tolerance)
         {
-            _logService.Write("crop.diff.dimension_reset", LogLevel.Debug, LogStatus.Changed, $"Разница по высоте {diffH} px не превышает порог допуска {tolerance} px, высота сброшена в исходные {srcH} px", source: Name, properties: LogProps.Create("Resolution", $"{srcH} px").With("Count", tolerance));
-            maxCropH = srcH;
+            _logService.Write("crop.diff.dimension_reset", LogLevel.Debug, LogStatus.Changed, $"Верхняя полоса {minY} px не превышает порог допуска {tolerance} px, верхний край сброшен к 0", source: Name, properties: LogProps.Create("Resolution", $"{srcH} px").With("Count", tolerance));
+            minY = 0;
+            cropH = maxBottom;
         }
 
-        return (maxCropW, maxCropH);
+        if (srcW > 0 && maxRight < srcW && srcW - maxRight <= tolerance)
+        {
+            _logService.Write("crop.diff.dimension_reset", LogLevel.Debug, LogStatus.Changed, $"Правая полоса {srcW - maxRight} px не превышает порог допуска {tolerance} px, правый край сброшен к границе кадра", source: Name, properties: LogProps.Create("Resolution", $"{srcW} px").With("Count", tolerance));
+            cropW = srcW - minX;
+        }
+
+        if (srcH > 0 && maxBottom < srcH && srcH - maxBottom <= tolerance)
+        {
+            _logService.Write("crop.diff.dimension_reset", LogLevel.Debug, LogStatus.Changed, $"Нижняя полоса {srcH - maxBottom} px не превышает порог допуска {tolerance} px, нижний край сброшен к границе кадра", source: Name, properties: LogProps.Create("Resolution", $"{srcH} px").With("Count", tolerance));
+            cropH = srcH - minY;
+        }
+
+        // 6. Финальный кламп: область не выходит за кадр, размеры не отрицательны.
+        if (srcW > 0 && minX + cropW > srcW) cropW = srcW - minX;
+        if (srcH > 0 && minY + cropH > srcH) cropH = srcH - minY;
+        if (cropW < 0) cropW = 0;
+        if (cropH < 0) cropH = 0;
+
+        return (cropW, cropH, minX, minY);
     }
 
     /// <summary>
-    /// Центрирует область кадрирования, пишет итоговое событие и возвращает применённый фильтр.
+    /// Пишет итоговое событие и возвращает применённый фильтр по нормализованной области.
     /// </summary>
-    private CropDetectionResult BuildCropAppliedResult(string filePath, int maxCropW, int maxCropH, int srcW, int srcH)
+    private CropDetectionResult BuildCropAppliedResult(string filePath, int cropW, int cropH, int cropX, int cropY)
     {
-        // 4. Симметричное центрирование координат
-        int cropX = srcW > maxCropW ? (srcW - maxCropW) / 2 : 0;
-        int cropY = srcH > maxCropH ? (srcH - maxCropH) / 2 : 0;
-        cropX = (cropX / 2) * 2;
-        cropY = (cropY / 2) * 2;
-
-        string finalCrop = $"{maxCropW}:{maxCropH}:{cropX}:{cropY}";
+        string finalCrop = $"{cropW}:{cropH}:{cropX}:{cropY}";
         _logService.Write("crop.detector.completed", LogLevel.Info, LogStatus.Succeeded, $"Кадрирование применено, итоговые параметры: {finalCrop}", source: Name, properties: LogProps.Create("InputName", LogProps.FileName(filePath)).With("Resolution", finalCrop.ToString()).With("Verified", true));
-        return new CropDetectionResult(true, maxCropW, maxCropH, $"crop={finalCrop}");
+        return new CropDetectionResult(true, cropW, cropH, $"crop={finalCrop}");
     }
 
     /// <summary>
@@ -2477,7 +2542,7 @@ public sealed class VideoEncodingScript : AbstractScript
             "autocrop_limit", "autocrop_round", "autocrop_mode", "autocrop_probe_frames",
             "autocrop_skip_frames", "autocrop_reset_frames", "autocrop_probe_points", "autocrop_tolerance"
         };
-        object?[] defaults = { 0.094, 16, "black", 25, 2, 0, 3, 16 };
+        object?[] defaults = { 0.094, 2, "black", 25, 2, 0, 3, 16 };
 
         var builder = new StringBuilder();
         for (int i = 0; i < keys.Length; i++)

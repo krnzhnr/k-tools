@@ -119,7 +119,7 @@ public interface IFFmpegRunner
         double skipSeconds = 0,
         int probeFrames = 25,
         double limit = 0.0941176,
-        int round = 16,
+        int round = 2,
         int skip = 2,
         int reset = 0,
         string mode = "black",

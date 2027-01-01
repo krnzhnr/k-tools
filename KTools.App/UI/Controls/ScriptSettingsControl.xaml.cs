@@ -1620,6 +1620,18 @@ public sealed partial class ScriptSettingsControl : UserControl
                         }
                     }
                 };
+                // Очистка поля даёт Value = NaN, а ValueChanged молчит: без восстановления
+                // поле остаётся пустым, пока не пересоберётся дерево (перезапуск).
+                numberBox.LostFocus += (s, e) =>
+                {
+                    if (double.IsNaN(numberBox.Value))
+                    {
+                        double restored = isFloat
+                            ? _settingsManager.GetSetting(settingsGroup, field.Key, defaultNum)
+                            : _settingsManager.GetSetting(settingsGroup, field.Key, (int)defaultNum);
+                        numberBox.Value = Math.Round(restored, isFloat ? 2 : 0);
+                    }
+                };
                 inputControl = numberBox;
                 break;
 
